@@ -604,8 +604,9 @@ var _ = Describe("file templates transformer test", func() {
 				logConfCM.Data[fmt.Sprintf("file-%04d.conf", i)] = "old"
 			}
 			transformer := &componentFileTemplateTransformer{}
-			running, err := transformer.buildFileTemplateObject(transCtx, *tpl)
+			runningObjs, err := transformer.buildFileTemplateObjects(transCtx)
 			Expect(err).NotTo(HaveOccurred())
+			running := runningObjs[fileTemplateObjectName(transCtx.SynthesizeComponent, tpl.Name)]
 			reader.Objects = append(reader.Objects, running)
 			for file := range logConfCM.Data {
 				logConfCM.Data[file] = "new"

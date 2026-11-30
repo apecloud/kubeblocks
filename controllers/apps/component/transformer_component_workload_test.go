@@ -107,79 +107,112 @@ func workloadConfigPlan(t *testing.T, cli client.Client, comp *appsv1.Component,
 		}
 		return builder.defaultWalkFunc(v)
 	}}
-	err := (&componentWorkloadTransformer{Client: cli}).Transform(transCtx, dag)
+	chain := graph.TransformerChain{
+		&componentWorkloadTransformer{Client: cli},
+		&componentInstanceConfigCleanupTransformer{Client: cli},
+	}
+	err := chain.ApplyTo(transCtx, dag)
 	return plan, err
 }
 
-func TestInstanceConfigPublicationPrecedesWorkload(t *testing.T) {
+func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {
 	for _, update := range []bool{false, true} {
-		t.Run(map[bool]string{false: "create", true: "update"}[update], func(t *testing.T) {
-			comp, synth, scheme := instanceConfigFixture(t)
-			synth.Instances = []appsv1.InstanceTemplate{{Name: "canary", Replicas: ptr.To(int32(1))}}
-			synth.InstanceConfigs = map[string][]workloads.ConfigTemplate{"canary": {{Name: "main", ConfigHash: ptr.To("special-hash"), Volume: &workloads.ConfigVolumeBinding{VolumeName: "config", ConfigMapName: "special"}}}}
-			cm := managedInstanceConfig(comp, "special")
-			var running *workloads.InstanceSet
-			var objects []client.Object
+		for _, name := range []string{"shared config", "instance config", "env"} {
+			operation := "create"
 			if update {
-				var err error
-				running, err = component.BuildInstanceSet(synth, &appsv1.ComponentDefinition{})
+				operation = "update"
+			}
+			t.Run(operation+"/"+name, func(t *testing.T) {
+				comp, synth, scheme := instanceConfigFixture(t)
+				synth.Instances = []appsv1.InstanceTemplate{{Name: "canary", Replicas: ptr.To(int32(1))}}
+				synth.InstanceConfigs = map[string][]workloads.ConfigTemplate{"canary": {{
+					Name: "main", ConfigHash: ptr.To("special-hash"), Volume: &workloads.ConfigVolumeBinding{ConfigMapName: "special"},
+				}}}
+				maps := map[string]*corev1.ConfigMap{
+					"shared config":   {ObjectMeta: metav1.ObjectMeta{Name: "default-config", Namespace: comp.Namespace}},
+					"instance config": managedInstanceConfig(comp, "special"),
+					"env": {ObjectMeta: metav1.ObjectMeta{
+						Name: constant.GenerateClusterComponentEnvPattern(synth.ClusterName, synth.Name), Namespace: comp.Namespace,
+					}},
+				}
+				cm := maps[name]
+				cm.Data = map[string]string{"value": "new"}
+				var running *workloads.InstanceSet
+				var objects []client.Object
+				if update {
+					var err error
+					running, err = component.BuildInstanceSet(synth, &appsv1.ComponentDefinition{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					running.Spec.Instances[0].Configs = nil
+					oldCM := cm.DeepCopy()
+					oldCM.Data = map[string]string{"value": "old"}
+					objects = append(objects, running, oldCM)
+				}
+				failure := errors.New("config map persistence failed")
+				failMap := true
+				workloadWrites := 0
+				beforeWrite := func(ctx context.Context, c client.Client, obj client.Object) error {
+					switch obj := obj.(type) {
+					case *corev1.ConfigMap:
+						if obj.Name == cm.Name && failMap {
+							return failure
+						}
+					case *workloads.InstanceSet:
+						workloadWrites++
+						persisted := &corev1.ConfigMap{}
+						if err := c.Get(ctx, client.ObjectKeyFromObject(cm), persisted); err != nil || !reflect.DeepEqual(persisted.Data, cm.Data) {
+							t.Fatalf("workload written before ConfigMap %s was persisted: %v, %v", cm.Name, persisted.Data, err)
+						}
+					}
+					return nil
+				}
+				base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+				cli := interceptor.NewClient(base, interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if err := beforeWrite(ctx, c, obj); err != nil {
+							return err
+						}
+						return c.Create(ctx, obj, opts...)
+					},
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						if err := beforeWrite(ctx, c, obj); err != nil {
+							return err
+						}
+						return c.Update(ctx, obj, opts...)
+					},
+				})
+				plan, err := workloadConfigPlan(t, cli, comp, synth, running, cm)
 				if err != nil {
 					t.Fatal(err)
 				}
-				running = running.DeepCopy()
-				running.Spec.Instances[0].Configs = nil
-				objects = append(objects, running)
-			}
-			failMap := true
-			workloadWrites := 0
-			base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
-			cli := interceptor.NewClient(base, interceptor.Funcs{
-				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-					if _, ok := obj.(*corev1.ConfigMap); ok && failMap {
-						return errors.New("config persistence failed")
-					}
-					if _, ok := obj.(*workloads.InstanceSet); ok {
-						workloadWrites++
-						if err := c.Get(ctx, client.ObjectKeyFromObject(cm), &corev1.ConfigMap{}); err != nil {
-							t.Fatal("workload published before config")
-						}
-					}
-					return c.Create(ctx, obj, opts...)
-				},
-				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-					if _, ok := obj.(*workloads.InstanceSet); ok {
-						workloadWrites++
-						if err := c.Get(ctx, client.ObjectKeyFromObject(cm), &corev1.ConfigMap{}); err != nil {
-							t.Fatal("workload published before config")
-						}
-					}
-					return c.Update(ctx, obj, opts...)
-				},
+				if err := plan.Execute(); !errors.Is(err, failure) {
+					t.Fatalf("expected ConfigMap write failure, got %v", err)
+				}
+				if workloadWrites != 0 {
+					t.Fatal("workload written despite prerequisite failure")
+				}
+
+				failMap = false
+				plan, err = workloadConfigPlan(t, cli, comp, synth, running, cm)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := plan.Execute(); err != nil {
+					t.Fatal(err)
+				}
+				its := &workloads.InstanceSet{}
+				if err := cli.Get(context.Background(), client.ObjectKeyFromObject(comp), its); err != nil {
+					t.Fatal(err)
+				}
+				configs := its.Spec.Instances[0].Configs
+				if len(configs) != 1 || configs[0].Volume == nil || configs[0].Volume.ConfigMapName != "special" ||
+					ptr.Deref(configs[0].ConfigHash, "") != "special-hash" {
+					t.Fatalf("workload did not publish the desired config: %v", configs)
+				}
 			})
-			plan, err := workloadConfigPlan(t, cli, comp, synth, running, cm)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := plan.Execute(); err == nil {
-				t.Fatal("expected CM failure")
-			}
-			if workloadWrites != 0 {
-				t.Fatal("workload written despite prerequisite failure")
-			}
-			failMap = false
-			if err := plan.Execute(); err != nil {
-				t.Fatal(err)
-			}
-			its := &workloads.InstanceSet{}
-			if err := cli.Get(context.Background(), client.ObjectKey{Namespace: comp.Namespace, Name: comp.Name}, its); err != nil {
-				t.Fatal(err)
-			}
-			configs := its.Spec.Instances[0].Configs
-			if len(configs) != 1 || configs[0].Volume == nil || configs[0].Volume.ConfigMapName != "special" ||
-				ptr.Deref(configs[0].ConfigHash, "") != "special-hash" {
-				t.Fatalf("workload did not publish the desired config: %v", configs)
-			}
-		})
+		}
 	}
 }
 

@@ -226,6 +226,9 @@ func (c *componentPlanBuilder) reconcileDeleteObject(ctx context.Context, vertex
 		if len(vertex.PropagationPolicy) > 0 {
 			opts = append(opts, vertex.PropagationPolicy)
 		}
+		if option, ok := vertex.ClientOpt.(client.DeleteOption); ok {
+			opts = append(opts, option)
+		}
 		err := c.cli.Delete(ctx, vertex.Obj, opts...)
 		if err != nil && !apierrors.IsNotFound(err) {
 			return err

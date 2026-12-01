@@ -99,6 +99,9 @@ func TestInstanceConfigCollectionWaitsForReferences(t *testing.T) {
 			if reference == "desired config" && err != nil {
 				t.Fatalf("unexpected retry for desired configuration: %v", err)
 			}
+			if err := cli.Get(context.Background(), client.ObjectKeyFromObject(cm), &corev1.ConfigMap{}); err != nil {
+				t.Fatalf("building the plan removed the ConfigMap: %v", err)
+			}
 			if err := plan.Execute(); err != nil {
 				t.Fatal(err)
 			}
@@ -114,14 +117,38 @@ func TestInstanceConfigCollectionWaitsForReferences(t *testing.T) {
 }
 
 func TestInstanceConfigDeletionRejectsSameNameReplacement(t *testing.T) {
-	comp, _, scheme := instanceConfigFixture(t)
+	comp, synth, scheme := instanceConfigFixture(t)
 	stale := managedInstanceConfig(comp, "retired")
+	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stale).Build()
+	cli := interceptor.NewClient(base, interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			// The fake client checks ResourceVersion, but does not enforce UID preconditions.
+			options := (&client.DeleteOptions{}).ApplyOptions(opts)
+			current := &corev1.ConfigMap{}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(obj), current); err != nil {
+				return err
+			}
+			if p := options.Preconditions; p != nil && p.UID != nil && *p.UID != current.UID {
+				return apierrors.NewConflict(corev1.Resource("configmaps"), obj.GetName(), errors.New("UID changed"))
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+	plan, err := workloadConfigPlan(t, cli, comp, synth, nil)
+	if !intctrlutil.IsDelayedRequeueError(err) {
+		t.Fatalf("expected collection retry: %v", err)
+	}
+	if err := base.Delete(context.Background(), stale); err != nil {
+		t.Fatal(err)
+	}
 	replacement := stale.DeepCopy()
 	replacement.UID = "replacement-uid"
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(replacement).Build()
-	err := removeInstanceConfigMap(context.Background(), cli, stale)
-	if err == nil {
-		t.Fatal("stale UID deletion succeeded")
+	replacement.ResourceVersion = ""
+	if err := base.Create(context.Background(), replacement); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.Execute(); !apierrors.IsConflict(err) {
+		t.Fatalf("expected deletion of the replaced ConfigMap to conflict: %v", err)
 	}
 	if err := cli.Get(context.Background(), client.ObjectKeyFromObject(replacement), &corev1.ConfigMap{}); err != nil {
 		t.Fatalf("same-name replacement deleted: %v", err)
@@ -173,6 +200,13 @@ func TestInstanceConfigCollectionResumesAfterFinalizerRemoval(t *testing.T) {
 		if !intctrlutil.IsDelayedRequeueError(err) {
 			t.Fatalf("expected collection retry: %v", err)
 		}
+		if attempt == 0 {
+			pending := &corev1.ConfigMap{}
+			err := cli.Get(context.Background(), client.ObjectKeyFromObject(cm), pending)
+			if err != nil || len(pending.Finalizers) != 1 {
+				t.Fatalf("building the plan removed the finalizer: %v", err)
+			}
+		}
 		if err := plan.Execute(); err != nil {
 			t.Fatal(err)
 		}
@@ -213,7 +247,7 @@ var _ = Describe("file templates transformer test", func() {
 	)
 
 	BeforeEach(func() {
-		transformer = &componentFileTemplateTransformer{Writer: fake.NewClientBuilder().WithScheme(model.GetScheme()).Build()}
+		transformer = &componentFileTemplateTransformer{}
 		compDef := &appsv1.ComponentDefinition{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: compDefName,

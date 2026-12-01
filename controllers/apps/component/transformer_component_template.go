@@ -20,7 +20,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package component
 
 import (
-	"context"
 	"crypto/sha256"
 	"fmt"
 	"maps"
@@ -57,9 +56,7 @@ const (
 	instanceConfigMapLabelKey     = "apps.kubeblocks.io/instance-config"
 )
 
-type componentFileTemplateTransformer struct {
-	Writer client.Writer
-}
+type componentFileTemplateTransformer struct{}
 
 var _ graph.Transformer = &componentFileTemplateTransformer{}
 
@@ -112,7 +109,7 @@ func (t *componentFileTemplateTransformer) Transform(ctx graph.TransformContext,
 		}
 	}
 
-	return t.collectInstanceConfigMaps(transCtx)
+	return t.collectInstanceConfigMaps(transCtx, dag)
 }
 
 func instanceFileTemplateVars(transCtx *componentTransformContext,
@@ -256,7 +253,7 @@ func instanceFileTemplateObjectName(synth *component.SynthesizedComponent, insta
 	return fmt.Sprintf("%s-itcfg-%x", prefix, hash[:10])
 }
 
-func (t *componentFileTemplateTransformer) collectInstanceConfigMaps(transCtx *componentTransformContext) error {
+func (t *componentFileTemplateTransformer) collectInstanceConfigMaps(transCtx *componentTransformContext, dag *graph.DAG) error {
 	synth := transCtx.SynthesizeComponent
 	labels := constant.GetCompLabels(synth.ClusterName, synth.Name)
 	selector := maps.Clone(labels)
@@ -308,21 +305,20 @@ func (t *componentFileTemplateTransformer) collectInstanceConfigMaps(transCtx *c
 		retainPodConfigMaps(retained, &pod.Spec)
 	}
 
+	graphCli, _ := transCtx.Client.(model.GraphClient)
 	for _, cm := range candidates {
-		if !retained.Has(cm.Name) {
-			if err := removeInstanceConfigMap(transCtx.Context, t.Writer, cm); err != nil {
-				return configMapCollectionWait(err)
-			}
+		if retained.Has(cm.Name) {
+			continue
 		}
+		if controllerutil.ContainsFinalizer(cm, constant.DBComponentFinalizerName) {
+			updated := cm.DeepCopy()
+			controllerutil.RemoveFinalizer(updated, constant.DBComponentFinalizerName)
+			graphCli.Update(dag, cm, updated)
+			continue
+		}
+		graphCli.Delete(dag, cm, model.WithClientOption(client.Preconditions{UID: &cm.UID, ResourceVersion: &cm.ResourceVersion}))
 	}
 	return instanceConfigMapCleanupWait("waiting for retired instance configuration collection")
-}
-
-func removeInstanceConfigMap(ctx context.Context, cli client.Writer, cm *corev1.ConfigMap) error {
-	if controllerutil.RemoveFinalizer(cm, constant.DBComponentFinalizerName) {
-		return client.IgnoreNotFound(cli.Update(ctx, cm))
-	}
-	return client.IgnoreNotFound(cli.Delete(ctx, cm, client.Preconditions{UID: &cm.UID, ResourceVersion: &cm.ResourceVersion}))
 }
 
 func instanceConfigMapCleanupWait(reason string) error {

@@ -555,14 +555,17 @@ func preserveLegacyVolumeOrder(oldVolumes, newVolumes []corev1.Volume, legacyVol
 		newVolumeMap[volume.Name] = volume
 	}
 
+	// Keep the original volume order to avoid rollout-triggering order changes.
 	merged := make([]corev1.Volume, 0, len(newVolumes)+len(legacyVolumeNames))
 	for _, oldVolume := range oldVolumes {
+		newVolume, exists := newVolumeMap[oldVolume.Name]
+		configMapSourceChanged := oldVolume.ConfigMap != nil && newVolume.ConfigMap != nil &&
+			oldVolume.ConfigMap.Name != newVolume.ConfigMap.Name
 		switch {
-		case hasVolumeByName(legacyVolumeNames, oldVolume.Name):
-			// Keep the original volume order for the same reason as containers: avoid restart-causing order diffs.
+		case hasVolumeByName(legacyVolumeNames, oldVolume.Name) && !configMapSourceChanged:
 			merged = append(merged, oldVolume)
-		case hasVolumeByNameMap(newVolumeMap, oldVolume.Name):
-			merged = append(merged, newVolumeMap[oldVolume.Name])
+		case exists:
+			merged = append(merged, newVolume)
 			used[oldVolume.Name] = struct{}{}
 		}
 	}
@@ -636,11 +639,6 @@ func hasContainerByName(containers map[string]corev1.Container, name string) boo
 
 func hasVolumeByName(names map[string]struct{}, name string) bool {
 	_, ok := names[name]
-	return ok
-}
-
-func hasVolumeByNameMap(volumes map[string]corev1.Volume, name string) bool {
-	_, ok := volumes[name]
 	return ok
 }
 

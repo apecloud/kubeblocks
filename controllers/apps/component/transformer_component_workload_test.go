@@ -1238,6 +1238,45 @@ var _ = Describe("Component Workload Operations Test", func() {
 			Expect(hasVolumeMount(main.VolumeMounts, "kb-tools")).Should(BeFalse())
 		})
 
+		It("uses the new ConfigMap source while retaining the legacy config-manager", func() {
+			configMount := corev1.VolumeMount{Name: "config", MountPath: "/etc/db"}
+			configVolume := corev1.Volume{
+				Name: "config",
+				VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "old-config"},
+				}},
+			}
+			legacyVolume := corev1.Volume{
+				Name: "legacy-scripts",
+				VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "legacy-scripts"},
+				}},
+			}
+			legacyContainer := corev1.Container{
+				Name: "config-manager", Image: "cm-image",
+				VolumeMounts: []corev1.VolumeMount{configMount, {Name: "legacy-scripts", MountPath: "/opt/scripts"}},
+			}
+			oldITS := testapps.NewInstanceSetFactory(testCtx.DefaultNamespace, "old-its-config-source", clusterName, compName).
+				AddContainer(corev1.Container{Name: "main", Image: "test-image", VolumeMounts: []corev1.VolumeMount{configMount}}).
+				AddContainer(legacyContainer).
+				AddVolume(configVolume).
+				AddVolume(legacyVolume).
+				GetObject()
+			oldITS.Spec.Configs = []workloads.ConfigTemplate{{Name: "server", ConfigHash: ptr.To("old-hash")}}
+			desired := oldITS.DeepCopy()
+			desired.Spec.Configs[0].ConfigHash = ptr.To("new-hash")
+			newSpec := &desired.Spec.Template.Spec
+			newSpec.Containers = newSpec.Containers[:1]
+			newSpec.Volumes = newSpec.Volumes[:1]
+			newSpec.Volumes[0].ConfigMap.Name = "new-config"
+
+			merged, err := copyAndMergeITS(oldITS, desired, legacyConfigManagerPolicyKeep)
+			Expect(err).To(Succeed())
+			Expect(merged).NotTo(BeNil())
+			Expect(merged.Spec.Template.Spec.Containers).To(ContainElement(legacyContainer))
+			Expect(merged.Spec.Template.Spec.Volumes).To(Equal([]corev1.Volume{newSpec.Volumes[0], legacyVolume}))
+		})
+
 		It("should keep legacy config-manager when compatibility annotation is still required", func() {
 			oldITS := testapps.NewInstanceSetFactory(testCtx.DefaultNamespace,
 				"old-its-annotation-required", clusterName, compName).
@@ -1666,8 +1705,6 @@ var _ = Describe("Component Workload Operations Test", func() {
 			Expect([]string{mergedVolumes[0].Name, mergedVolumes[1].Name, mergedVolumes[2].Name, mergedVolumes[3].Name}).
 				Should(Equal([]string{"data", "kb-tools", "logs", "cache"}))
 			Expect(preserveLegacyVolumeOrder(oldVolumes, newVolumes, nil)).Should(Equal(newVolumes))
-			Expect(hasVolumeByNameMap(map[string]corev1.Volume{"data": {Name: "data"}}, "data")).Should(BeTrue())
-			Expect(hasVolumeByNameMap(map[string]corev1.Volume{"data": {Name: "data"}}, "logs")).Should(BeFalse())
 
 			oldMounts := []corev1.VolumeMount{
 				{Name: "data", MountPath: "/data"},

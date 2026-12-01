@@ -71,25 +71,27 @@ func (t *componentWorkloadTransformer) Transform(ctx graph.TransformContext, dag
 	}
 
 	graphCli, _ := transCtx.Client.(model.GraphClient)
-	switch {
-	case protoITS == nil:
-		if runningITS != nil {
+	if runningITS == nil {
+		if protoITS != nil {
+			if err := setCompOwnershipNFinalizer(comp, protoITS); err != nil {
+				return err
+			}
+			graphCli.Create(dag, protoITS)
+		}
+	} else {
+		if protoITS == nil {
 			graphCli.Delete(dag, runningITS)
+		} else {
+			protoITS, err = t.buildWorkloadUpdate(transCtx, dag, synthesizeComp, comp, runningITS, protoITS)
+			if err != nil || protoITS == nil {
+				return err
+			}
+			graphCli.Update(dag, nil, protoITS, &model.ReplaceIfExistingOption{})
 		}
-		return nil
-	case runningITS == nil:
-		if err := setCompOwnershipNFinalizer(comp, protoITS); err != nil {
-			return err
-		}
-		graphCli.Create(dag, protoITS)
-	default:
-		protoITS, err = t.buildWorkloadUpdate(transCtx, dag, synthesizeComp, comp, runningITS, protoITS)
-		if err != nil || protoITS == nil {
-			return err
-		}
-		graphCli.Update(dag, nil, protoITS, &model.ReplaceIfExistingOption{})
 	}
-	setWorkloadConfigMapDependencies(graphCli, dag, synthesizeComp, protoITS)
+	if protoITS != nil {
+		setWorkloadConfigMapDependencies(graphCli, dag, synthesizeComp, protoITS)
+	}
 	return nil
 }
 

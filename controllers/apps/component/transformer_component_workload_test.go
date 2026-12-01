@@ -107,12 +107,11 @@ func workloadConfigPlan(t *testing.T, cli client.Client, comp *appsv1.Component,
 		}
 		return builder.defaultWalkFunc(v)
 	}}
-	chain := graph.TransformerChain{
-		&componentWorkloadTransformer{Client: cli},
-		&componentInstanceConfigCleanupTransformer{Client: cli},
+	cleanupErr := (&componentFileTemplateTransformer{Client: cli}).collectInstanceConfigMaps(transCtx)
+	if err := (&componentWorkloadTransformer{Client: cli}).Transform(transCtx, dag); err != nil {
+		return plan, err
 	}
-	err := chain.ApplyTo(transCtx, dag)
-	return plan, err
+	return plan, cleanupErr
 }
 
 func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {

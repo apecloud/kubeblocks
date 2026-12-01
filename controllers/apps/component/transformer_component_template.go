@@ -57,7 +57,9 @@ const (
 	instanceConfigMapLabelKey     = "apps.kubeblocks.io/instance-config"
 )
 
-type componentFileTemplateTransformer struct{}
+type componentFileTemplateTransformer struct {
+	client.Client
+}
 
 var _ graph.Transformer = &componentFileTemplateTransformer{}
 
@@ -110,7 +112,7 @@ func (t *componentFileTemplateTransformer) Transform(ctx graph.TransformContext,
 		}
 	}
 
-	return nil
+	return t.collectInstanceConfigMaps(transCtx)
 }
 
 func instanceFileTemplateVars(transCtx *componentTransformContext,
@@ -254,17 +256,9 @@ func instanceFileTemplateObjectName(synth *component.SynthesizedComponent, insta
 	return fmt.Sprintf("%s-itcfg-%x", prefix, hash[:10])
 }
 
-type componentInstanceConfigCleanupTransformer struct {
-	client.Client
-}
-
-func (t *componentInstanceConfigCleanupTransformer) Transform(ctx graph.TransformContext, _ *graph.DAG) error {
-	transCtx, _ := ctx.(*componentTransformContext)
-	if isCompDeleting(transCtx.ComponentOrig) {
-		return nil
-	}
-
-	labels := constant.GetCompLabels(transCtx.SynthesizeComponent.ClusterName, transCtx.SynthesizeComponent.Name)
+func (t *componentFileTemplateTransformer) collectInstanceConfigMaps(transCtx *componentTransformContext) error {
+	synth := transCtx.SynthesizeComponent
+	labels := constant.GetCompLabels(synth.ClusterName, synth.Name)
 	selector := maps.Clone(labels)
 	selector[instanceConfigMapLabelKey] = "true"
 	namespace := client.InNamespace(transCtx.Component.Namespace)
@@ -274,7 +268,10 @@ func (t *componentInstanceConfigCleanupTransformer) Transform(ctx graph.Transfor
 	}
 
 	retained := sets.New[string]()
-	retainInstanceSetConfigMaps(retained, transCtx.ProtoWorkload)
+	retainPodConfigMaps(retained, synth.PodSpec)
+	for _, configs := range synth.InstanceConfigs {
+		retainConfigMapBindings(retained, configs)
+	}
 	candidates := make([]*corev1.ConfigMap, 0, len(configMaps.Items))
 	for i := range configMaps.Items {
 		cm := &configMaps.Items[i]
@@ -346,10 +343,14 @@ func retainInstanceSetConfigMaps(retained sets.Set[string], its *workloads.Insta
 
 func retainInstanceTemplateConfigMaps(retained sets.Set[string], instances []workloads.InstanceTemplate) {
 	for _, instance := range instances {
-		for _, config := range instance.Configs {
-			if config.Volume != nil {
-				retained.Insert(config.Volume.ConfigMapName)
-			}
+		retainConfigMapBindings(retained, instance.Configs)
+	}
+}
+
+func retainConfigMapBindings(retained sets.Set[string], configs []workloads.ConfigTemplate) {
+	for _, config := range configs {
+		if config.Volume != nil {
+			retained.Insert(config.Volume.ConfigMapName)
 		}
 	}
 }

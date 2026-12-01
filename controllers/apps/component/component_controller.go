@@ -160,14 +160,12 @@ func (r *ComponentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			// provision component system accounts, depend on vars
 			&componentAccountProvisionTransformer{},
 			// render config/script templates
-			&componentFileTemplateTransformer{},
+			&componentFileTemplateTransformer{Client: r.Client},
 			// handle RBAC for component workloads
 			// it should be put before workload transformer, because we modify podSpec's serviceaccount in it
 			&componentRBACTransformer{},
 			// handle the component workload
 			&componentWorkloadTransformer{Client: r.Client},
-			// collect retired instance config maps after planning workload changes
-			&componentInstanceConfigCleanupTransformer{Client: r.Client},
 			// handle component postProvision lifecycle action
 			&componentPostProvisionTransformer{},
 			// update component status

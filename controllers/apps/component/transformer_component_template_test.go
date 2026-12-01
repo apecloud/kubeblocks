@@ -50,12 +50,15 @@ import (
 )
 
 func TestInstanceConfigCollectionWaitsForReferences(t *testing.T) {
-	for _, reference := range []string{"published workload", "instance", "assistant reference", "terminating pod", "none", "previous component"} {
+	for _, reference := range []string{"desired config", "published workload", "instance", "assistant reference", "terminating pod", "none", "previous component"} {
 		t.Run(reference, func(t *testing.T) {
 			comp, synth, scheme := instanceConfigFixture(t)
 			cm := managedInstanceConfig(comp, "retired")
 			if reference == "previous component" {
 				cm.OwnerReferences[0].UID = "previous-component"
+			}
+			if reference == "desired config" {
+				synth.Instances = []appsv1.InstanceTemplate{{Name: "canary", Replicas: ptr.To(int32(1))}}
 			}
 			running, err := component.BuildInstanceSet(synth, &appsv1.ComponentDefinition{})
 			if err != nil {
@@ -63,6 +66,11 @@ func TestInstanceConfigCollectionWaitsForReferences(t *testing.T) {
 			}
 			objects := []client.Object{cm, running}
 			spec := corev1.PodSpec{Volumes: []corev1.Volume{{Name: "old", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: cm.Name}}}}}}
+			if reference == "desired config" {
+				synth.InstanceConfigs = map[string][]workloads.ConfigTemplate{"canary": {{
+					Name: "main", Volume: &workloads.ConfigVolumeBinding{ConfigMapName: cm.Name},
+				}}}
+			}
 			if reference == "published workload" {
 				running.Spec.Instances = []workloads.InstanceTemplate{{Name: "removed", Replicas: ptr.To(int32(0)), Configs: []workloads.ConfigTemplate{{Name: "main", Volume: &workloads.ConfigVolumeBinding{VolumeName: "old", ConfigMapName: cm.Name}}}}}
 			}
@@ -80,18 +88,21 @@ func TestInstanceConfigCollectionWaitsForReferences(t *testing.T) {
 			}
 			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 			plan, err := workloadConfigPlan(t, cli, comp, synth, running)
-			retained := reference != "none" && reference != "previous component"
+			shouldExist := reference != "none"
+			waitingForReferences := shouldExist && reference != "previous component" && reference != "desired config"
 			if err != nil && !intctrlutil.IsDelayedRequeueError(err) {
 				t.Fatal(err)
 			}
-			if retained && !intctrlutil.IsDelayedRequeueError(err) {
+			if waitingForReferences && !intctrlutil.IsDelayedRequeueError(err) {
 				t.Fatalf("expected retry while old reference exists, got %v", err)
+			}
+			if reference == "desired config" && err != nil {
+				t.Fatalf("unexpected retry for desired configuration: %v", err)
 			}
 			if err := plan.Execute(); err != nil {
 				t.Fatal(err)
 			}
 			err = cli.Get(context.Background(), client.ObjectKeyFromObject(cm), &corev1.ConfigMap{})
-			shouldExist := reference != "none"
 			if shouldExist && err != nil {
 				t.Fatalf("referenced or predecessor CM deleted: %v", err)
 			}
@@ -191,6 +202,7 @@ var _ = Describe("file templates transformer test", func() {
 		reader                  *appsutil.MockReader
 		dag                     *graph.DAG
 		transCtx                *componentTransformContext
+		transformer             *componentFileTemplateTransformer
 		logConfCM, serverConfCM *corev1.ConfigMap
 
 		newDAG = func(graphCli model.GraphClient, comp *appsv1.Component) *graph.DAG {
@@ -201,6 +213,7 @@ var _ = Describe("file templates transformer test", func() {
 	)
 
 	BeforeEach(func() {
+		transformer = &componentFileTemplateTransformer{Client: fake.NewClientBuilder().WithScheme(model.GetScheme()).Build()}
 		compDef := &appsv1.ComponentDefinition{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: compDefName,
@@ -400,7 +413,7 @@ var _ = Describe("file templates transformer test", func() {
 			logConfCM.Data["server.conf"] = "{{ .TOKEN }}"
 
 			Expect((&componentVarsTransformer{}).Transform(transCtx, dag)).To(Succeed())
-			Expect((&componentFileTemplateTransformer{}).Transform(transCtx, dag)).To(Succeed())
+			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
 
 			graphCli := transCtx.Client.(model.GraphClient)
 			envMap := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
@@ -426,7 +439,7 @@ var _ = Describe("file templates transformer test", func() {
 			}
 
 			Expect((&componentVarsTransformer{}).Transform(transCtx, dag)).To(Succeed())
-			Expect((&componentFileTemplateTransformer{}).Transform(transCtx, dag)).To(Succeed())
+			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
 
 			checkTemplateObject("logConf", func(obj *corev1.ConfigMap) {
 				Expect(obj.Data["server.conf"]).To(HaveLen(129))
@@ -454,7 +467,7 @@ var _ = Describe("file templates transformer test", func() {
 			}}
 
 			Expect((&componentVarsTransformer{}).Transform(transCtx, dag)).To(Succeed())
-			Expect((&componentFileTemplateTransformer{}).Transform(transCtx, dag)).To(Succeed())
+			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
 			checkTemplateObject("logConf", func(obj *corev1.ConfigMap) {
 				Expect(obj.Data["server.conf"]).To(Equal("2147483648/1.0/sidecar"))
 			})
@@ -479,7 +492,7 @@ var _ = Describe("file templates transformer test", func() {
 				}},
 			}}
 
-			Expect((&componentFileTemplateTransformer{}).Transform(transCtx, dag)).To(Succeed())
+			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
 			baseName := fileTemplateObjectName(transCtx.SynthesizeComponent, "logConf")
 			Expect(instanceConfigMaps()).To(HaveLen(1))
 			specialized := instanceConfigMaps()[0]
@@ -507,7 +520,7 @@ var _ = Describe("file templates transformer test", func() {
 			}}
 
 			Expect((&componentVarsTransformer{}).Transform(transCtx, dag)).To(Succeed())
-			Expect((&componentFileTemplateTransformer{}).Transform(transCtx, dag)).To(Succeed())
+			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
 
 			Expect(instanceConfigMaps()).To(BeEmpty())
 			config := transCtx.SynthesizeComponent.InstanceConfigs["large"][0]
@@ -523,7 +536,7 @@ var _ = Describe("file templates transformer test", func() {
 			reader.Objects = append(reader.Objects, alternate)
 			transCtx.SynthesizeComponent.Instances = []appsv1.InstanceTemplate{{Name: "large", Configs: []appsv1.ClusterComponentConfig{{Name: ptr.To("logConf"), ClusterComponentConfigSource: appsv1.ClusterComponentConfigSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: alternate.Name}}}, Variables: map[string]string{"PORT": "2000"}}}}}
 
-			Expect((&componentFileTemplateTransformer{}).Transform(transCtx, dag)).To(Succeed())
+			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
 			Expect(instanceConfigMaps()).To(HaveLen(1))
 			Expect(instanceConfigMaps()[0].Data["server.conf"]).To(Equal("alternate/2000/normal"))
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["large"][0].Parameters).To(HaveKeyWithValue("MODE", "normal"))
@@ -539,7 +552,7 @@ var _ = Describe("file templates transformer test", func() {
 				{Name: "disabled", Replicas: ptr.To(int32(0)), Configs: []appsv1.ClusterComponentConfig{{Name: ptr.To("logConf"), Variables: map[string]string{"PORT": "3000"}}}},
 			}
 
-			Expect((&componentFileTemplateTransformer{}).Transform(transCtx, dag)).To(Succeed())
+			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
 			Expect(instanceConfigMaps()).To(BeEmpty())
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["same"]).To(BeEmpty())
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["disabled"]).To(BeEmpty())
@@ -558,7 +571,7 @@ var _ = Describe("file templates transformer test", func() {
 				{Name: "second", Configs: []appsv1.ClusterComponentConfig{{Name: ptr.To("logConf"), ClusterComponentConfigSource: appsv1.ClusterComponentConfigSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: invalid.Name}}}}}},
 			}
 
-			Expect((&componentFileTemplateTransformer{}).Transform(transCtx, dag)).NotTo(Succeed())
+			Expect(transformer.Transform(transCtx, dag)).NotTo(Succeed())
 			Expect(transCtx.Client.(model.GraphClient).FindAll(dag, &corev1.ConfigMap{})).To(BeEmpty())
 		})
 
@@ -575,7 +588,6 @@ var _ = Describe("file templates transformer test", func() {
 					Name: ptr.To("logConf"), Variables: map[string]string{"PORT": "2000"},
 				}},
 			}}
-			transformer := &componentFileTemplateTransformer{}
 			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
 			Expect(instanceConfigMaps()).To(HaveLen(1))
 			running := instanceConfigMaps()[0].DeepCopy()
@@ -603,7 +615,6 @@ var _ = Describe("file templates transformer test", func() {
 			for i := 0; i < 2000; i++ {
 				logConfCM.Data[fmt.Sprintf("file-%04d.conf", i)] = "old"
 			}
-			transformer := &componentFileTemplateTransformer{}
 			runningObjs, err := transformer.buildFileTemplateObjects(transCtx)
 			Expect(err).NotTo(HaveOccurred())
 			running := runningObjs[fileTemplateObjectName(transCtx.SynthesizeComponent, tpl.Name)]
@@ -633,7 +644,6 @@ var _ = Describe("file templates transformer test", func() {
 		})
 
 		It("ok", func() {
-			transformer := &componentFileTemplateTransformer{}
 			err := transformer.Transform(transCtx, dag)
 			Expect(err).Should(BeNil())
 
@@ -644,7 +654,6 @@ var _ = Describe("file templates transformer test", func() {
 		It("variables - w/o", func() {
 			logConfCM.Data["level"] = "{{- if (index $ \"LOG_LEVEL\") }}\n\t{{- .LOG_LEVEL }}\n{{- else }}\n\t{{- \"info\" }}\n{{- end }}"
 
-			transformer := &componentFileTemplateTransformer{}
 			Expect(transformer.Transform(transCtx, dag)).Should(BeNil())
 
 			checkVolumes([]string{"logConf", "serverConf"})
@@ -661,7 +670,6 @@ var _ = Describe("file templates transformer test", func() {
 				"LOG_LEVEL": "debug",
 			}
 
-			transformer := &componentFileTemplateTransformer{}
 			Expect(transformer.Transform(transCtx, dag)).Should(BeNil())
 
 			checkVolumes([]string{"logConf", "serverConf"})
@@ -676,7 +684,6 @@ var _ = Describe("file templates transformer test", func() {
 			logConfCM.Data["role_probe.sh"] = "role_probe"
 			logConfCM.Data["switchover.sh"] = ""
 
-			transformer := &componentFileTemplateTransformer{}
 			Expect(transformer.Transform(transCtx, dag)).Should(BeNil())
 
 			checkTemplateObject("logConf", func(obj *corev1.ConfigMap) {
@@ -695,7 +702,6 @@ var _ = Describe("file templates transformer test", func() {
 				},
 			}
 
-			transformer := &componentFileTemplateTransformer{}
 			err := transformer.Transform(transCtx, dag)
 			Expect(err).Should(BeNil())
 
@@ -715,7 +721,6 @@ var _ = Describe("file templates transformer test", func() {
 			}
 			transCtx.SynthesizeComponent.FileTemplates[0].ReconfigureArgs = [][]string{{"maxmemory", "1gb"}, {"timeout", "30"}}
 
-			transformer := &componentFileTemplateTransformer{}
 			err := transformer.Transform(transCtx, dag)
 			Expect(err).Should(BeNil())
 
@@ -735,7 +740,6 @@ var _ = Describe("file templates transformer test", func() {
 			}
 			transCtx.SynthesizeComponent.FileTemplates[1].ExternalManaged = ptr.To(true)
 
-			transformer := &componentFileTemplateTransformer{}
 			err := transformer.Transform(transCtx, dag)
 			Expect(err).Should(BeNil())
 
@@ -751,7 +755,6 @@ var _ = Describe("file templates transformer test", func() {
 			transCtx.SynthesizeComponent.FileTemplates[1].Reconfigure = nil
 			transCtx.SynthesizeComponent.FileTemplates[1].ExternalManaged = ptr.To(true)
 
-			transformer := &componentFileTemplateTransformer{}
 			err := transformer.Transform(transCtx, dag)
 			Expect(err).ShouldNot(BeNil())
 			Expect(err.Error()).Should(ContainSubstring("config/script template has no template specified"))

@@ -358,11 +358,6 @@ func preserveLegacyConfigManagerPodSpec(oldITS, desiredITS, mergedITS *workloads
 	}
 
 	volumeNames := collectVolumeNamesFromContainers(oldCfg, oldInit)
-	for _, config := range desiredITS.Spec.Configs {
-		if config.Volume != nil {
-			delete(volumeNames, config.Volume.VolumeName)
-		}
-	}
 	newSpec.Volumes = preserveLegacyVolumeOrder(oldSpec.Volumes, newSpec.Volumes, volumeNames)
 	if _, ok := volumeNames[legacyConfigManagerToolsVolumeName]; ok {
 		mergeVolumeMountsByVolumeName(oldSpec.Containers, &newSpec.Containers, legacyConfigManagerToolsVolumeName)

@@ -58,7 +58,7 @@ const (
 )
 
 type componentFileTemplateTransformer struct {
-	client.Client
+	Writer client.Writer
 }
 
 var _ graph.Transformer = &componentFileTemplateTransformer{}
@@ -263,7 +263,7 @@ func (t *componentFileTemplateTransformer) collectInstanceConfigMaps(transCtx *c
 	selector[instanceConfigMapLabelKey] = "true"
 	namespace := client.InNamespace(transCtx.Component.Namespace)
 	configMaps := &corev1.ConfigMapList{}
-	if err := t.List(transCtx.Context, configMaps, namespace, client.MatchingLabels(selector)); err != nil {
+	if err := transCtx.Client.List(transCtx.Context, configMaps, namespace, client.MatchingLabels(selector)); err != nil {
 		return configMapCollectionWait(err)
 	}
 
@@ -289,7 +289,7 @@ func (t *componentFileTemplateTransformer) collectInstanceConfigMaps(transCtx *c
 	}
 	retainInstanceSetConfigMaps(retained, running)
 	instances := &workloads.InstanceList{}
-	if err := t.List(transCtx.Context, instances, namespace, client.MatchingLabels(labels)); err != nil {
+	if err := transCtx.Client.List(transCtx.Context, instances, namespace, client.MatchingLabels(labels)); err != nil {
 		return configMapCollectionWait(err)
 	}
 	for _, instance := range instances.Items {
@@ -301,7 +301,7 @@ func (t *componentFileTemplateTransformer) collectInstanceConfigMaps(transCtx *c
 		}
 	}
 	pods := &corev1.PodList{}
-	if err := t.List(transCtx.Context, pods, namespace, client.MatchingLabels(labels)); err != nil {
+	if err := transCtx.Client.List(transCtx.Context, pods, namespace, client.MatchingLabels(labels)); err != nil {
 		return configMapCollectionWait(err)
 	}
 	for _, pod := range pods.Items {
@@ -310,7 +310,7 @@ func (t *componentFileTemplateTransformer) collectInstanceConfigMaps(transCtx *c
 
 	for _, cm := range candidates {
 		if !retained.Has(cm.Name) {
-			if err := removeInstanceConfigMap(transCtx.Context, t.Client, cm); err != nil {
+			if err := removeInstanceConfigMap(transCtx.Context, t.Writer, cm); err != nil {
 				return configMapCollectionWait(err)
 			}
 		}
@@ -318,7 +318,7 @@ func (t *componentFileTemplateTransformer) collectInstanceConfigMaps(transCtx *c
 	return instanceConfigMapCleanupWait("waiting for retired instance configuration collection")
 }
 
-func removeInstanceConfigMap(ctx context.Context, cli client.Client, cm *corev1.ConfigMap) error {
+func removeInstanceConfigMap(ctx context.Context, cli client.Writer, cm *corev1.ConfigMap) error {
 	if controllerutil.RemoveFinalizer(cm, constant.DBComponentFinalizerName) {
 		return client.IgnoreNotFound(cli.Update(ctx, cm))
 	}

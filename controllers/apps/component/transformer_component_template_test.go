@@ -213,7 +213,7 @@ var _ = Describe("file templates transformer test", func() {
 	)
 
 	BeforeEach(func() {
-		transformer = &componentFileTemplateTransformer{Client: fake.NewClientBuilder().WithScheme(model.GetScheme()).Build()}
+		transformer = &componentFileTemplateTransformer{Writer: fake.NewClientBuilder().WithScheme(model.GetScheme()).Build()}
 		compDef := &appsv1.ComponentDefinition{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: compDefName,

@@ -62,50 +62,19 @@ func (t *componentFileTemplateTransformer) Transform(ctx graph.TransformContext,
 		return nil
 	}
 
-	if err := t.precheck(transCtx); err != nil {
+	sharedRunning, sharedDesired, specializedObserved, err := t.prepareSharedFileTemplates(transCtx)
+	if err != nil {
 		return err
 	}
-
-	runningObjs, protoObjs, err := t.prepareFileTemplateObjects(transCtx)
+	specializedRunning, specializedDesired, err := t.prepareInstanceFileTemplateObjects(transCtx, dag, sharedRunning, sharedDesired)
 	if err != nil {
 		return err
 	}
 
-	toCreate, toDelete, toUpdate := mapDiff(runningObjs, protoObjs)
-
-	if err = t.buildPodVolumes(transCtx); err != nil {
-		return err
-	}
-	synth := transCtx.SynthesizeComponent
-	for _, tpl := range synth.FileTemplates {
-		if !tpl.Config {
-			continue
-		}
-		name := fileTemplateObjectName(synth, tpl.Name)
-		synth.Configs = append(synth.Configs, t.buildConfigTemplate(transCtx, tpl, runningObjs[name], protoObjs[name]))
-	}
-	slices.SortFunc(synth.Configs, func(a, b workloads.ConfigTemplate) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-	instanceRunning, instanceDesired, err := t.prepareInstanceFileTemplateObjects(transCtx, dag, runningObjs, protoObjs)
-	if err != nil {
-		return err
-	}
-
-	t.handleTemplateObjectChanges(transCtx, dag, runningObjs, protoObjs, toCreate, toDelete, toUpdate)
-	instanceCreate, _, instanceUpdate := mapDiff(instanceRunning, instanceDesired)
-	t.handleTemplateObjectChanges(transCtx, dag, instanceRunning, instanceDesired, instanceCreate, nil, instanceUpdate)
-
-	for _, name := range slices.Sorted(maps.Keys(instanceDesired)) {
-		component.AddInstanceAssistantObject(synth, instanceDesired[name])
-	}
-	for _, tpl := range synth.FileTemplates {
-		if obj := t.instanceAssistantObject(transCtx, tpl, protoObjs); obj != nil {
-			component.AddInstanceAssistantObject(transCtx.SynthesizeComponent, obj)
-		}
-	}
-
-	return t.collectSpecializedConfigMaps(transCtx, dag)
+	// Finish rendering before adding ConfigMap writes because the controller can execute partial plans on build errors.
+	t.publishSharedFileTemplates(transCtx, dag, sharedRunning, sharedDesired)
+	t.publishSpecializedConfigMaps(transCtx, dag, specializedRunning, specializedDesired)
+	return t.collectSpecializedConfigMaps(transCtx, dag, specializedObserved)
 }
 
 func instanceFileTemplateVars(transCtx *componentTransformContext,
@@ -249,27 +218,21 @@ func instanceFileTemplateObjectName(synth *component.SynthesizedComponent, insta
 	return fmt.Sprintf("%s-itcfg-%x", prefix, hash[:10])
 }
 
-func (t *componentFileTemplateTransformer) collectSpecializedConfigMaps(transCtx *componentTransformContext, dag *graph.DAG) error {
-	synth := transCtx.SynthesizeComponent
-	labels := constant.GetCompLabels(synth.ClusterName, synth.Name)
-	selector := maps.Clone(labels)
-	selector[kubeBlockFileTemplateLabelKey] = "true"
-	namespace := client.InNamespace(transCtx.Component.Namespace)
-	configMaps := &corev1.ConfigMapList{}
-	if err := transCtx.Client.List(transCtx.Context, configMaps, namespace, client.MatchingLabels(selector),
-		client.HasLabels{constant.KBAppInstanceTemplateLabelKey}); err != nil {
-		return configMapCollectionWait(err)
+func (t *componentFileTemplateTransformer) collectSpecializedConfigMaps(transCtx *componentTransformContext,
+	dag *graph.DAG, observed []*corev1.ConfigMap) error {
+	if len(observed) == 0 {
+		return nil
 	}
 
+	synth := transCtx.SynthesizeComponent
 	retained := sets.New[string]()
 	retainPodConfigMaps(retained, synth.PodSpec)
 	for _, configs := range synth.InstanceConfigs {
 		retainConfigMapBindings(retained, configs)
 	}
-	candidates := make([]*corev1.ConfigMap, 0, len(configMaps.Items))
-	for i := range configMaps.Items {
-		cm := &configMaps.Items[i]
-		if cm.Labels[constant.KBAppInstanceTemplateLabelKey] != "" && !retained.Has(cm.Name) && metav1.IsControlledBy(cm, transCtx.Component) {
+	candidates := make([]*corev1.ConfigMap, 0, len(observed))
+	for _, cm := range observed {
+		if !retained.Has(cm.Name) && metav1.IsControlledBy(cm, transCtx.Component) {
 			candidates = append(candidates, cm)
 		}
 	}
@@ -282,8 +245,10 @@ func (t *componentFileTemplateTransformer) collectSpecializedConfigMaps(transCtx
 		return specializedConfigMapCleanupWait("waiting for workload to observe the published configs")
 	}
 	retainInstanceSetConfigMaps(retained, running)
+	namespace := client.InNamespace(transCtx.Component.Namespace)
+	labels := client.MatchingLabels(constant.GetCompLabels(synth.ClusterName, synth.Name))
 	instances := &workloads.InstanceList{}
-	if err := transCtx.Client.List(transCtx.Context, instances, namespace, client.MatchingLabels(labels)); err != nil {
+	if err := transCtx.Client.List(transCtx.Context, instances, namespace, labels); err != nil {
 		return configMapCollectionWait(err)
 	}
 	for _, instance := range instances.Items {
@@ -295,7 +260,7 @@ func (t *componentFileTemplateTransformer) collectSpecializedConfigMaps(transCtx
 		}
 	}
 	pods := &corev1.PodList{}
-	if err := transCtx.Client.List(transCtx.Context, pods, namespace, client.MatchingLabels(labels)); err != nil {
+	if err := transCtx.Client.List(transCtx.Context, pods, namespace, labels); err != nil {
 		return configMapCollectionWait(err)
 	}
 	for _, pod := range pods.Items {
@@ -385,26 +350,49 @@ func (t *componentFileTemplateTransformer) precheck(transCtx *componentTransform
 	return nil
 }
 
-func (t *componentFileTemplateTransformer) handleTemplateObjectChanges(transCtx *componentTransformContext,
-	dag *graph.DAG, runningObjs, protoObjs map[string]*corev1.ConfigMap, toCreate, toDelete, toUpdate sets.Set[string]) {
+func (t *componentFileTemplateTransformer) publishSharedFileTemplates(transCtx *componentTransformContext,
+	dag *graph.DAG, running, desired map[string]*corev1.ConfigMap) {
 	graphCli, _ := transCtx.Client.(model.GraphClient)
+	toCreate, toDelete, toUpdate := mapDiff(running, desired)
 	for name := range toCreate {
-		graphCli.Create(dag, protoObjs[name])
+		graphCli.Create(dag, desired[name])
 	}
 	for name := range toDelete {
-		graphCli.Delete(dag, runningObjs[name])
+		graphCli.Delete(dag, running[name])
 	}
 	for name := range toUpdate {
-		runningObj, protoObj := runningObjs[name], protoObjs[name]
-		if !reflect.DeepEqual(runningObj.Data, protoObj.Data) ||
-			!reflect.DeepEqual(runningObj.Labels, protoObj.Labels) ||
-			!reflect.DeepEqual(runningObj.Annotations, protoObj.Annotations) {
-			graphCli.Update(dag, runningObj, protoObj)
+		updateFileTemplateObject(graphCli, dag, running[name], desired[name])
+	}
+	synth := transCtx.SynthesizeComponent
+	for _, tpl := range synth.FileTemplates {
+		if obj := t.instanceAssistantObject(transCtx, tpl, desired); obj != nil {
+			component.AddInstanceAssistantObject(synth, obj)
 		}
 	}
 }
 
-func (t *componentFileTemplateTransformer) buildPodVolumes(transCtx *componentTransformContext) error {
+func (t *componentFileTemplateTransformer) publishSpecializedConfigMaps(transCtx *componentTransformContext,
+	dag *graph.DAG, running, desired map[string]*corev1.ConfigMap) {
+	graphCli, _ := transCtx.Client.(model.GraphClient)
+	for name, cm := range desired {
+		if current := running[name]; current != nil {
+			updateFileTemplateObject(graphCli, dag, current, cm)
+		} else {
+			graphCli.Create(dag, cm)
+		}
+		component.AddInstanceAssistantObject(transCtx.SynthesizeComponent, cm)
+	}
+}
+
+func updateFileTemplateObject(graphCli model.GraphClient, dag *graph.DAG, current, desired *corev1.ConfigMap) {
+	if !reflect.DeepEqual(current.Data, desired.Data) ||
+		!reflect.DeepEqual(current.Labels, desired.Labels) ||
+		!reflect.DeepEqual(current.Annotations, desired.Annotations) {
+		graphCli.Update(dag, current, desired)
+	}
+}
+
+func (t *componentFileTemplateTransformer) buildPodVolumes(transCtx *componentTransformContext) {
 	var (
 		synthesizedComp = transCtx.SynthesizeComponent
 	)
@@ -423,7 +411,6 @@ func (t *componentFileTemplateTransformer) buildPodVolumes(transCtx *componentTr
 		synthesizedComp.PodSpec.Volumes =
 			intctrlutil.CreateVolumeIfNotExist(synthesizedComp.PodSpec.Volumes, tpl.VolumeName, createFn)
 	}
-	return nil
 }
 
 func (t *componentFileTemplateTransformer) newVolume(tpl component.SynthesizedFileTemplate, objName string) corev1.Volume {
@@ -444,30 +431,50 @@ func (t *componentFileTemplateTransformer) newVolume(tpl component.SynthesizedFi
 	return vol
 }
 
-func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *componentTransformContext) (map[string]*corev1.ConfigMap, map[string]*corev1.ConfigMap, error) {
-	runningObjs, err := t.getFileTemplateObjects(transCtx)
-	if err != nil {
-		return nil, nil, err
+func (t *componentFileTemplateTransformer) prepareSharedFileTemplates(transCtx *componentTransformContext) (
+	running, desired map[string]*corev1.ConfigMap, specialized []*corev1.ConfigMap, err error) {
+	if err := t.precheck(transCtx); err != nil {
+		return nil, nil, nil, err
 	}
 
-	protoObjs, err := t.buildFileTemplateObjects(transCtx)
+	running, err = t.getFileTemplateObjects(transCtx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+
+	desired, err = t.buildFileTemplateObjects(transCtx)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	// Keep existing shared ConfigMaps even if they inherited the label from the ComponentDefinition.
-	maps.DeleteFunc(runningObjs, func(name string, obj *corev1.ConfigMap) bool {
-		return obj.Labels[constant.KBAppInstanceTemplateLabelKey] != "" && protoObjs[name] == nil
-	})
-
-	for _, tpl := range transCtx.SynthesizeComponent.FileTemplates {
-		runningObj, ok := runningObjs[fileTemplateObjectName(transCtx.SynthesizeComponent, tpl.Name)]
-		if ok && !model.IsOwnerOf(transCtx.Component, runningObj) {
-			return nil, nil, fmt.Errorf("the CM object name for file template %s conflicts", tpl.Name)
+	for name, cm := range running {
+		if cm.Labels[constant.KBAppInstanceTemplateLabelKey] != "" && desired[name] == nil {
+			specialized = append(specialized, cm)
+			delete(running, name)
 		}
 	}
 
-	return runningObjs, protoObjs, nil
+	synth := transCtx.SynthesizeComponent
+	for _, tpl := range synth.FileTemplates {
+		name := fileTemplateObjectName(synth, tpl.Name)
+		if current := running[name]; current != nil && !model.IsOwnerOf(transCtx.Component, current) {
+			return nil, nil, nil, fmt.Errorf("the CM object name for file template %s conflicts", tpl.Name)
+		}
+	}
+
+	t.buildPodVolumes(transCtx)
+	for _, tpl := range synth.FileTemplates {
+		if tpl.Config {
+			name := fileTemplateObjectName(synth, tpl.Name)
+			synth.Configs = append(synth.Configs, t.buildConfigTemplate(transCtx, tpl, running[name], desired[name]))
+		}
+	}
+	slices.SortFunc(synth.Configs, func(a, b workloads.ConfigTemplate) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+
+	return running, desired, specialized, nil
 }
 
 func (t *componentFileTemplateTransformer) getFileTemplateObjects(transCtx *componentTransformContext) (map[string]*corev1.ConfigMap, error) {

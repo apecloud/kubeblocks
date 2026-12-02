@@ -107,7 +107,12 @@ func workloadConfigPlan(t *testing.T, cli client.Client, comp *appsv1.Component,
 		}
 		return builder.defaultWalkFunc(v)
 	}}
-	cleanupErr := (&componentFileTemplateTransformer{}).collectSpecializedConfigMaps(transCtx, dag)
+	transformer := &componentFileTemplateTransformer{}
+	_, _, specialized, err := transformer.prepareSharedFileTemplates(transCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanupErr := transformer.collectSpecializedConfigMaps(transCtx, dag, specialized)
 	if err := (&componentWorkloadTransformer{Client: cli}).Transform(transCtx, dag); err != nil {
 		return plan, err
 	}

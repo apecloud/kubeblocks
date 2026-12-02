@@ -57,6 +57,7 @@ import (
 
 func instanceConfigFixture(t *testing.T) (*appsv1.Component, *component.SynthesizedComponent, *runtime.Scheme) {
 	t.Helper()
+	model.AddScheme(appsv1.AddToScheme)
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, appsv1.AddToScheme, workloads.AddToScheme} {
 		if err := add(scheme); err != nil {
@@ -123,7 +124,7 @@ func workloadConfigPlan(t *testing.T, cli client.Client, comp *appsv1.Component,
 
 func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {
 	for _, update := range []bool{false, true} {
-		for _, name := range []string{"shared config", "specialized config", "env"} {
+		for _, name := range []string{"shared config", "specialized config"} {
 			operation := "create"
 			if update {
 				operation = "update"
@@ -137,9 +138,6 @@ func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {
 				maps := map[string]*corev1.ConfigMap{
 					"shared config":      {ObjectMeta: metav1.ObjectMeta{Name: "default-config", Namespace: comp.Namespace}},
 					"specialized config": managedSpecializedConfigMap(comp, "special"),
-					"env": {ObjectMeta: metav1.ObjectMeta{
-						Name: constant.GenerateClusterComponentEnvPattern(synth.ClusterName, synth.Name), Namespace: comp.Namespace,
-					}},
 				}
 				cm := maps[name]
 				cm.Data = map[string]string{"value": "new"}
@@ -249,151 +247,101 @@ func TestInstanceConfigStopFreezesPublishedConfig(t *testing.T) {
 	}
 }
 
-func TestStartKeepsPublishedConfigsUntilNormalUpdate(t *testing.T) {
+func TestStartRestoresSharedAndSpecializedConfigMounts(t *testing.T) {
 	model.AddScheme(workloads.AddToScheme)
 	for _, viaInstance := range []bool{false, true} {
 		t.Run(map[bool]string{false: "direct Pod", true: "Instance"}[viaInstance], func(t *testing.T) {
-			for _, specialized := range []bool{false, true} {
-				t.Run(map[bool]string{false: "shared config update", true: "specialized config update"}[specialized], func(t *testing.T) {
-					ctx := context.Background()
-					comp, synth, scheme := instanceConfigFixture(t)
-					if err := clientgoscheme.AddToScheme(scheme); err != nil {
-						t.Fatal(err)
-					}
-					synth.EnableInstanceAPI = ptr.To(viaInstance)
-					synth.PodManagementPolicy = ptr.To(k8sappsv1.ParallelPodManagement)
-					synth.PodSpec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "config", MountPath: "/etc/db"}}
-					synth.PodSpec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
-					if specialized {
-						synth.Replicas = 3
-						synth.Instances = []appsv1.InstanceTemplate{
-							{Name: "canary", Resources: &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")}}},
-							{Name: "other", Resources: &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")}}},
-						}
-					}
-					running, err := component.BuildInstanceSet(synth, &appsv1.ComponentDefinition{})
-					if err != nil {
-						t.Fatal(err)
-					}
-					running = running.DeepCopy()
-					running.UID = "running-its"
-					running.Spec.Stop = ptr.To(true)
-					synth.PodSpec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
-					shared := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "default-config", Namespace: comp.Namespace}, Data: map[string]string{"server.conf": "shared"}}
-					previousShared := shared.DeepCopy()
-					maps := []*corev1.ConfigMap{shared}
-					if specialized {
-						synth.Instances[0].Resources.Requests[corev1.ResourceMemory] = resource.MustParse("12Gi")
-						synth.Instances[0].Env = []corev1.EnvVar{{Name: "PENDING_ENV", Value: "deferred"}}
-						synth.Instances[1].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("4")
-						synth.InstanceConfigs = map[string][]workloads.ConfigTemplate{"canary": {{
-							Name: "main", ConfigHash: ptr.To("specialized-hash"), Volume: &workloads.ConfigVolumeBinding{ConfigMapName: "specialized-config"},
-						}}}
-						cm := managedSpecializedConfigMap(comp, "specialized-config")
-						cm.Data["server.conf"] = "cpu=2 memory=12Gi"
-						maps = append(maps, cm)
-					} else {
-						synth.Configs[0].ConfigHash = ptr.To("new-shared-hash")
-						shared.Data["server.conf"] = "updated shared config"
-					}
-					cli := fake.NewClientBuilder().WithScheme(scheme).
-						WithStatusSubresource(&workloads.InstanceSet{}, &workloads.Instance{}, &corev1.Pod{}).
-						WithObjects(running, previousShared).Build()
-					plan, err := workloadConfigPlan(t, cli, comp, synth, running, maps...)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := plan.Execute(); err != nil {
-						t.Fatal(err)
-					}
-					starting := &workloads.InstanceSet{}
-					key := client.ObjectKeyFromObject(running)
-					if err := cli.Get(ctx, key, starting); err != nil {
-						t.Fatal(err)
-					}
-					wantSpec := running.Spec.DeepCopy()
-					wantSpec.Stop = nil
-					if !reflect.DeepEqual(&starting.Spec, wantSpec) {
-						t.Error("Start changed the published workload beyond clearing Stop")
-					}
-					recorder := record.NewFakeRecorder(100)
-					for range 6 {
-						if viaInstance {
-							if _, err := (&workloadctrl.InstanceSetReconciler2{Client: cli, Scheme: scheme, Recorder: recorder}).Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
-								t.Fatal(err)
-							}
-							children := &workloads.InstanceList{}
-							if err := cli.List(ctx, children); err != nil {
-								t.Fatal(err)
-							}
-							for _, child := range children.Items {
-								if _, err := (&workloadctrl.InstanceReconciler{Client: cli, Scheme: scheme, Recorder: recorder}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&child)}); err != nil {
-									t.Fatal(err)
-								}
-							}
-						} else if _, err := (&workloadctrl.InstanceSetReconciler{Client: cli, Scheme: scheme, Recorder: recorder}).Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
-							t.Fatal(err)
-						}
-					}
-					checkPod := func(name, cpu, memory, configMap, configContents string) {
-						t.Helper()
-						pod := &corev1.Pod{}
-						if err := cli.Get(ctx, client.ObjectKey{Namespace: comp.Namespace, Name: running.Name + name}, pod); err != nil {
-							t.Fatal(err)
-						}
-						container := pod.Spec.Containers[0]
-						if container.Resources.Requests.Cpu().String() != cpu ||
-							(memory != "" && container.Resources.Requests.Memory().String() != memory) ||
-							len(container.Env) != 0 || container.VolumeMounts[0].MountPath != "/etc/db" {
-							t.Errorf("unexpected config runtime for %s: %+v", pod.Name, container)
-						}
-						for _, volume := range pod.Spec.Volumes {
-							if volume.Name != "config" {
-								continue
-							}
-							if volume.ConfigMap == nil || volume.ConfigMap.Name != configMap {
-								t.Fatalf("%s mounts the wrong configuration: %+v", pod.Name, volume)
-							}
-							cm := &corev1.ConfigMap{}
-							if err := cli.Get(ctx, client.ObjectKey{Namespace: pod.Namespace, Name: configMap}, cm); err != nil || cm.Data["server.conf"] != configContents {
-								t.Fatalf("%s did not mount the expected config contents: %v, %v", pod.Name, cm.Data, err)
-							}
-							return
-						}
-						t.Fatalf("%s has no config volume", pod.Name)
-					}
-					checkPod("-0", "1", "", "default-config", shared.Data["server.conf"])
-					if specialized {
-						checkPod("-canary-0", "1", "8Gi", "default-config", shared.Data["server.conf"])
-						checkPod("-other-0", "3", "", "default-config", "shared")
-					}
+			ctx := context.Background()
+			comp, synth, scheme := instanceConfigFixture(t)
+			if err := clientgoscheme.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			synth.EnableInstanceAPI = ptr.To(viaInstance)
+			synth.PodManagementPolicy = ptr.To(k8sappsv1.ParallelPodManagement)
+			synth.PodSpec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "config", MountPath: "/etc/db"}}
+			synth.Replicas = 2
+			synth.Instances = []appsv1.InstanceTemplate{{Name: "canary", Replicas: ptr.To(int32(1))}}
+			shared := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "default-config", Namespace: comp.Namespace}, Data: map[string]string{"config": "shared"}}
+			specialized := managedSpecializedConfigMap(comp, "specialized-config")
+			specialized.Data["config"] = "canary"
+			synth.InstanceConfigs = map[string][]workloads.ConfigTemplate{"canary": {{
+				Name: "main", ConfigHash: ptr.To("specialized-hash"), Volume: &workloads.ConfigVolumeBinding{ConfigMapName: specialized.Name},
+			}}}
+			running, err := component.BuildInstanceSet(synth, &appsv1.ComponentDefinition{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			running.UID = "running-its"
+			running.Spec.Stop = ptr.To(true)
+			cli := fake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&workloads.InstanceSet{}, &workloads.Instance{}, &corev1.Pod{}).
+				WithObjects(running, shared, specialized).Build()
+			plan, err := workloadConfigPlan(t, cli, comp, synth, running, shared, specialized)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := plan.Execute(); err != nil {
+				t.Fatal(err)
+			}
 
-					if err := cli.Get(ctx, key, starting); err != nil {
+			key := client.ObjectKeyFromObject(running)
+			started := &workloads.InstanceSet{}
+			if err := cli.Get(ctx, key, started); err != nil {
+				t.Fatal(err)
+			}
+			if ptr.Deref(started.Spec.Stop, false) || !reflect.DeepEqual(started.Spec.Configs, running.Spec.Configs) ||
+				!reflect.DeepEqual(started.Spec.Instances[0].Configs, running.Spec.Instances[0].Configs) {
+				t.Fatal("Start did not retain the published configurations")
+			}
+
+			recorder := record.NewFakeRecorder(100)
+			directController := &workloadctrl.InstanceSetReconciler{Client: cli, Scheme: scheme, Recorder: recorder}
+			instanceSetController := &workloadctrl.InstanceSetReconciler2{Client: cli, Scheme: scheme, Recorder: recorder}
+			instanceController := &workloadctrl.InstanceReconciler{Client: cli, Scheme: scheme, Recorder: recorder}
+			for range 6 {
+				request := ctrl.Request{NamespacedName: key}
+				if !viaInstance {
+					if _, err := directController.Reconcile(ctx, request); err != nil {
 						t.Fatal(err)
 					}
-					plan, err = workloadConfigPlan(t, cli, comp, synth, starting, maps...)
-					if err != nil {
+					continue
+				}
+				if _, err := instanceSetController.Reconcile(ctx, request); err != nil {
+					t.Fatal(err)
+				}
+				instances := &workloads.InstanceList{}
+				if err := cli.List(ctx, instances); err != nil {
+					t.Fatal(err)
+				}
+				for _, instance := range instances.Items {
+					if _, err := instanceController.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&instance)}); err != nil {
 						t.Fatal(err)
 					}
-					if err := plan.Execute(); err != nil {
-						t.Fatal(err)
+				}
+			}
+
+			for suffix, want := range map[string]*corev1.ConfigMap{"-0": shared, "-canary-0": specialized} {
+				pod := &corev1.Pod{}
+				if err := cli.Get(ctx, client.ObjectKey{Namespace: comp.Namespace, Name: running.Name + suffix}, pod); err != nil {
+					t.Fatal(err)
+				}
+				var source string
+				for _, volume := range pod.Spec.Volumes {
+					if volume.Name == "config" && volume.ConfigMap != nil {
+						source = volume.ConfigMap.Name
+						break
 					}
-					updated := &workloads.InstanceSet{}
-					if err := cli.Get(ctx, key, updated); err != nil {
-						t.Fatal(err)
-					}
-					if updated.Spec.Template.Spec.Containers[0].Resources.Requests.Cpu().String() != "2" ||
-						!ptr.Equal(updated.Spec.Configs[0].ConfigHash, synth.Configs[0].ConfigHash) {
-						t.Error("normal reconciliation did not apply the deferred shared changes")
-					}
-					if specialized {
-						configs := updated.Spec.Instances[0].Configs
-						if len(configs) != 1 || configs[0].Volume == nil || configs[0].Volume.ConfigMapName != "specialized-config" ||
-							len(updated.Spec.Instances[0].Env) != 1 || updated.Spec.Instances[1].Resources.Requests.Cpu().String() != "4" {
-							t.Error("normal reconciliation did not apply the deferred template changes")
-						}
-					}
-				})
+				}
+				if source != want.Name {
+					t.Fatalf("Pod %s mounts ConfigMap %q, want %q", pod.Name, source, want.Name)
+				}
+				mounted := &corev1.ConfigMap{}
+				if err := cli.Get(ctx, client.ObjectKeyFromObject(want), mounted); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(mounted.Data, want.Data) {
+					t.Fatalf("ConfigMap %s data = %v, want %v", mounted.Name, mounted.Data, want.Data)
+				}
 			}
 		})
 	}

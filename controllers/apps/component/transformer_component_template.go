@@ -200,7 +200,7 @@ func (t *componentFileTemplateTransformer) prepareSpecializedConfigMap(transCtx 
 			return nil, nil, err
 		}
 		current = nil
-	} else if !metav1.IsControlledBy(current, transCtx.Component) || current.Labels[constant.KBAppInstanceTemplateLabelKey] != instanceTemplateName {
+	} else if !model.IsOwnerOf(transCtx.Component, current) {
 		return nil, nil, fmt.Errorf("instance template %s config %s: ConfigMap name %q conflicts with an existing ConfigMap", instanceTemplateName, tpl.Name, name)
 	}
 	if current != nil {
@@ -235,7 +235,7 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 		cm := running[name]
 		if cm.Labels[constant.KBAppInstanceTemplateLabelKey] == "" {
 			graphCli.Delete(dag, cm)
-		} else if !retained.Has(name) && metav1.IsControlledBy(cm, transCtx.Component) {
+		} else if !retained.Has(name) && model.IsOwnerOf(transCtx.Component, cm) {
 			pending = append(pending, cm)
 		}
 	}
@@ -422,7 +422,7 @@ func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *
 	for _, tpl := range synth.FileTemplates {
 		name := fileTemplateObjectName(synth, tpl.Name)
 		current := running[name]
-		if current == nil || (desired[name] == nil && current.Labels[constant.KBAppInstanceTemplateLabelKey] != "") {
+		if current == nil {
 			continue
 		}
 		if !model.IsOwnerOf(transCtx.Component, current) {

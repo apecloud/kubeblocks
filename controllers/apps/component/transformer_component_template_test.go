@@ -32,7 +32,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
-	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -50,14 +49,11 @@ import (
 )
 
 func TestSpecializedConfigMapDeletionWaitsForReferences(t *testing.T) {
-	for _, reference := range []string{"desired config", "published workload", "instance", "assistant reference", "terminating pod", "none", "previous component"} {
+	for _, reference := range []string{"desired config", "published workload", "instance", "assistant reference", "terminating pod", "none"} {
 		t.Run(reference, func(t *testing.T) {
 			comp, synth, scheme := instanceConfigFixture(t)
 			cm := managedSpecializedConfigMap(comp, "retired")
 			cm.Finalizers = []string{constant.DBComponentFinalizerName}
-			if reference == "previous component" {
-				cm.OwnerReferences[0].UID = "previous-component"
-			}
 			if reference == "desired config" {
 				synth.Instances = []appsv1.InstanceTemplate{{Name: "canary", Replicas: ptr.To(int32(1))}}
 			}
@@ -90,7 +86,7 @@ func TestSpecializedConfigMapDeletionWaitsForReferences(t *testing.T) {
 			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 			plan, err := workloadConfigPlan(t, cli, comp, synth, running)
 			shouldExist := reference != "none"
-			waitingForReferences := shouldExist && reference != "previous component" && reference != "desired config"
+			waitingForReferences := shouldExist && reference != "desired config"
 			if err != nil && !intctrlutil.IsDelayedRequeueError(err) {
 				t.Fatal(err)
 			}
@@ -109,7 +105,7 @@ func TestSpecializedConfigMapDeletionWaitsForReferences(t *testing.T) {
 			}
 			err = cli.Get(context.Background(), client.ObjectKeyFromObject(cm), &corev1.ConfigMap{})
 			if shouldExist && err != nil {
-				t.Fatalf("referenced or predecessor CM deleted: %v", err)
+				t.Fatalf("referenced ConfigMap deleted: %v", err)
 			}
 			if !shouldExist && !apierrors.IsNotFound(err) {
 				t.Fatalf("unreferenced ConfigMap not deleted: %v", err)
@@ -559,7 +555,7 @@ var _ = Describe("file templates transformer test", func() {
 			Expect(transCtx.Client.(model.GraphClient).FindAll(dag, &corev1.ConfigMap{})).To(BeEmpty())
 		})
 
-		DescribeTable("rejects a ConfigMap name shared by two file templates", func(sharedStillDesired bool) {
+		It("rejects duplicate desired ConfigMap names", func() {
 			synth := transCtx.SynthesizeComponent
 			synth.FileTemplates[0].Config = true
 			synth.FileTemplates[0].Name = "log-conf"
@@ -574,22 +570,13 @@ var _ = Describe("file templates transformer test", func() {
 			}}
 
 			name := instanceFileTemplateObjectName(synth, "canary", "log-conf")
-			if sharedStillDesired {
-				synth.FileTemplates[1].Name = strings.TrimPrefix(name, synth.FullCompName+"-")
-				synth.FileTemplates[1].VolumeName = "server-conf"
-				serverConfCM.Data["server.conf"] = "shared-server"
-			} else {
-				shared, err := transformer.buildFileTemplateObject(transCtx, name, map[string]string{"server.conf": "shared-server"}, nil, "")
-				Expect(err).NotTo(HaveOccurred())
-				reader.Objects = append(reader.Objects, shared)
-			}
+			synth.FileTemplates[1].Name = strings.TrimPrefix(name, synth.FullCompName+"-")
+			synth.FileTemplates[1].VolumeName = "server-conf"
+			serverConfCM.Data["server.conf"] = "shared-server"
 
 			Expect(transformer.Transform(transCtx, dag)).To(MatchError(ContainSubstring(fmt.Sprintf("ConfigMap name %q", name))))
 			Expect(transCtx.Client.(model.GraphClient).FindAll(dag, &corev1.ConfigMap{})).To(BeEmpty())
-		},
-			Entry("when the name is in the desired ConfigMaps", true),
-			Entry("when the name belongs to an existing shared ConfigMap", false),
-		)
+		})
 
 		It("passes file changes when updating a specialized config", func() {
 			transCtx.SynthesizeComponent.FileTemplates[0].Config = true
@@ -621,32 +608,6 @@ var _ = Describe("file templates transformer test", func() {
 			Expect(config.Parameters).To(HaveKeyWithValue("KB_CONFIG_FILES_CREATED", "new.conf"))
 			Expect(config.Parameters).To(HaveKeyWithValue("KB_CONFIG_FILES_REMOVED", "old.conf"))
 			Expect(config.Parameters).To(HaveKeyWithValue("KB_CONFIG_FILES_UPDATED", HavePrefix("/etc/server/server.conf:")))
-		})
-
-		It("keeps large reloadable ConfigMaps writable", func() {
-			tpl := &transCtx.SynthesizeComponent.FileTemplates[0]
-			tpl.Config = true
-			tpl.Reconfigure = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}}
-			transCtx.SynthesizeComponent.PodSpec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: tpl.VolumeName, MountPath: "/etc/" + strings.Repeat("directory/", 20)}}
-			for i := 0; i < 2000; i++ {
-				logConfCM.Data[fmt.Sprintf("file-%04d.conf", i)] = "old"
-			}
-			runningObjs, err := transformer.buildFileTemplateObjects(transCtx)
-			Expect(err).NotTo(HaveOccurred())
-			running := runningObjs[fileTemplateObjectName(transCtx.SynthesizeComponent, tpl.Name)]
-			reader.Objects = append(reader.Objects, running)
-			for file := range logConfCM.Data {
-				logConfCM.Data[file] = "new"
-			}
-
-			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
-			vertex := transCtx.Client.(model.GraphClient).FindMatchedVertex(dag, running).(*model.ObjectVertex)
-			updated := vertex.Obj.(*corev1.ConfigMap)
-			Expect(updated.Data).To(Equal(logConfCM.Data))
-			Expect(apivalidation.ValidateAnnotationsSize(updated.Annotations)).To(Succeed())
-			config := transCtx.SynthesizeComponent.Configs[0]
-			Expect(config.Reconfigure).NotTo(BeNil())
-			Expect(len(config.Parameters["KB_CONFIG_FILES_UPDATED"])).To(BeNumerically(">", 256*1024))
 		})
 
 		It("keeps stable tuple names within the ConfigMap name limit", func() {

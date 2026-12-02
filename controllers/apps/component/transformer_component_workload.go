@@ -90,7 +90,7 @@ func (t *componentWorkloadTransformer) Transform(ctx graph.TransformContext, dag
 		}
 	}
 	if protoITS != nil {
-		setWorkloadConfigMapDependencies(graphCli, dag, synthesizeComp, protoITS)
+		setWorkloadConfigMapDependencies(graphCli, dag, protoITS)
 	}
 	return nil
 }
@@ -171,9 +171,8 @@ func (t *componentWorkloadTransformer) buildWorkloadUpdate(transCtx *componentTr
 	return copyAndMergeITS(runningITS, protoITS, legacyConfigManagerRequired(comp))
 }
 
-func setWorkloadConfigMapDependencies(cli model.GraphClient, dag *graph.DAG, synthesizedComp *component.SynthesizedComponent, its *workloads.InstanceSet) {
+func setWorkloadConfigMapDependencies(cli model.GraphClient, dag *graph.DAG, its *workloads.InstanceSet) {
 	names := boundConfigMapNames(its)
-	names.Insert(constant.GenerateClusterComponentEnvPattern(synthesizedComp.ClusterName, synthesizedComp.Name))
 	configMaps := make([]client.Object, 0, len(names))
 	for name := range names {
 		configMaps = append(configMaps, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: its.Namespace, Name: name}})

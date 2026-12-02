@@ -116,11 +116,6 @@ func configVolumeIndex(template *InstanceTemplateExt, config workloads.ConfigTem
 	if binding.VolumeName == "" {
 		return 0, fmt.Errorf("config %q: volume name must not be empty", config.Name)
 	}
-	for _, claim := range template.VolumeClaimTemplates {
-		if claim.Name == binding.VolumeName {
-			return 0, fmt.Errorf("config %q: volume %q is replaced by a persistent volume claim", config.Name, binding.VolumeName)
-		}
-	}
 	for i, volume := range template.Spec.Volumes {
 		if volume.Name != binding.VolumeName {
 			continue

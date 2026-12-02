@@ -23,7 +23,6 @@ import (
 	"strings"
 	"testing"
 
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
@@ -68,9 +67,6 @@ func TestValidationRejectsInvalidTemplateConfigs(t *testing.T) {
 		{name: "missing volume on inactive template", mutate: func(its *workloads.InstanceSet) {
 			its.Spec.Instances[0].Replicas = ptr.To[int32](0)
 			its.Spec.Instances[0].Configs[0].Volume.VolumeName = "missing"
-		}},
-		{name: "inherited PVC replaces bound volume", mutate: func(its *workloads.InstanceSet) {
-			its.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "config"}}}
 		}},
 		{name: "override changes associated volume", mutate: func(its *workloads.InstanceSet) {
 			its.Spec.Instances[0].Configs[0].Volume.VolumeName = "other"

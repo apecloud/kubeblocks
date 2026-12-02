@@ -550,6 +550,47 @@ var _ = Describe("file templates transformer test", func() {
 			Expect(transCtx.Client.(model.GraphClient).FindAll(dag, &corev1.ConfigMap{})).To(BeEmpty())
 		})
 
+		It("rejects an undefined config for an inactive InstanceTemplate", func() {
+			transCtx.SynthesizeComponent.Instances = []appsv1.InstanceTemplate{{
+				Name: "inactive", Replicas: ptr.To(int32(0)),
+				Configs: []appsv1.ClusterComponentConfig{{Name: ptr.To("unknown")}},
+			}}
+			Expect(transformer.Transform(transCtx, dag)).To(MatchError(ContainSubstring("instance template inactive: config template unknown is not defined")))
+			Expect(transCtx.Client.(model.GraphClient).FindAll(dag, &corev1.ConfigMap{})).To(BeEmpty())
+		})
+
+		DescribeTable("rejects a ConfigMap name shared by two file templates", func(sharedStillDesired bool) {
+			synth := transCtx.SynthesizeComponent
+			synth.FileTemplates[0].Config = true
+			synth.FileTemplates[0].Name = "log-conf"
+			synth.FileTemplates[0].VolumeName = "log-conf"
+			synth.FileTemplates[0].Variables = map[string]string{"LEVEL": "info"}
+			logConfCM.Data["log.conf"] = "{{.LEVEL}}"
+			synth.Instances = []appsv1.InstanceTemplate{{
+				Name: "canary",
+				Configs: []appsv1.ClusterComponentConfig{{
+					Name: ptr.To("log-conf"), Variables: map[string]string{"LEVEL": "debug"},
+				}},
+			}}
+
+			name := instanceFileTemplateObjectName(synth, "canary", "log-conf")
+			if sharedStillDesired {
+				synth.FileTemplates[1].Name = strings.TrimPrefix(name, synth.FullCompName+"-")
+				synth.FileTemplates[1].VolumeName = "server-conf"
+				serverConfCM.Data["server.conf"] = "shared-server"
+			} else {
+				shared, err := transformer.buildFileTemplateObject(transCtx, name, map[string]string{"server.conf": "shared-server"}, nil, "")
+				Expect(err).NotTo(HaveOccurred())
+				reader.Objects = append(reader.Objects, shared)
+			}
+
+			Expect(transformer.Transform(transCtx, dag)).To(MatchError(ContainSubstring(fmt.Sprintf("ConfigMap name %q", name))))
+			Expect(transCtx.Client.(model.GraphClient).FindAll(dag, &corev1.ConfigMap{})).To(BeEmpty())
+		},
+			Entry("when the name is in the desired ConfigMaps", true),
+			Entry("when the name belongs to an existing shared ConfigMap", false),
+		)
+
 		It("passes file changes when updating a specialized config", func() {
 			transCtx.SynthesizeComponent.FileTemplates[0].Config = true
 			transCtx.SynthesizeComponent.FileTemplates[0].Reconfigure = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}}

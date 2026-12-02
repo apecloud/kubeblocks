@@ -140,7 +140,7 @@ var _ = Describe("pre-terminate transformer test", func() {
 	})
 
 	Context("pre-terminate", func() {
-		It("ok", func() {
+		DescribeTable("runs the pre-terminate action", func(invalidConfig bool) {
 			var (
 				preTerminated bool
 			)
@@ -166,6 +166,12 @@ var _ = Describe("pre-terminate transformer test", func() {
 				},
 			})
 
+			if invalidConfig {
+				transCtx.Component.Spec.Instances = []appsv1.InstanceTemplate{{
+					Name: "canary", Replicas: ptr.To(int32(0)),
+					Configs: []appsv1.ClusterComponentConfig{{Name: ptr.To("unknown-config")}},
+				}}
+			}
 			transCtx.Component.Annotations[preTerminateFailureFingerprintAnnotationKey] = "previous-failure"
 			transformer := &componentPreTerminateTransformer{}
 			err := transformer.Transform(transCtx, dag)
@@ -173,7 +179,10 @@ var _ = Describe("pre-terminate transformer test", func() {
 			Expect(err.Error()).Should(ContainSubstring("requeue to waiting for pre-terminate annotation to be set"))
 			Expect(preTerminated).Should(BeTrue())
 			Expect(transCtx.Component.Annotations).ShouldNot(HaveKey(preTerminateFailureFingerprintAnnotationKey))
-		})
+		},
+			Entry("with valid config declarations", false),
+			Entry("with an invalid InstanceTemplate config declaration", true),
+		)
 
 		It("no pods error", func() {
 			recorder := &capturingEventRecorder{}

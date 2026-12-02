@@ -142,6 +142,9 @@ func (t *componentFileTemplateTransformer) addInstanceTemplateConfigs(transCtx *
 				if err != nil {
 					return err
 				}
+				if _, exists := desired[configObj.Name]; exists {
+					return fmt.Errorf("instance template %s config %s: ConfigMap name %q is already used by another file template", instance.Name, tpl.Name, configObj.Name)
+				}
 				desired[configObj.Name] = configObj
 				if current == nil {
 					delete(running, configObj.Name)
@@ -197,8 +200,8 @@ func (t *componentFileTemplateTransformer) prepareSpecializedConfigMap(transCtx 
 			return nil, nil, err
 		}
 		current = nil
-	} else if !metav1.IsControlledBy(current, transCtx.Component) {
-		return nil, nil, fmt.Errorf("the ConfigMap name for instance template %s config %s conflicts", instanceTemplateName, tpl.Name)
+	} else if !metav1.IsControlledBy(current, transCtx.Component) || current.Labels[constant.KBAppInstanceTemplateLabelKey] != instanceTemplateName {
+		return nil, nil, fmt.Errorf("instance template %s config %s: ConfigMap name %q conflicts with an existing ConfigMap", instanceTemplateName, tpl.Name, name)
 	}
 	if current != nil {
 		desired.ResourceVersion = current.ResourceVersion

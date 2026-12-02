@@ -38,7 +38,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kbappsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
@@ -307,16 +306,9 @@ func (t *componentFileTemplateTransformer) collectInstanceConfigMaps(transCtx *c
 
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	for _, cm := range candidates {
-		if retained.Has(cm.Name) {
-			continue
+		if !retained.Has(cm.Name) {
+			graphCli.Delete(dag, cm)
 		}
-		if controllerutil.ContainsFinalizer(cm, constant.DBComponentFinalizerName) {
-			updated := cm.DeepCopy()
-			controllerutil.RemoveFinalizer(updated, constant.DBComponentFinalizerName)
-			graphCli.Update(dag, cm, updated)
-			continue
-		}
-		graphCli.Delete(dag, cm, model.WithClientOption(client.Preconditions{UID: &cm.UID, ResourceVersion: &cm.ResourceVersion}))
 	}
 	return instanceConfigMapCleanupWait("waiting for retired instance configuration collection")
 }

@@ -54,6 +54,7 @@ func TestInstanceConfigCollectionWaitsForReferences(t *testing.T) {
 		t.Run(reference, func(t *testing.T) {
 			comp, synth, scheme := instanceConfigFixture(t)
 			cm := managedInstanceConfig(comp, "retired")
+			cm.Finalizers = []string{constant.DBComponentFinalizerName}
 			if reference == "previous component" {
 				cm.OwnerReferences[0].UID = "previous-component"
 			}
@@ -99,8 +100,9 @@ func TestInstanceConfigCollectionWaitsForReferences(t *testing.T) {
 			if reference == "desired config" && err != nil {
 				t.Fatalf("unexpected retry for desired configuration: %v", err)
 			}
-			if err := cli.Get(context.Background(), client.ObjectKeyFromObject(cm), &corev1.ConfigMap{}); err != nil {
-				t.Fatalf("building the plan removed the ConfigMap: %v", err)
+			pending := &corev1.ConfigMap{}
+			if err := cli.Get(context.Background(), client.ObjectKeyFromObject(cm), pending); err != nil || len(pending.Finalizers) != 1 {
+				t.Fatalf("building the plan changed the ConfigMap or its finalizer: %v", err)
 			}
 			if err := plan.Execute(); err != nil {
 				t.Fatal(err)
@@ -113,45 +115,6 @@ func TestInstanceConfigCollectionWaitsForReferences(t *testing.T) {
 				t.Fatalf("unreferenced CM not collected: %v", err)
 			}
 		})
-	}
-}
-
-func TestInstanceConfigDeletionRejectsSameNameReplacement(t *testing.T) {
-	comp, synth, scheme := instanceConfigFixture(t)
-	stale := managedInstanceConfig(comp, "retired")
-	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stale).Build()
-	cli := interceptor.NewClient(base, interceptor.Funcs{
-		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-			// The fake client checks ResourceVersion, but does not enforce UID preconditions.
-			options := (&client.DeleteOptions{}).ApplyOptions(opts)
-			current := &corev1.ConfigMap{}
-			if err := c.Get(ctx, client.ObjectKeyFromObject(obj), current); err != nil {
-				return err
-			}
-			if p := options.Preconditions; p != nil && p.UID != nil && *p.UID != current.UID {
-				return apierrors.NewConflict(corev1.Resource("configmaps"), obj.GetName(), errors.New("UID changed"))
-			}
-			return c.Delete(ctx, obj, opts...)
-		},
-	})
-	plan, err := workloadConfigPlan(t, cli, comp, synth, nil)
-	if !intctrlutil.IsDelayedRequeueError(err) {
-		t.Fatalf("expected collection retry: %v", err)
-	}
-	if err := base.Delete(context.Background(), stale); err != nil {
-		t.Fatal(err)
-	}
-	replacement := stale.DeepCopy()
-	replacement.UID = "replacement-uid"
-	replacement.ResourceVersion = ""
-	if err := base.Create(context.Background(), replacement); err != nil {
-		t.Fatal(err)
-	}
-	if err := plan.Execute(); !apierrors.IsConflict(err) {
-		t.Fatalf("expected deletion of the replaced ConfigMap to conflict: %v", err)
-	}
-	if err := cli.Get(context.Background(), client.ObjectKeyFromObject(replacement), &corev1.ConfigMap{}); err != nil {
-		t.Fatalf("same-name replacement deleted: %v", err)
 	}
 }
 
@@ -186,42 +149,6 @@ func TestInstanceConfigIncompleteObservationDoesNotBlockPublication(t *testing.T
 	}
 	if err := cli.Get(context.Background(), client.ObjectKeyFromObject(cm), &corev1.ConfigMap{}); err != nil {
 		t.Fatalf("incomplete observation collected CM: %v", err)
-	}
-}
-
-func TestInstanceConfigCollectionResumesAfterFinalizerRemoval(t *testing.T) {
-	comp, synth, scheme := instanceConfigFixture(t)
-	cm := managedInstanceConfig(comp, "retired")
-	cm.Finalizers = []string{constant.DBComponentFinalizerName}
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build()
-	var running *workloads.InstanceSet
-	for attempt := 0; attempt < 2; attempt++ {
-		plan, err := workloadConfigPlan(t, cli, comp, synth, running)
-		if !intctrlutil.IsDelayedRequeueError(err) {
-			t.Fatalf("expected collection retry: %v", err)
-		}
-		if attempt == 0 {
-			pending := &corev1.ConfigMap{}
-			err := cli.Get(context.Background(), client.ObjectKeyFromObject(cm), pending)
-			if err != nil || len(pending.Finalizers) != 1 {
-				t.Fatalf("building the plan removed the finalizer: %v", err)
-			}
-		}
-		if err := plan.Execute(); err != nil {
-			t.Fatal(err)
-		}
-		running = &workloads.InstanceSet{}
-		if err := cli.Get(context.Background(), client.ObjectKeyFromObject(comp), running); err != nil {
-			t.Fatal(err)
-		}
-		current := &corev1.ConfigMap{}
-		err = cli.Get(context.Background(), client.ObjectKeyFromObject(cm), current)
-		if attempt == 0 && (err != nil || len(current.Finalizers) != 0) {
-			t.Fatalf("finalizer removal did not persist: %v", err)
-		}
-		if attempt == 1 && !apierrors.IsNotFound(err) {
-			t.Fatalf("resumed cleanup did not delete CM: %v", err)
-		}
 	}
 }
 

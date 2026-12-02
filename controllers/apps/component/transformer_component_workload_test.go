@@ -73,9 +73,10 @@ func instanceConfigFixture(t *testing.T) (*appsv1.Component, *component.Synthesi
 	return comp, synth, scheme
 }
 
-func managedInstanceConfig(comp *appsv1.Component, name string) *corev1.ConfigMap {
+func managedSpecializedConfigMap(comp *appsv1.Component, name string) *corev1.ConfigMap {
 	labels := constant.GetCompLabels("db", "mysql")
-	labels[instanceConfigMapLabelKey] = "true"
+	labels[kubeBlockFileTemplateLabelKey] = "true"
+	labels[constant.KBAppInstanceTemplateLabelKey] = "canary"
 	return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: comp.Namespace, UID: types.UID(name + "-uid"), Labels: labels,
 		OwnerReferences: []metav1.OwnerReference{{APIVersion: appsv1.GroupVersion.String(), Kind: "Component", Name: comp.Name, UID: comp.UID, Controller: ptr.To(true)}}}, Data: map[string]string{"config": "value"}}
 }
@@ -106,7 +107,7 @@ func workloadConfigPlan(t *testing.T, cli client.Client, comp *appsv1.Component,
 		}
 		return builder.defaultWalkFunc(v)
 	}}
-	cleanupErr := (&componentFileTemplateTransformer{}).collectInstanceConfigMaps(transCtx, dag)
+	cleanupErr := (&componentFileTemplateTransformer{}).collectSpecializedConfigMaps(transCtx, dag)
 	if err := (&componentWorkloadTransformer{Client: cli}).Transform(transCtx, dag); err != nil {
 		return plan, err
 	}
@@ -115,7 +116,7 @@ func workloadConfigPlan(t *testing.T, cli client.Client, comp *appsv1.Component,
 
 func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {
 	for _, update := range []bool{false, true} {
-		for _, name := range []string{"shared config", "instance config", "env"} {
+		for _, name := range []string{"shared config", "specialized config", "env"} {
 			operation := "create"
 			if update {
 				operation = "update"
@@ -127,8 +128,8 @@ func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {
 					Name: "main", ConfigHash: ptr.To("special-hash"), Volume: &workloads.ConfigVolumeBinding{ConfigMapName: "special"},
 				}}}
 				maps := map[string]*corev1.ConfigMap{
-					"shared config":   {ObjectMeta: metav1.ObjectMeta{Name: "default-config", Namespace: comp.Namespace}},
-					"instance config": managedInstanceConfig(comp, "special"),
+					"shared config":      {ObjectMeta: metav1.ObjectMeta{Name: "default-config", Namespace: comp.Namespace}},
+					"specialized config": managedSpecializedConfigMap(comp, "special"),
 					"env": {ObjectMeta: metav1.ObjectMeta{
 						Name: constant.GenerateClusterComponentEnvPattern(synth.ClusterName, synth.Name), Namespace: comp.Namespace,
 					}},
@@ -281,7 +282,7 @@ func TestStartKeepsPublishedConfigsUntilNormalUpdate(t *testing.T) {
 						synth.InstanceConfigs = map[string][]workloads.ConfigTemplate{"canary": {{
 							Name: "main", ConfigHash: ptr.To("specialized-hash"), Volume: &workloads.ConfigVolumeBinding{ConfigMapName: "specialized-config"},
 						}}}
-						cm := managedInstanceConfig(comp, "specialized-config")
+						cm := managedSpecializedConfigMap(comp, "specialized-config")
 						cm.Data["server.conf"] = "cpu=2 memory=12Gi"
 						maps = append(maps, cm)
 					} else {

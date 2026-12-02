@@ -53,7 +53,7 @@ func TestInstanceConfigCollectionWaitsForReferences(t *testing.T) {
 	for _, reference := range []string{"desired config", "published workload", "instance", "assistant reference", "terminating pod", "none", "previous component"} {
 		t.Run(reference, func(t *testing.T) {
 			comp, synth, scheme := instanceConfigFixture(t)
-			cm := managedInstanceConfig(comp, "retired")
+			cm := managedSpecializedConfigMap(comp, "retired")
 			cm.Finalizers = []string{constant.DBComponentFinalizerName}
 			if reference == "previous component" {
 				cm.OwnerReferences[0].UID = "previous-component"
@@ -120,7 +120,7 @@ func TestInstanceConfigCollectionWaitsForReferences(t *testing.T) {
 
 func TestInstanceConfigIncompleteObservationDoesNotBlockPublication(t *testing.T) {
 	comp, synth, scheme := instanceConfigFixture(t)
-	cm := managedInstanceConfig(comp, "retired")
+	cm := managedSpecializedConfigMap(comp, "retired")
 	running, err := component.BuildInstanceSet(synth, &appsv1.ComponentDefinition{})
 	if err != nil {
 		t.Fatal(err)
@@ -356,11 +356,11 @@ var _ = Describe("file templates transformer test", func() {
 	//	}
 	// }
 
-	instanceConfigMaps := func() []*corev1.ConfigMap {
+	specializedConfigMaps := func() []*corev1.ConfigMap {
 		var configs []*corev1.ConfigMap
 		for _, obj := range transCtx.Client.(model.GraphClient).FindAll(dag, &corev1.ConfigMap{}) {
 			cm := obj.(*corev1.ConfigMap)
-			if cm.Labels[instanceConfigMapLabelKey] == "true" {
+			if cm.Labels[kubeBlockFileTemplateLabelKey] == "true" && cm.Labels[constant.KBAppInstanceTemplateLabelKey] != "" {
 				configs = append(configs, cm)
 			}
 		}
@@ -405,7 +405,7 @@ var _ = Describe("file templates transformer test", func() {
 			checkTemplateObject("logConf", func(obj *corev1.ConfigMap) {
 				Expect(obj.Data["server.conf"]).To(HaveLen(129))
 			})
-			Expect(instanceConfigMaps()).To(BeEmpty())
+			Expect(specializedConfigMaps()).To(BeEmpty())
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["same"]).To(BeEmpty())
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["empty-resources"]).To(BeEmpty())
 		})
@@ -427,15 +427,24 @@ var _ = Describe("file templates transformer test", func() {
 				Resources: &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")}},
 			}}
 
+			sharedName := fileTemplateObjectName(transCtx.SynthesizeComponent, "logConf")
+			shared, err := transformer.buildFileTemplateObject(transCtx, sharedName, map[string]string{"server.conf": "previous"}, nil)
+			Expect(err).NotTo(HaveOccurred())
+			transCtx.SynthesizeComponent.StaticLabels = map[string]string{constant.KBAppInstanceTemplateLabelKey: "inherited"}
+			shared.Labels[constant.KBAppInstanceTemplateLabelKey] = "inherited"
+			reader.Objects = append(reader.Objects, shared)
+
 			Expect((&componentVarsTransformer{}).Transform(transCtx, dag)).To(Succeed())
 			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
 			checkTemplateObject("logConf", func(obj *corev1.ConfigMap) {
 				Expect(obj.Data["server.conf"]).To(Equal("2147483648/1.0/sidecar"))
+				Expect(obj.Labels).NotTo(HaveKey(constant.KBAppInstanceTemplateLabelKey))
+				Expect(transCtx.Client.(model.GraphClient).IsAction(dag, obj, model.ActionUpdatePtr())).To(BeTrue())
 			})
-			Expect(instanceConfigMaps()).To(HaveLen(1))
-			obj := instanceConfigMaps()[0]
+			Expect(specializedConfigMaps()).To(HaveLen(1))
+			obj := specializedConfigMaps()[0]
 			Expect(obj.Data["server.conf"]).To(Equal("8589934592/2.0/sidecar"))
-			Expect(obj.Labels[instanceConfigMapLabelKey]).To(Equal("true"))
+			Expect(obj.Labels[constant.KBAppInstanceTemplateLabelKey]).To(Equal("large"))
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["large"][0].Volume).To(Equal(&workloads.ConfigVolumeBinding{ConfigMapName: obj.Name}))
 			Expect(transCtx.SynthesizeComponent.Configs[0].Volume).To(Equal(&workloads.ConfigVolumeBinding{VolumeName: "logConf"}))
 			Expect(transCtx.SynthesizeComponent.PodSpec.Volumes).To(ContainElement(newVolume("logConf")))
@@ -455,8 +464,8 @@ var _ = Describe("file templates transformer test", func() {
 
 			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
 			baseName := fileTemplateObjectName(transCtx.SynthesizeComponent, "logConf")
-			Expect(instanceConfigMaps()).To(HaveLen(1))
-			specialized := instanceConfigMaps()[0]
+			Expect(specializedConfigMaps()).To(HaveLen(1))
+			specialized := specializedConfigMaps()[0]
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["canary"][0].Volume.ConfigMapName).To(Equal(specialized.Name))
 			checkAssistantObject("ConfigMap", transCtx.Component.Namespace, baseName)
 			checkAssistantObject("ConfigMap", transCtx.Component.Namespace, specialized.Name)
@@ -483,7 +492,7 @@ var _ = Describe("file templates transformer test", func() {
 			Expect((&componentVarsTransformer{}).Transform(transCtx, dag)).To(Succeed())
 			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
 
-			Expect(instanceConfigMaps()).To(BeEmpty())
+			Expect(specializedConfigMaps()).To(BeEmpty())
 			config := transCtx.SynthesizeComponent.InstanceConfigs["large"][0]
 			Expect(config.Parameters).To(HaveKeyWithValue("MEMORY", "2147483648"))
 			Expect(config.Volume).To(BeNil())
@@ -498,8 +507,8 @@ var _ = Describe("file templates transformer test", func() {
 			transCtx.SynthesizeComponent.Instances = []appsv1.InstanceTemplate{{Name: "large", Configs: []appsv1.ClusterComponentConfig{{Name: ptr.To("logConf"), ClusterComponentConfigSource: appsv1.ClusterComponentConfigSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: alternate.Name}}}, Variables: map[string]string{"PORT": "2000"}}}}}
 
 			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
-			Expect(instanceConfigMaps()).To(HaveLen(1))
-			Expect(instanceConfigMaps()[0].Data["server.conf"]).To(Equal("alternate/2000/normal"))
+			Expect(specializedConfigMaps()).To(HaveLen(1))
+			Expect(specializedConfigMaps()[0].Data["server.conf"]).To(Equal("alternate/2000/normal"))
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["large"][0].Parameters).To(HaveKeyWithValue("MODE", "normal"))
 		})
 
@@ -514,7 +523,7 @@ var _ = Describe("file templates transformer test", func() {
 			}
 
 			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
-			Expect(instanceConfigMaps()).To(BeEmpty())
+			Expect(specializedConfigMaps()).To(BeEmpty())
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["same"]).To(BeEmpty())
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["disabled"]).To(BeEmpty())
 			config := transCtx.SynthesizeComponent.InstanceConfigs["different"][0]
@@ -550,8 +559,8 @@ var _ = Describe("file templates transformer test", func() {
 				}},
 			}}
 			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
-			Expect(instanceConfigMaps()).To(HaveLen(1))
-			running := instanceConfigMaps()[0].DeepCopy()
+			Expect(specializedConfigMaps()).To(HaveLen(1))
+			running := specializedConfigMaps()[0].DeepCopy()
 			reader.Objects = append(reader.Objects, running)
 			dag = newDAG(transCtx.Client.(model.GraphClient), transCtx.Component)
 			transCtx.SynthesizeComponent.Configs = nil

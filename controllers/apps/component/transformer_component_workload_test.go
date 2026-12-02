@@ -87,17 +87,24 @@ func workloadConfigPlan(t *testing.T, cli client.Client, comp *appsv1.Component,
 	dag := graph.NewDAG()
 	graphCli.Root(dag, comp, comp, model.ActionStatusPtr())
 	transCtx := &componentTransformContext{Context: context.Background(), Client: graphCli, Component: comp, ComponentOrig: comp.DeepCopy(), CompDef: &appsv1.ComponentDefinition{}, SynthesizeComponent: synth, RunningWorkload: running}
+	transformer := &componentFileTemplateTransformer{}
+	runningConfigMaps, err := transformer.getFileTemplateObjects(transCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desiredConfigMaps := make(map[string]*corev1.ConfigMap, len(maps))
 	for _, cm := range maps {
 		old := &corev1.ConfigMap{}
 		if err := cli.Get(transCtx.Context, client.ObjectKeyFromObject(cm), old); apierrors.IsNotFound(err) {
-			graphCli.Create(dag, cm)
+			desiredConfigMaps[cm.Name] = cm
 		} else if err != nil {
 			t.Fatal(err)
-		} else if !reflect.DeepEqual(old.Data, cm.Data) || !reflect.DeepEqual(old.Annotations, cm.Annotations) {
+		} else {
+			runningConfigMaps[cm.Name] = old
 			updated := old.DeepCopy()
 			updated.Data = cm.Data
 			updated.Annotations = cm.Annotations
-			graphCli.Update(dag, old, updated)
+			desiredConfigMaps[cm.Name] = updated
 		}
 	}
 	builder := &componentPlanBuilder{cli: cli, transCtx: transCtx}
@@ -107,16 +114,11 @@ func workloadConfigPlan(t *testing.T, cli client.Client, comp *appsv1.Component,
 		}
 		return builder.defaultWalkFunc(v)
 	}}
-	transformer := &componentFileTemplateTransformer{}
-	_, _, specialized, err := transformer.prepareSharedFileTemplates(transCtx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cleanupErr := transformer.collectRetiredConfigMaps(transCtx, dag, specialized)
+	configErr := transformer.handleTemplateObjectChanges(transCtx, dag, runningConfigMaps, desiredConfigMaps)
 	if err := (&componentWorkloadTransformer{Client: cli}).Transform(transCtx, dag); err != nil {
 		return plan, err
 	}
-	return plan, cleanupErr
+	return plan, configErr
 }
 
 func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {

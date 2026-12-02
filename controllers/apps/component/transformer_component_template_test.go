@@ -49,7 +49,7 @@ import (
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
-func TestInstanceConfigCollectionWaitsForReferences(t *testing.T) {
+func TestSpecializedConfigMapDeletionWaitsForReferences(t *testing.T) {
 	for _, reference := range []string{"desired config", "published workload", "instance", "assistant reference", "terminating pod", "none", "previous component"} {
 		t.Run(reference, func(t *testing.T) {
 			comp, synth, scheme := instanceConfigFixture(t)
@@ -112,7 +112,7 @@ func TestInstanceConfigCollectionWaitsForReferences(t *testing.T) {
 				t.Fatalf("referenced or predecessor CM deleted: %v", err)
 			}
 			if !shouldExist && !apierrors.IsNotFound(err) {
-				t.Fatalf("unreferenced CM not collected: %v", err)
+				t.Fatalf("unreferenced ConfigMap not deleted: %v", err)
 			}
 		})
 	}
@@ -121,12 +121,14 @@ func TestInstanceConfigCollectionWaitsForReferences(t *testing.T) {
 func TestInstanceConfigIncompleteObservationDoesNotBlockPublication(t *testing.T) {
 	comp, synth, scheme := instanceConfigFixture(t)
 	cm := managedSpecializedConfigMap(comp, "retired")
+	removedShared := managedSpecializedConfigMap(comp, "removed-shared")
+	delete(removedShared.Labels, constant.KBAppInstanceTemplateLabelKey)
 	running, err := component.BuildInstanceSet(synth, &appsv1.ComponentDefinition{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	synth.PodSpec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
-	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm, running).Build()
+	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm, removedShared, running).Build()
 	cli := interceptor.NewClient(base, interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 		if _, ok := list.(*workloads.InstanceList); ok {
 			return errors.New("instance list unavailable")
@@ -148,7 +150,10 @@ func TestInstanceConfigIncompleteObservationDoesNotBlockPublication(t *testing.T
 		t.Fatal("unavailable GC observation blocked normal publication")
 	}
 	if err := cli.Get(context.Background(), client.ObjectKeyFromObject(cm), &corev1.ConfigMap{}); err != nil {
-		t.Fatalf("incomplete observation collected CM: %v", err)
+		t.Fatalf("ConfigMap deleted without complete reference observations: %v", err)
+	}
+	if err := cli.Get(context.Background(), client.ObjectKeyFromObject(removedShared), &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("waiting for specialized ConfigMap references blocked shared ConfigMap deletion: %v", err)
 	}
 }
 
@@ -428,7 +433,7 @@ var _ = Describe("file templates transformer test", func() {
 			}}
 
 			sharedName := fileTemplateObjectName(transCtx.SynthesizeComponent, "logConf")
-			shared, err := transformer.buildFileTemplateObject(transCtx, sharedName, map[string]string{"server.conf": "previous"}, nil)
+			shared, err := transformer.buildFileTemplateObject(transCtx, sharedName, map[string]string{"server.conf": "previous"}, nil, "")
 			Expect(err).NotTo(HaveOccurred())
 			transCtx.SynthesizeComponent.StaticLabels = map[string]string{constant.KBAppInstanceTemplateLabelKey: "inherited"}
 			shared.Labels[constant.KBAppInstanceTemplateLabelKey] = "inherited"

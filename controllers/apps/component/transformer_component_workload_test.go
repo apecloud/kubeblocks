@@ -124,13 +124,14 @@ func workloadConfigPlan(t *testing.T, cli client.Client, comp *appsv1.Component,
 
 func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {
 	for _, update := range []bool{false, true} {
-		for _, name := range []string{"shared config", "specialized config"} {
+		for _, name := range []string{"shared config", "specialized config", "env"} {
 			operation := "create"
 			if update {
 				operation = "update"
 			}
 			t.Run(operation+"/"+name, func(t *testing.T) {
 				comp, synth, scheme := instanceConfigFixture(t)
+				setTemplateNEnvVars(synth, nil, nil)
 				synth.Instances = []appsv1.InstanceTemplate{{Name: "canary", Replicas: ptr.To(int32(1))}}
 				synth.InstanceConfigs = map[string][]workloads.ConfigTemplate{"canary": {{
 					Name: "main", ConfigHash: ptr.To("special-hash"), Volume: &workloads.ConfigVolumeBinding{ConfigMapName: "special"},
@@ -138,6 +139,10 @@ func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {
 				maps := map[string]*corev1.ConfigMap{
 					"shared config":      {ObjectMeta: metav1.ObjectMeta{Name: "default-config", Namespace: comp.Namespace}},
 					"specialized config": managedSpecializedConfigMap(comp, "special"),
+					"env": {ObjectMeta: metav1.ObjectMeta{
+						Namespace: comp.Namespace,
+						Name:      constant.GenerateClusterComponentEnvPattern(synth.ClusterName, synth.Name),
+					}},
 				}
 				cm := maps[name]
 				cm.Data = map[string]string{"value": "new"}
@@ -187,11 +192,19 @@ func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {
 						return c.Update(ctx, obj, opts...)
 					},
 				})
+				execute := func(plan *componentPlan) error {
+					// Exercise the order that can publish the workload first without the dependency.
+					return plan.dag.WalkReverseTopoOrder(plan.walkFunc, func(a, b graph.Vertex) bool {
+						_, aWorkload := a.(*model.ObjectVertex).Obj.(*workloads.InstanceSet)
+						_, bWorkload := b.(*model.ObjectVertex).Obj.(*workloads.InstanceSet)
+						return aWorkload && !bWorkload
+					})
+				}
 				plan, err := workloadConfigPlan(t, cli, comp, synth, running, cm)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := plan.Execute(); !errors.Is(err, failure) {
+				if err := execute(plan); !errors.Is(err, failure) {
 					t.Fatalf("expected ConfigMap write failure, got %v", err)
 				}
 				if workloadWrites != 0 {
@@ -203,7 +216,7 @@ func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := plan.Execute(); err != nil {
+				if err := execute(plan); err != nil {
 					t.Fatal(err)
 				}
 				its := &workloads.InstanceSet{}

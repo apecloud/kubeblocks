@@ -33,6 +33,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -615,7 +616,7 @@ var _ = Describe("file templates transformer test", func() {
 			synth.FullCompName = strings.Repeat("component", 30)
 			first := instanceFileTemplateObjectName(&synth, "a-b", "c")
 			second := instanceFileTemplateObjectName(&synth, "a", "b-c")
-			Expect(first).To(HaveLen(247))
+			Expect(validation.IsDNS1123Subdomain(first)).To(BeEmpty())
 			Expect(first).NotTo(Equal(second))
 			Expect(first).To(Equal(instanceFileTemplateObjectName(&synth, "a-b", "c")))
 		})

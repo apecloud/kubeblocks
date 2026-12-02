@@ -112,7 +112,7 @@ func workloadConfigPlan(t *testing.T, cli client.Client, comp *appsv1.Component,
 	if err != nil {
 		t.Fatal(err)
 	}
-	cleanupErr := transformer.collectSpecializedConfigMaps(transCtx, dag, specialized)
+	cleanupErr := transformer.collectRetiredConfigMaps(transCtx, dag, specialized)
 	if err := (&componentWorkloadTransformer{Client: cli}).Transform(transCtx, dag); err != nil {
 		return plan, err
 	}

@@ -50,7 +50,9 @@ import (
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
-const kubeBlockFileTemplateLabelKey = "apps.kubeblocks.io/file-template"
+const (
+	kubeBlockFileTemplateLabelKey = "apps.kubeblocks.io/file-template"
+)
 
 type componentFileTemplateTransformer struct{}
 
@@ -62,19 +64,27 @@ func (t *componentFileTemplateTransformer) Transform(ctx graph.TransformContext,
 		return nil
 	}
 
-	sharedRunning, sharedDesired, specializedObserved, err := t.prepareSharedFileTemplates(transCtx)
+	configMapsForCollection, err := t.reconcileFileTemplates(transCtx, dag)
 	if err != nil {
 		return err
 	}
+	return t.collectRetiredConfigMaps(transCtx, dag, configMapsForCollection)
+}
+
+func (t *componentFileTemplateTransformer) reconcileFileTemplates(transCtx *componentTransformContext, dag *graph.DAG) ([]*corev1.ConfigMap, error) {
+	sharedRunning, sharedDesired, specializedObserved, err := t.prepareSharedFileTemplates(transCtx)
+	if err != nil {
+		return nil, err
+	}
 	specializedRunning, specializedDesired, err := t.prepareInstanceFileTemplateObjects(transCtx, dag, sharedRunning, sharedDesired)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// Finish rendering before adding ConfigMap writes because the controller can execute partial plans on build errors.
 	t.publishSharedFileTemplates(transCtx, dag, sharedRunning, sharedDesired)
 	t.publishSpecializedConfigMaps(transCtx, dag, specializedRunning, specializedDesired)
-	return t.collectSpecializedConfigMaps(transCtx, dag, specializedObserved)
+	return specializedObserved, nil
 }
 
 func instanceFileTemplateVars(transCtx *componentTransformContext,
@@ -218,7 +228,7 @@ func instanceFileTemplateObjectName(synth *component.SynthesizedComponent, insta
 	return fmt.Sprintf("%s-itcfg-%x", prefix, hash[:10])
 }
 
-func (t *componentFileTemplateTransformer) collectSpecializedConfigMaps(transCtx *componentTransformContext,
+func (t *componentFileTemplateTransformer) collectRetiredConfigMaps(transCtx *componentTransformContext,
 	dag *graph.DAG, observed []*corev1.ConfigMap) error {
 	if len(observed) == 0 {
 		return nil

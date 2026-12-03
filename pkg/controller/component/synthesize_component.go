@@ -567,9 +567,6 @@ func InstanceFileTemplates(comp *SynthesizedComponent, instance *appsv1.Instance
 			config.Reconfigure != nil || config.ReconfigureAction != nil || config.ReconfigureArgs != nil {
 			return nil, fmt.Errorf("instance template %s: config template %s accepts only name, variables and configMap.name", instance.Name, name)
 		}
-		if config.ConfigMap == nil && len(config.Variables) == 0 {
-			continue
-		}
 		if source := config.ConfigMap; source != nil {
 			if source.Items != nil || source.DefaultMode != nil || source.Optional != nil {
 				return nil, fmt.Errorf("instance template %s: config template %s accepts only configMap.name", instance.Name, name)

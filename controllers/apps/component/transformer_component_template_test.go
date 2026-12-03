@@ -445,9 +445,7 @@ var _ = Describe("file templates transformer test", func() {
 			overridden := appsv1.InstanceTemplate{
 				Name: "large", ServiceVersion: "2.0",
 				Resources: &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")}},
-				Configs: []appsv1.ClusterComponentConfig{{
-					Name: ptr.To("logConf"), Variables: map[string]string{"PROFILE": "large"},
-				}},
+				Configs:   []appsv1.ClusterComponentConfig{{Name: ptr.To("logConf")}},
 			}
 			inherited := overridden
 			inherited.Name, inherited.Configs = "inherited", nil

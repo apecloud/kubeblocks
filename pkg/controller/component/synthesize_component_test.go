@@ -92,8 +92,8 @@ func TestInstanceFileTemplates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(inherited) != 0 {
-		t.Fatalf("name-only entry produced instance configuration: %#v", inherited)
+	if len(inherited) != 1 || !reflect.DeepEqual(inherited[0], comp.FileTemplates[0]) {
+		t.Fatalf("name-only entry did not inherit the config template: %#v", inherited)
 	}
 }
 

@@ -534,13 +534,13 @@ func synthesizeFileTemplate(comp *appsv1.Component, tpl appsv1.ComponentFileTemp
 }
 
 // InstanceFileTemplates derives file templates for the InstanceTemplate's config overrides.
-func InstanceFileTemplates(comp *SynthesizedComponent, instance *appsv1.InstanceTemplate) ([]SynthesizedFileTemplate, error) {
+func InstanceFileTemplates(synthesizedComp *SynthesizedComponent, instance *appsv1.InstanceTemplate) ([]SynthesizedFileTemplate, error) {
 	if instance == nil || len(instance.Configs) == 0 {
 		return nil, nil
 	}
 
 	byName := make(map[string]SynthesizedFileTemplate)
-	for _, tpl := range comp.FileTemplates {
+	for _, tpl := range synthesizedComp.FileTemplates {
 		if tpl.Config {
 			byName[tpl.Name] = tpl
 		}
@@ -575,7 +575,7 @@ func InstanceFileTemplates(comp *SynthesizedComponent, instance *appsv1.Instance
 				return nil, fmt.Errorf("instance template %s: config template %s has invalid configMap.name %q: %s", instance.Name, name, source.Name, strings.Join(errs, "; "))
 			}
 			tpl.Template = source.Name
-			tpl.Namespace = comp.Namespace
+			tpl.Namespace = synthesizedComp.Namespace
 		}
 		tpl.Variables = maps.Clone(tpl.Variables)
 		if len(config.Variables) > 0 {

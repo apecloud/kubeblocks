@@ -293,7 +293,7 @@ func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *
 
 	t.buildPodVolumes(transCtx)
 
-	t.buildConfigTemplates(transCtx, running, desired)
+	t.buildComponentConfigs(transCtx, running, desired)
 
 	if err := t.buildInstanceTemplateConfigs(transCtx, dag, running, desired); err != nil {
 		return nil, nil, err
@@ -544,7 +544,7 @@ func isExternalManaged(tpl component.SynthesizedFileTemplate) bool {
 	return ptr.Deref(tpl.ExternalManaged, false)
 }
 
-func (t *componentFileTemplateTransformer) buildConfigTemplates(transCtx *componentTransformContext, running, desired map[string]*corev1.ConfigMap) {
+func (t *componentFileTemplateTransformer) buildComponentConfigs(transCtx *componentTransformContext, running, desired map[string]*corev1.ConfigMap) {
 	synthesizedComp := transCtx.SynthesizeComponent
 	for _, tpl := range synthesizedComp.FileTemplates {
 		if tpl.Config {

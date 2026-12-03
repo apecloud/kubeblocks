@@ -176,7 +176,12 @@ func setWorkloadConfigMapDependencies(cli model.GraphClient, dag *graph.DAG, syn
 	names.Insert(constant.GenerateClusterComponentEnvPattern(synthesizedComp.ClusterName, synthesizedComp.Name))
 	configMaps := make([]client.Object, 0, len(names))
 	for name := range names {
-		configMaps = append(configMaps, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: its.Namespace, Name: name}})
+		configMaps = append(configMaps, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: its.Namespace,
+				Name:      name,
+			},
+		})
 	}
 	cli.DependOn(dag, its, configMaps...)
 }

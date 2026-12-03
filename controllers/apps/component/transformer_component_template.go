@@ -96,7 +96,10 @@ func (t *componentFileTemplateTransformer) addFileTemplateAssistantObjects(trans
 			namespace = synthesizedComp.Namespace
 		}
 		component.AddInstanceAssistantObject(synthesizedComp, &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: tpl.Template},
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: namespace,
+				Name:      tpl.Template,
+			},
 		})
 	}
 }

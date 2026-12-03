@@ -82,12 +82,18 @@ func TestInstanceFileTemplates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(inherited) != 1 || !reflect.DeepEqual(inherited[0], comp.FileTemplates[0]) {
-		t.Fatalf("empty overrides did not inherit managed configuration: %#v", inherited)
+	if len(inherited) != 0 {
+		t.Fatalf("empty overrides produced instance configuration: %#v", inherited)
 	}
-	inherited[0].Variables["keep"] = "changed"
-	if comp.FileTemplates[0].Variables["keep"] != "parent" {
-		t.Fatal("inherited variables alias Component inputs")
+	inherited, err = InstanceFileTemplates(comp, &appsv1.InstanceTemplate{
+		Name:    "inherit",
+		Configs: []appsv1.ClusterComponentConfig{{Name: ptr.To("server")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inherited) != 0 {
+		t.Fatalf("name-only entry produced instance configuration: %#v", inherited)
 	}
 }
 

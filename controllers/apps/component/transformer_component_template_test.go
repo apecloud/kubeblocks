@@ -430,7 +430,7 @@ var _ = Describe("file templates transformer test", func() {
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["empty-resources"]).To(BeEmpty())
 		})
 
-		It("renders named templates with effective resource and service version variables", func() {
+		It("uses InstanceTemplate vars only for explicitly overridden configs", func() {
 			required := ptr.To(appsv1.VarRequired)
 			transCtx.CompDef.Spec.Vars = []appsv1.EnvVar{
 				{Name: "MEMORY", ValueFrom: &appsv1.VarSource{ResourceVarRef: &appsv1.ResourceVarSelector{ResourceVars: appsv1.ResourceVars{Memory: required}}}},
@@ -441,15 +441,23 @@ var _ = Describe("file templates transformer test", func() {
 			transCtx.Component.Spec.ServiceVersion = "1.0"
 			reader.Objects = append(reader.Objects, transCtx.Component)
 			transCtx.SynthesizeComponent.FileTemplates[0].Config = true
-			transCtx.SynthesizeComponent.Instances = []appsv1.InstanceTemplate{{
+			transCtx.SynthesizeComponent.FileTemplates[1].Config = true
+			overridden := appsv1.InstanceTemplate{
 				Name: "large", ServiceVersion: "2.0",
 				Resources: &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")}},
-			}}
+				Configs: []appsv1.ClusterComponentConfig{{
+					Name: ptr.To("logConf"), Variables: map[string]string{"PROFILE": "large"},
+				}},
+			}
+			inherited := overridden
+			inherited.Name, inherited.Configs = "inherited", nil
+			transCtx.SynthesizeComponent.Instances = []appsv1.InstanceTemplate{overridden, inherited}
 
 			logConfCM.Data["server.conf"] = "previous"
 			shared, err := transformer.buildFileTemplateObject(transCtx, transCtx.SynthesizeComponent.FileTemplates[0], nil, "")
 			Expect(err).NotTo(HaveOccurred())
 			logConfCM.Data["server.conf"] = "{{.MEMORY}}/{{.VERSION}}/{{.SIDECAR}}"
+			serverConfCM.Data["server.conf"] = "{{.MEMORY}}/{{.VERSION}}"
 			transCtx.SynthesizeComponent.StaticLabels = map[string]string{constant.KBAppInstanceTemplateLabelKey: "inherited"}
 			shared.Labels[constant.KBAppInstanceTemplateLabelKey] = "inherited"
 			reader.Objects = append(reader.Objects, shared)
@@ -465,7 +473,12 @@ var _ = Describe("file templates transformer test", func() {
 			obj := specializedConfigMaps()[0]
 			Expect(obj.Data["server.conf"]).To(Equal("8589934592/2.0/sidecar"))
 			Expect(obj.Labels[constant.KBAppInstanceTemplateLabelKey]).To(Equal("large"))
+			Expect(transCtx.SynthesizeComponent.InstanceConfigs["large"]).To(HaveLen(1))
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["large"][0].Volume).To(Equal(&workloads.ConfigVolumeBinding{ConfigMapName: obj.Name}))
+			Expect(transCtx.SynthesizeComponent.InstanceConfigs["inherited"]).To(BeEmpty())
+			checkTemplateObject("serverConf", func(obj *corev1.ConfigMap) {
+				Expect(obj.Data["server.conf"]).To(Equal("2147483648/1.0"))
+			})
 			Expect(transCtx.SynthesizeComponent.Configs[0].Volume).To(Equal(&workloads.ConfigVolumeBinding{VolumeName: "logConf"}))
 			Expect(transCtx.SynthesizeComponent.PodSpec.Volumes).To(ContainElement(newVolume("logConf")))
 			Expect(transCtx.SynthesizeComponent.TemplateVars["MEMORY"]).To(Equal("2147483648"))

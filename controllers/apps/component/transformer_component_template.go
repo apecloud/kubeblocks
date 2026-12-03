@@ -314,18 +314,8 @@ func (t *componentFileTemplateTransformer) buildInstanceTemplateConfigs(transCtx
 		if err != nil {
 			return err
 		}
-		overrides := sets.New[string]()
-		for _, config := range instance.Configs {
-			if config.ConfigMap != nil || len(config.Variables) > 0 {
-				overrides.Insert(ptr.Deref(config.Name, ""))
-			}
-		}
 		for _, tpl := range templates {
 			variables := fileTemplateVariables(templateVars, tpl.Variables)
-			// An explicit override keeps its mount even when its files match the Component's.
-			if !overrides.Has(tpl.Name) && maps.Equal(variables, fileTemplateVariables(synth.TemplateVars, tpl.Variables)) {
-				continue
-			}
 			current, configObj, err := t.prepareSpecializedConfigMap(transCtx, instance.Name, tpl, variables)
 			if err != nil {
 				return err

@@ -447,7 +447,7 @@ var _ = Describe("file templates transformer test", func() {
 			}}
 
 			logConfCM.Data["server.conf"] = "previous"
-			shared, err := transformer.buildFileTemplateObject(transCtx, transCtx.SynthesizeComponent.FileTemplates[0], nil, "", nil)
+			shared, err := transformer.buildFileTemplateObject(transCtx, transCtx.SynthesizeComponent.FileTemplates[0], nil, "")
 			Expect(err).NotTo(HaveOccurred())
 			logConfCM.Data["server.conf"] = "{{.MEMORY}}/{{.VERSION}}/{{.SIDECAR}}"
 			transCtx.SynthesizeComponent.StaticLabels = map[string]string{constant.KBAppInstanceTemplateLabelKey: "inherited"}
@@ -519,41 +519,6 @@ var _ = Describe("file templates transformer test", func() {
 			config := transCtx.SynthesizeComponent.InstanceConfigs["large"][0]
 			Expect(config.Parameters).To(HaveKeyWithValue("MEMORY", "2147483648"))
 			Expect(config.Volume.ConfigMapName).To(Equal(obj.Name))
-		})
-
-		It("specializes only configs that reference declared InstanceTemplate resources", func() {
-			transCtx.CompDef.Spec.Vars = []appsv1.EnvVar{
-				{Name: "CPU", ValueFrom: &appsv1.VarSource{ResourceVarRef: &appsv1.ResourceVarSelector{
-					ResourceVars: appsv1.ResourceVars{CPU: ptr.To(appsv1.VarRequired)},
-				}}},
-				{Name: "CPU_REFERENCE", Value: "$(CPU)"},
-				{Name: "DISPLAY_CPU", Expression: ptr.To("{{ index $ \"CPU_REFERENCE\" }}")},
-			}
-			transCtx.Component.Spec.Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
-			reader.Objects = append(reader.Objects, transCtx.Component)
-			synth := transCtx.SynthesizeComponent
-			synth.FileTemplates[0].Config = true
-			synth.FileTemplates[1].Config = true
-			synth.FileTemplates[1].Variables = map[string]string{"MODE": "normal"}
-			logConfCM.Data["log.conf"] = "{{ .DISPLAY_CPU }}"
-			serverConfCM.Data["server.conf"] = "{{ with .MODE }}{{ . }}{{ end }}"
-			synth.Instances = []appsv1.InstanceTemplate{{
-				Name: "large", Resources: &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}},
-			}}
-
-			Expect((&componentVarsTransformer{}).Transform(transCtx, dag)).To(Succeed())
-			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
-
-			Expect(specializedConfigMaps()).To(HaveLen(1))
-			obj := specializedConfigMaps()[0]
-			Expect(obj.Data).To(HaveKeyWithValue("log.conf", "2"))
-			checkTemplateObject("logConf", func(shared *corev1.ConfigMap) {
-				Expect(shared.Data).To(Equal(obj.Data))
-			})
-			Expect(synth.InstanceConfigs["large"]).To(ConsistOf(And(
-				HaveField("Name", "logConf"),
-				HaveField("Volume", Equal(&workloads.ConfigVolumeBinding{ConfigMapName: obj.Name})),
-			)))
 		})
 
 		It("inherits variables and accepts a named template source override", func() {

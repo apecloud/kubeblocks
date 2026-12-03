@@ -310,7 +310,7 @@ func (t *componentFileTemplateTransformer) buildInstanceTemplateConfigs(transCtx
 		if ptr.Deref(instance.Replicas, int32(1)) == 0 || len(templates) == 0 {
 			continue
 		}
-		templateVars, scoped, err := instanceFileTemplateVars(transCtx, dag, instance)
+		templateVars, err := instanceFileTemplateVars(transCtx, dag, instance)
 		if err != nil {
 			return err
 		}
@@ -321,23 +321,14 @@ func (t *componentFileTemplateTransformer) buildInstanceTemplateConfigs(transCtx
 			}
 		}
 		for _, tpl := range templates {
-			var scopedVars sets.Set[string]
-			if !overrides.Has(tpl.Name) {
-				scopedVars = scoped.Clone()
-				for name := range tpl.Variables {
-					scopedVars.Delete(name)
-				}
-				if len(scopedVars) == 0 {
-					continue
-				}
-			}
 			variables := fileTemplateVariables(templateVars, tpl.Variables)
-			current, configObj, err := t.prepareSpecializedConfigMap(transCtx, instance.Name, tpl, variables, scopedVars)
+			// An explicit override keeps its mount even when its files match the Component's.
+			if !overrides.Has(tpl.Name) && maps.Equal(variables, fileTemplateVariables(synth.TemplateVars, tpl.Variables)) {
+				continue
+			}
+			current, configObj, err := t.prepareSpecializedConfigMap(transCtx, instance.Name, tpl, variables)
 			if err != nil {
 				return err
-			}
-			if configObj == nil {
-				continue
 			}
 			if _, exists := desired[configObj.Name]; exists {
 				return fmt.Errorf("instance template %s config %s: ConfigMap name %q is already used by another file template", instance.Name, tpl.Name, configObj.Name)
@@ -363,34 +354,34 @@ func (t *componentFileTemplateTransformer) buildInstanceTemplateConfigs(transCtx
 }
 
 func instanceFileTemplateVars(transCtx *componentTransformContext,
-	dag *graph.DAG, instance *kbappsv1.InstanceTemplate) (map[string]string, sets.Set[string], error) {
+	dag *graph.DAG, instance *kbappsv1.InstanceTemplate) (map[string]string, error) {
 	synth := transCtx.SynthesizeComponent
+	resources := instance.Resources
+	hasResourceOverrides := resources != nil && (len(resources.Requests) > 0 || len(resources.Limits) > 0)
+	inheritsVersion := instance.ServiceVersion == "" || instance.ServiceVersion == synth.ServiceVersion
+	if !hasResourceOverrides && len(instance.VolumeClaimTemplates) == 0 && inheritsVersion {
+		return synth.TemplateVars, nil
+	}
+
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	reader := &varsReader{transCtx.Client, graphCli, dag}
 	vars := slices.Clone(transCtx.CompDef.Spec.Vars)
 	vars = append(vars, synth.SidecarVars...)
-	scoped := component.InstanceTemplateVarScope(synth, vars, instance)
-	if len(scoped) == 0 {
-		return synth.TemplateVars, nil, nil
-	}
 	resolved, err := component.ResolveInstanceTemplateVars(transCtx.Context, reader, synth, vars, instance)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	templateVars := make(map[string]string, len(synth.TemplateVars)+len(resolved))
 	maps.Copy(templateVars, synth.TemplateVars)
 	maps.Copy(templateVars, resolved)
-	return templateVars, scoped, nil
+	return templateVars, nil
 }
 
 func (t *componentFileTemplateTransformer) prepareSpecializedConfigMap(transCtx *componentTransformContext,
-	instanceTemplateName string, tpl component.SynthesizedFileTemplate, variables map[string]any, scopedVars sets.Set[string]) (*corev1.ConfigMap, *corev1.ConfigMap, error) {
-	desired, err := t.buildFileTemplateObject(transCtx, tpl, variables, instanceTemplateName, scopedVars)
+	instanceTemplateName string, tpl component.SynthesizedFileTemplate, variables map[string]any) (*corev1.ConfigMap, *corev1.ConfigMap, error) {
+	desired, err := t.buildFileTemplateObject(transCtx, tpl, variables, instanceTemplateName)
 	if err != nil {
 		return nil, nil, fmt.Errorf("build instance template %s config %s: %w", instanceTemplateName, tpl.Name, err)
-	}
-	if desired == nil {
-		return nil, nil, nil
 	}
 	current := &corev1.ConfigMap{}
 	if err := transCtx.Client.Get(transCtx.Context, client.ObjectKeyFromObject(desired), current); err != nil {
@@ -439,7 +430,7 @@ func (t *componentFileTemplateTransformer) buildFileTemplateObjects(transCtx *co
 			continue
 		}
 
-		obj, err := t.buildFileTemplateObject(transCtx, tpl, fileTemplateVariables(synth.TemplateVars, tpl.Variables), "", nil)
+		obj, err := t.buildFileTemplateObject(transCtx, tpl, fileTemplateVariables(synth.TemplateVars, tpl.Variables), "")
 		if err != nil {
 			return nil, err
 		}
@@ -449,14 +440,14 @@ func (t *componentFileTemplateTransformer) buildFileTemplateObjects(transCtx *co
 }
 
 func (t *componentFileTemplateTransformer) buildFileTemplateObject(transCtx *componentTransformContext,
-	tpl component.SynthesizedFileTemplate, variables map[string]any, instanceTemplateName string, scopedVars sets.Set[string]) (*corev1.ConfigMap, error) {
+	tpl component.SynthesizedFileTemplate, variables map[string]any, instanceTemplateName string) (*corev1.ConfigMap, error) {
 	var (
 		compDef         = transCtx.CompDef
 		synthesizedComp = transCtx.SynthesizeComponent
 	)
 
-	data, err := t.buildFileTemplateData(transCtx, tpl, variables, scopedVars)
-	if err != nil || data == nil {
+	data, err := t.buildFileTemplateData(transCtx, tpl, variables)
+	if err != nil {
 		return nil, err
 	}
 
@@ -503,12 +494,12 @@ func (t *componentFileTemplateTransformer) buildFileTemplateObject(transCtx *com
 }
 
 func (t *componentFileTemplateTransformer) buildFileTemplateData(transCtx *componentTransformContext,
-	tpl component.SynthesizedFileTemplate, variables map[string]any, scopedVars sets.Set[string]) (map[string]string, error) {
+	tpl component.SynthesizedFileTemplate, variables map[string]any) (map[string]string, error) {
 	cm := &corev1.ConfigMap{}
 	if err := transCtx.Client.Get(transCtx.Context, fileTemplateSource(tpl), cm); err != nil {
 		return nil, err
 	}
-	return renderFileTemplateData(tpl.Name, cm.Data, variables, scopedVars)
+	return renderFileTemplateData(tpl.Name, cm.Data, variables)
 }
 
 func fileTemplateSource(tpl component.SynthesizedFileTemplate) types.NamespacedName {
@@ -530,10 +521,9 @@ func fileTemplateVariables(templateVars, configVars map[string]string) map[strin
 	return variables
 }
 
-func renderFileTemplateData(name string, data map[string]string, variables map[string]any, scopedVars sets.Set[string]) (map[string]string, error) {
+func renderFileTemplateData(name string, data map[string]string, variables map[string]any) (map[string]string, error) {
 	rendered := make(map[string]string)
 	tpl := template.New(name).Option("missingkey=error").Funcs(sprig.TxtFuncMap())
-	usesScopedVars := scopedVars == nil
 	for key, val := range data {
 		ptpl, err := tpl.Clone()
 		if err != nil {
@@ -543,15 +533,11 @@ func renderFileTemplateData(name string, data map[string]string, variables map[s
 		if err != nil {
 			return nil, err
 		}
-		usesScopedVars = usesScopedVars || component.TemplateUsesVars(ptpl, scopedVars)
 		var buf strings.Builder
 		if err = ptpl.Execute(&buf, variables); err != nil {
 			return nil, err
 		}
 		rendered[key] = buf.String()
-	}
-	if !usesScopedVars {
-		return nil, nil
 	}
 	return rendered, nil
 }

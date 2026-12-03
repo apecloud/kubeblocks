@@ -446,18 +446,8 @@ func (t *componentFileTemplateTransformer) buildFileTemplateObject(transCtx *com
 	}
 
 	configHash := tpl.ConfigHash
-	switch {
-	case configHash == nil:
+	if configHash == nil || instanceTemplateName != "" {
 		hash, err := intctrlutil.ComputeHash(data)
-		if err != nil {
-			return nil, err
-		}
-		configHash = &hash
-	case instanceTemplateName != "":
-		hash, err := intctrlutil.ComputeHash(struct {
-			Version string
-			Data    map[string]string
-		}{*configHash, data})
 		if err != nil {
 			return nil, err
 		}

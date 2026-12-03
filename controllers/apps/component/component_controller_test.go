@@ -2703,7 +2703,10 @@ var _ = Describe("Component Controller", func() {
 
 		It("publishes and retires a specialized InstanceTemplate configuration", func() {
 			createCompObj(defaultCompName, compDefObj.Name, func(f *testapps.MockComponentFactory) {
-				f.SetReplicas(2).AddInstances(kbappsv1.InstanceTemplate{
+				f.SetReplicas(2).SetConfigs([]kbappsv1.ClusterComponentConfig{{
+					Name:       ptr.To(fileTemplate),
+					ConfigHash: ptr.To("shared-v1"),
+				}}).AddInstances(kbappsv1.InstanceTemplate{
 					Name: "canary",
 					Configs: []kbappsv1.ClusterComponentConfig{{
 						Name:      ptr.To(fileTemplate),
@@ -2736,12 +2739,24 @@ var _ = Describe("Component Controller", func() {
 			})).Should(Succeed())
 			Eventually(testapps.CheckObj(&testCtx, baseKey, func(g Gomega, cm *corev1.ConfigMap) {
 				g.Expect(cm.Data).To(HaveKeyWithValue("level", "info"))
+				g.Expect(cm.Annotations).To(HaveKeyWithValue(constant.CMInsConfigurationHashLabelKey, "shared-v1"))
 			})).Should(Succeed())
 			Eventually(testapps.CheckObj(&testCtx, specialKey, func(g Gomega, cm *corev1.ConfigMap) {
 				g.Expect(cm.Data).To(HaveKeyWithValue("level", "info"))
 				owner := metav1.GetControllerOf(cm)
 				g.Expect(owner).NotTo(BeNil())
 				g.Expect(owner.UID).To(Equal(compObj.UID))
+			})).Should(Succeed())
+
+			Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+				comp.Spec.Configs[0].ConfigHash = ptr.To("shared-v2")
+			})()).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
+				g.Expect(its.Spec.Configs).To(HaveLen(1))
+				g.Expect(its.Spec.Configs[0].ConfigHash).To(HaveValue(Equal("shared-v2")))
+				g.Expect(its.Spec.Instances[0].Configs).To(HaveLen(1))
+				config := its.Spec.Instances[0].Configs[0]
+				g.Expect(config.ConfigHash).To(HaveValue(Equal(firstHash)))
 			})).Should(Succeed())
 
 			Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {

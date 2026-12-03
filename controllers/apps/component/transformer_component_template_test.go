@@ -441,15 +441,15 @@ var _ = Describe("file templates transformer test", func() {
 			transCtx.Component.Spec.ServiceVersion = "1.0"
 			reader.Objects = append(reader.Objects, transCtx.Component)
 			transCtx.SynthesizeComponent.FileTemplates[0].Config = true
-			logConfCM.Data["server.conf"] = "{{.MEMORY}}/{{.VERSION}}/{{.SIDECAR}}"
 			transCtx.SynthesizeComponent.Instances = []appsv1.InstanceTemplate{{
 				Name: "large", ServiceVersion: "2.0",
 				Resources: &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")}},
 			}}
 
-			sharedName := fileTemplateObjectName(transCtx.SynthesizeComponent, "logConf")
-			shared, err := transformer.buildFileTemplateObject(transCtx, sharedName, map[string]string{"server.conf": "previous"}, nil, "")
+			logConfCM.Data["server.conf"] = "previous"
+			shared, err := transformer.buildFileTemplateObject(transCtx, transCtx.SynthesizeComponent.FileTemplates[0], nil, "")
 			Expect(err).NotTo(HaveOccurred())
+			logConfCM.Data["server.conf"] = "{{.MEMORY}}/{{.VERSION}}/{{.SIDECAR}}"
 			transCtx.SynthesizeComponent.StaticLabels = map[string]string{constant.KBAppInstanceTemplateLabelKey: "inherited"}
 			shared.Labels[constant.KBAppInstanceTemplateLabelKey] = "inherited"
 			reader.Objects = append(reader.Objects, shared)
@@ -492,7 +492,7 @@ var _ = Describe("file templates transformer test", func() {
 			checkAssistantObject("ConfigMap", transCtx.Component.Namespace, specialized.Name)
 		})
 
-		It("reuses the Component render when merged file variables match", func() {
+		It("uses explicit file variables over the InstanceTemplate vars", func() {
 			transCtx.CompDef.Spec.Vars = []appsv1.EnvVar{{
 				Name: "MEMORY", ValueFrom: &appsv1.VarSource{ResourceVarRef: &appsv1.ResourceVarSelector{
 					ResourceVars: appsv1.ResourceVars{Memory: ptr.To(appsv1.VarRequired)},
@@ -501,7 +501,7 @@ var _ = Describe("file templates transformer test", func() {
 			transCtx.Component.Spec.Resources.Requests = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2Gi")}
 			reader.Objects = append(reader.Objects, transCtx.Component)
 			transCtx.SynthesizeComponent.FileTemplates[0].Config = true
-			logConfCM.Data["server.conf"] = "{{ .MEMORY }}/{{ randAlphaNum 64 }}"
+			logConfCM.Data["server.conf"] = "{{ .MEMORY }}"
 			transCtx.SynthesizeComponent.Instances = []appsv1.InstanceTemplate{{
 				Name:      "large",
 				Resources: &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")}},
@@ -513,10 +513,12 @@ var _ = Describe("file templates transformer test", func() {
 			Expect((&componentVarsTransformer{}).Transform(transCtx, dag)).To(Succeed())
 			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
 
-			Expect(specializedConfigMaps()).To(BeEmpty())
+			Expect(specializedConfigMaps()).To(HaveLen(1))
+			obj := specializedConfigMaps()[0]
+			Expect(obj.Data["server.conf"]).To(Equal("2147483648"))
 			config := transCtx.SynthesizeComponent.InstanceConfigs["large"][0]
 			Expect(config.Parameters).To(HaveKeyWithValue("MEMORY", "2147483648"))
-			Expect(config.Volume).To(BeNil())
+			Expect(config.Volume.ConfigMapName).To(Equal(obj.Name))
 		})
 
 		It("inherits variables and accepts a named template source override", func() {
@@ -533,7 +535,7 @@ var _ = Describe("file templates transformer test", func() {
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["large"][0].Parameters).To(HaveKeyWithValue("MODE", "normal"))
 		})
 
-		It("shares identical rendered content while preserving different action parameters", func() {
+		It("retains the declared override and action parameters for identical rendered content", func() {
 			transCtx.SynthesizeComponent.FileTemplates[0].Config = true
 			transCtx.SynthesizeComponent.FileTemplates[0].Variables = map[string]string{"PORT": "1000"}
 			logConfCM.Data["server.conf"] = "constant"
@@ -544,12 +546,14 @@ var _ = Describe("file templates transformer test", func() {
 			}
 
 			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
-			Expect(specializedConfigMaps()).To(BeEmpty())
+			Expect(specializedConfigMaps()).To(HaveLen(1))
+			obj := specializedConfigMaps()[0]
+			Expect(obj.Data["server.conf"]).To(Equal("constant"))
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["same"]).To(BeEmpty())
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["disabled"]).To(BeEmpty())
 			config := transCtx.SynthesizeComponent.InstanceConfigs["different"][0]
 			Expect(config.Parameters).To(HaveKeyWithValue("PORT", "2000"))
-			Expect(config.Volume).To(BeNil())
+			Expect(config.Volume.ConfigMapName).To(Equal(obj.Name))
 		})
 
 		It("validates every rendered template before scheduling ConfigMap changes", func() {

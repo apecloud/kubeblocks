@@ -2707,7 +2707,7 @@ var _ = Describe("Component Controller", func() {
 					Name: "canary",
 					Configs: []kbappsv1.ClusterComponentConfig{{
 						Name:      ptr.To(fileTemplate),
-						Variables: map[string]string{"LOG_LEVEL": "debug"},
+						Variables: map[string]string{"LOG_LEVEL": "info"},
 					}},
 				})
 			})
@@ -2738,7 +2738,7 @@ var _ = Describe("Component Controller", func() {
 				g.Expect(cm.Data).To(HaveKeyWithValue("level", "info"))
 			})).Should(Succeed())
 			Eventually(testapps.CheckObj(&testCtx, specialKey, func(g Gomega, cm *corev1.ConfigMap) {
-				g.Expect(cm.Data).To(HaveKeyWithValue("level", "debug"))
+				g.Expect(cm.Data).To(HaveKeyWithValue("level", "info"))
 				owner := metav1.GetControllerOf(cm)
 				g.Expect(owner).NotTo(BeNil())
 				g.Expect(owner.UID).To(Equal(compObj.UID))
@@ -2764,6 +2764,20 @@ var _ = Describe("Component Controller", func() {
 			})).Should(Succeed())
 			Eventually(testapps.CheckObj(&testCtx, specialKey, func(g Gomega, cm *corev1.ConfigMap) {
 				g.Expect(cm.Data).To(HaveKeyWithValue("level", "trace"))
+			})).Should(Succeed())
+
+			Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+				comp.Spec.Instances[0].Configs[0].Variables["LOG_LEVEL"] = "info"
+			})()).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
+				g.Expect(its.Spec.Instances[0].Configs).To(HaveLen(1))
+				config := its.Spec.Instances[0].Configs[0]
+				g.Expect(config.Volume).NotTo(BeNil())
+				g.Expect(config.Volume.ConfigMapName).To(Equal(specialKey.Name))
+				g.Expect(ptr.Deref(config.ConfigHash, "")).To(Equal(firstHash))
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, specialKey, func(g Gomega, cm *corev1.ConfigMap) {
+				g.Expect(cm.Data).To(HaveKeyWithValue("level", "info"))
 			})).Should(Succeed())
 
 			Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {

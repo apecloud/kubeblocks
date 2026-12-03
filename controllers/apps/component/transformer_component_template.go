@@ -300,12 +300,6 @@ func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *
 func (t *componentFileTemplateTransformer) buildInstanceTemplateConfigs(transCtx *componentTransformContext,
 	dag *graph.DAG, running, desired map[string]*corev1.ConfigMap) error {
 	synth := transCtx.SynthesizeComponent
-	baseTemplates := make(map[string]component.SynthesizedFileTemplate)
-	for _, tpl := range synth.FileTemplates {
-		if tpl.Config {
-			baseTemplates[tpl.Name] = tpl
-		}
-	}
 	synth.InstanceConfigs = make(map[string][]workloads.ConfigTemplate)
 	for i := range synth.Instances {
 		instance := &synth.Instances[i]
@@ -320,53 +314,36 @@ func (t *componentFileTemplateTransformer) buildInstanceTemplateConfigs(transCtx
 		if err != nil {
 			return err
 		}
-		for _, tpl := range templates {
-			baseName := fileTemplateObjectName(synth, tpl.Name)
-			base := desired[baseName]
-			baseTpl := baseTemplates[tpl.Name]
-			variables := fileTemplateVariables(templateVars, tpl.Variables)
-			var data map[string]string
-			if base == nil || fileTemplateSource(tpl) != fileTemplateSource(baseTpl) ||
-				!maps.Equal(variables, fileTemplateVariables(synth.TemplateVars, baseTpl.Variables)) {
-				data, err = t.buildFileTemplateData(transCtx, tpl, variables)
-				if err != nil {
-					return fmt.Errorf("render instance template %s config %s: %w", instance.Name, tpl.Name, err)
-				}
-			} else {
-				data = base.Data
+		overrides := sets.New[string]()
+		for _, config := range instance.Configs {
+			if config.ConfigMap != nil || len(config.Variables) > 0 {
+				overrides.Insert(ptr.Deref(config.Name, ""))
 			}
-			sameData := base != nil && reflect.DeepEqual(base.Data, data)
-			current, configObj := running[baseName], base
-			if !sameData {
-				current, configObj, err = t.prepareSpecializedConfigMap(transCtx, instance.Name, tpl, data)
-				if err != nil {
-					return err
-				}
-				if _, exists := desired[configObj.Name]; exists {
-					return fmt.Errorf("instance template %s config %s: ConfigMap name %q is already used by another file template", instance.Name, tpl.Name, configObj.Name)
-				}
-				desired[configObj.Name] = configObj
-				if current == nil {
-					delete(running, configObj.Name)
-				} else {
-					running[configObj.Name] = current
-				}
+		}
+		for _, tpl := range templates {
+			variables := fileTemplateVariables(templateVars, tpl.Variables)
+			// An explicit override keeps its mount even when its files match the Component's.
+			if !overrides.Has(tpl.Name) && maps.Equal(variables, fileTemplateVariables(synth.TemplateVars, tpl.Variables)) {
+				continue
+			}
+			current, configObj, err := t.prepareSpecializedConfigMap(transCtx, instance.Name, tpl, variables)
+			if err != nil {
+				return err
+			}
+			if _, exists := desired[configObj.Name]; exists {
+				return fmt.Errorf("instance template %s config %s: ConfigMap name %q is already used by another file template", instance.Name, tpl.Name, configObj.Name)
+			}
+			desired[configObj.Name] = configObj
+			if current == nil {
+				delete(running, configObj.Name)
+			} else {
+				running[configObj.Name] = current
 			}
 			config := t.buildConfigTemplate(transCtx, tpl, current, configObj)
-			if sameData {
-				baseConfig, found := slices.BinarySearchFunc(synth.Configs, config.Name, func(config workloads.ConfigTemplate, name string) int {
-					return strings.Compare(config.Name, name)
-				})
-				if found && reflect.DeepEqual(config, synth.Configs[baseConfig]) {
-					continue
-				}
-				config.Volume = nil
-			} else {
-				if config.Volume == nil {
-					return fmt.Errorf("instance template %s config %s has no ConfigMap volume %s", instance.Name, tpl.Name, tpl.VolumeName)
-				}
-				config.Volume = &workloads.ConfigVolumeBinding{ConfigMapName: configObj.Name}
+			if config.Volume == nil {
+				return fmt.Errorf("instance template %s config %s has no ConfigMap volume %s", instance.Name, tpl.Name, tpl.VolumeName)
 			}
+			config.Volume = &workloads.ConfigVolumeBinding{ConfigMapName: configObj.Name}
 			synth.InstanceConfigs[instance.Name] = append(synth.InstanceConfigs[instance.Name], config)
 		}
 		slices.SortFunc(synth.InstanceConfigs[instance.Name], func(a, b workloads.ConfigTemplate) int {
@@ -401,22 +378,10 @@ func instanceFileTemplateVars(transCtx *componentTransformContext,
 }
 
 func (t *componentFileTemplateTransformer) prepareSpecializedConfigMap(transCtx *componentTransformContext,
-	instanceTemplateName string, tpl component.SynthesizedFileTemplate, data map[string]string) (*corev1.ConfigMap, *corev1.ConfigMap, error) {
-	configHash := tpl.ConfigHash
-	if configHash != nil {
-		hash, err := intctrlutil.ComputeHash(struct {
-			Version string
-			Data    map[string]string
-		}{*configHash, data})
-		if err != nil {
-			return nil, nil, err
-		}
-		configHash = &hash
-	}
-	name := fmt.Sprintf("%s-%s-%s", transCtx.SynthesizeComponent.FullCompName, instanceTemplateName, tpl.Name)
-	desired, err := t.buildFileTemplateObject(transCtx, name, data, configHash, instanceTemplateName)
+	instanceTemplateName string, tpl component.SynthesizedFileTemplate, variables map[string]any) (*corev1.ConfigMap, *corev1.ConfigMap, error) {
+	desired, err := t.buildFileTemplateObject(transCtx, tpl, variables, instanceTemplateName)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("build instance template %s config %s: %w", instanceTemplateName, tpl.Name, err)
 	}
 	current := &corev1.ConfigMap{}
 	if err := transCtx.Client.Get(transCtx.Context, client.ObjectKeyFromObject(desired), current); err != nil {
@@ -425,7 +390,7 @@ func (t *componentFileTemplateTransformer) prepareSpecializedConfigMap(transCtx 
 		}
 		current = nil
 	} else if !model.IsOwnerOf(transCtx.Component, current) {
-		return nil, nil, fmt.Errorf("instance template %s config %s: ConfigMap name %q conflicts with an existing ConfigMap", instanceTemplateName, tpl.Name, name)
+		return nil, nil, fmt.Errorf("instance template %s config %s: ConfigMap name %q conflicts with an existing ConfigMap", instanceTemplateName, tpl.Name, desired.Name)
 	}
 	if current != nil {
 		desired.ResourceVersion = current.ResourceVersion
@@ -465,11 +430,7 @@ func (t *componentFileTemplateTransformer) buildFileTemplateObjects(transCtx *co
 			continue
 		}
 
-		data, err := t.buildFileTemplateData(transCtx, tpl, fileTemplateVariables(synth.TemplateVars, tpl.Variables))
-		if err != nil {
-			return nil, err
-		}
-		obj, err := t.buildFileTemplateObject(transCtx, fileTemplateObjectName(synth, tpl.Name), data, tpl.ConfigHash, "")
+		obj, err := t.buildFileTemplateObject(transCtx, tpl, fileTemplateVariables(synth.TemplateVars, tpl.Variables), "")
 		if err != nil {
 			return nil, err
 		}
@@ -479,20 +440,40 @@ func (t *componentFileTemplateTransformer) buildFileTemplateObjects(transCtx *co
 }
 
 func (t *componentFileTemplateTransformer) buildFileTemplateObject(transCtx *componentTransformContext,
-	name string, data map[string]string, configHash *string, instanceTemplateName string) (*corev1.ConfigMap, error) {
+	tpl component.SynthesizedFileTemplate, variables map[string]any, instanceTemplateName string) (*corev1.ConfigMap, error) {
 	var (
 		compDef         = transCtx.CompDef
 		synthesizedComp = transCtx.SynthesizeComponent
 	)
 
-	if configHash == nil {
+	data, err := t.buildFileTemplateData(transCtx, tpl, variables)
+	if err != nil {
+		return nil, err
+	}
+
+	configHash := tpl.ConfigHash
+	switch {
+	case configHash == nil:
 		hash, err := intctrlutil.ComputeHash(data)
+		if err != nil {
+			return nil, err
+		}
+		configHash = &hash
+	case instanceTemplateName != "":
+		hash, err := intctrlutil.ComputeHash(struct {
+			Version string
+			Data    map[string]string
+		}{*configHash, data})
 		if err != nil {
 			return nil, err
 		}
 		configHash = &hash
 	}
 
+	name := fileTemplateObjectName(synthesizedComp, tpl.Name)
+	if instanceTemplateName != "" {
+		name = fmt.Sprintf("%s-%s-%s", synthesizedComp.FullCompName, instanceTemplateName, tpl.Name)
+	}
 	obj := builder.NewConfigMapBuilder(synthesizedComp.Namespace, name).
 		AddLabelsInMap(synthesizedComp.StaticLabels).
 		AddLabelsInMap(constant.GetCompLabelsWithDef(synthesizedComp.ClusterName, synthesizedComp.Name, compDef.Name)).

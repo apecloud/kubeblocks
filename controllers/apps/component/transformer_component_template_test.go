@@ -21,7 +21,6 @@ package component
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"testing"
 
@@ -35,7 +34,6 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
@@ -48,52 +46,80 @@ import (
 )
 
 func TestSpecializedConfigMapDeletionWaitsForReferences(t *testing.T) {
-	for _, reference := range []string{"desired config", "published workload", "instance", "assistant reference", "terminating pod", "none"} {
-		t.Run(reference, func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		keep bool
+		wait bool
+	}{
+		{name: "desired config", keep: true},
+		{name: "published workload", keep: true, wait: true},
+		{name: "published assistant object", keep: true, wait: true},
+		{name: "active instance switching", keep: true, wait: true},
+		{name: "active instance switched"},
+		{name: "active instance switched with another update pending"},
+		{name: "active absent instance switching", keep: true, wait: true},
+		{name: "status from previous generation", keep: true, wait: true},
+		{name: "flat name reassigned to default", keep: true, wait: true},
+		{name: "same mount on unrelated default instance"},
+		{name: "retiring instance present"},
+		{name: "offline instance present"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			comp, synth, scheme := instanceConfigFixture(t)
 			cm := managedSpecializedConfigMap(comp, "retired")
 			cm.Finalizers = []string{constant.DBComponentFinalizerName}
-			if reference == "desired config" {
+			if tc.name == "desired config" {
 				synth.Instances = []appsv1.InstanceTemplate{{Name: "canary", Replicas: ptr.To(int32(1))}}
+				synth.InstanceConfigs = map[string][]workloads.ConfigTemplate{"canary": {{
+					Name: "main", Volume: &workloads.ConfigVolumeBinding{ConfigMapName: cm.Name},
+				}}}
 			}
 			running, err := component.BuildInstanceSet(synth, &appsv1.ComponentDefinition{})
 			if err != nil {
 				t.Fatal(err)
 			}
-			objects := []client.Object{cm, running}
-			spec := corev1.PodSpec{Volumes: []corev1.Volume{{Name: "old", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: cm.Name}}}}}}
-			if reference == "desired config" {
-				synth.InstanceConfigs = map[string][]workloads.ConfigTemplate{"canary": {{
-					Name: "main", Volume: &workloads.ConfigVolumeBinding{ConfigMapName: cm.Name},
-				}}}
+			running.Generation = 2
+			running.Status.ObservedGeneration = 2
+			running.Status.Conditions = []metav1.Condition{{Type: string(workloads.InstanceReady), ObservedGeneration: 2}}
+			status := workloads.InstanceStatus{
+				PodName: running.Name + "-canary-0", TemplateName: ptr.To("canary"),
+				DesiredState: workloads.InstanceDesiredStateActive, CurrentState: workloads.InstanceCurrentStatePresent,
+				CurrentRevision: "old", UpdateRevision: "new",
 			}
-			if reference == "published workload" {
+			switch tc.name {
+			case "published workload":
 				running.Spec.Instances = []workloads.InstanceTemplate{{Name: "removed", Replicas: ptr.To(int32(0)), Configs: []workloads.ConfigTemplate{{Name: "main", Volume: &workloads.ConfigVolumeBinding{VolumeName: "old", ConfigMapName: cm.Name}}}}}
+			case "published assistant object":
+				running.Spec.InstanceAssistantObjects = []corev1.ObjectReference{{Kind: "ConfigMap", Namespace: cm.Namespace, Name: cm.Name}}
+			case "active instance switching":
+				running.Status.InstanceStatus = []workloads.InstanceStatus{status}
+			case "active instance switched", "active instance switched with another update pending":
+				status.CurrentRevision = status.UpdateRevision
+				status.UpToDate = tc.name == "active instance switched"
+				running.Status.InstanceStatus = []workloads.InstanceStatus{status}
+			case "active absent instance switching":
+				status.CurrentState, status.CurrentRevision = workloads.InstanceCurrentStateAbsent, ""
+				running.Status.InstanceStatus = []workloads.InstanceStatus{status}
+			case "status from previous generation":
+				running.Status.Conditions[0].ObservedGeneration = 1
+			case "flat name reassigned to default":
+				status.PodName, status.TemplateName = running.Name+"-0", ptr.To("")
+				running.Status.InstanceStatus = []workloads.InstanceStatus{status}
+			case "same mount on unrelated default instance":
+				status.PodName, status.TemplateName = running.Name+"-0", ptr.To("")
+				status.CurrentRevision = status.UpdateRevision
+				running.Status.InstanceStatus = []workloads.InstanceStatus{status}
+			case "retiring instance present":
+				status.DesiredState = workloads.InstanceDesiredStateReleased
+				running.Status.InstanceStatus = []workloads.InstanceStatus{status}
+			case "offline instance present":
+				status.DesiredState = workloads.InstanceDesiredStateOffline
+				running.Status.InstanceStatus = []workloads.InstanceStatus{status}
 			}
-			if reference == "instance" || reference == "assistant reference" {
-				inst := &workloads.Instance{ObjectMeta: metav1.ObjectMeta{Name: comp.Name + "-0", Namespace: comp.Namespace, Labels: constant.GetCompLabels("db", "mysql")}}
-				if reference == "instance" {
-					inst.Spec.Template.Spec = spec
-				} else {
-					inst.Spec.InstanceAssistantObjects = []workloads.InstanceAssistantObject{{ConfigMap: cm}}
-				}
-				objects = append(objects, inst)
-			}
-			if reference == "terminating pod" {
-				objects = append(objects, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: comp.Name + "-0", Namespace: comp.Namespace, Labels: constant.GetCompLabels("db", "mysql"), DeletionTimestamp: ptr.To(metav1.Now()), Finalizers: []string{"hold"}}, Spec: spec})
-			}
-			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm, running).Build()
 			plan, err := workloadConfigPlan(t, cli, comp, synth, running)
-			shouldExist := reference != "none"
-			waitingForReferences := shouldExist && reference != "desired config"
-			if err != nil && !intctrlutil.IsDelayedRequeueError(err) {
-				t.Fatal(err)
-			}
-			if waitingForReferences && !intctrlutil.IsDelayedRequeueError(err) {
-				t.Fatalf("expected retry while old reference exists, got %v", err)
-			}
-			if reference == "desired config" && err != nil {
-				t.Fatalf("unexpected retry for desired configuration: %v", err)
+			if (tc.wait && !intctrlutil.IsDelayedRequeueError(err)) || (!tc.wait && err != nil) {
+				t.Fatalf("expected delayed requeue=%t, got %v", tc.wait, err)
 			}
 			pending := &corev1.ConfigMap{}
 			if err := cli.Get(context.Background(), client.ObjectKeyFromObject(cm), pending); err != nil || len(pending.Finalizers) != 1 {
@@ -103,17 +129,17 @@ func TestSpecializedConfigMapDeletionWaitsForReferences(t *testing.T) {
 				t.Fatal(err)
 			}
 			err = cli.Get(context.Background(), client.ObjectKeyFromObject(cm), &corev1.ConfigMap{})
-			if shouldExist && err != nil {
+			if tc.keep && err != nil {
 				t.Fatalf("referenced ConfigMap deleted: %v", err)
 			}
-			if !shouldExist && !apierrors.IsNotFound(err) {
+			if !tc.keep && !apierrors.IsNotFound(err) {
 				t.Fatalf("unreferenced ConfigMap not deleted: %v", err)
 			}
 		})
 	}
 }
 
-func TestInstanceConfigIncompleteObservationDoesNotBlockPublication(t *testing.T) {
+func TestInstanceConfigDeletionWaitDoesNotBlockPublication(t *testing.T) {
 	comp, synth, scheme := instanceConfigFixture(t)
 	cm := managedSpecializedConfigMap(comp, "retired")
 	removedShared := managedSpecializedConfigMap(comp, "removed-shared")
@@ -123,13 +149,10 @@ func TestInstanceConfigIncompleteObservationDoesNotBlockPublication(t *testing.T
 		t.Fatal(err)
 	}
 	synth.PodSpec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
-	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm, removedShared, running).Build()
-	cli := interceptor.NewClient(base, interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-		if _, ok := list.(*workloads.InstanceList); ok {
-			return errors.New("instance list unavailable")
-		}
-		return c.List(ctx, list, opts...)
-	}})
+	running.Generation = 2
+	running.Status.ObservedGeneration = 2
+	running.Status.Conditions = []metav1.Condition{{Type: string(workloads.InstanceReady), ObservedGeneration: 1}}
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm, removedShared, running).Build()
 	plan, err := workloadConfigPlan(t, cli, comp, synth, running)
 	if !intctrlutil.IsDelayedRequeueError(err) {
 		t.Fatalf("expected retry: %v", err)
@@ -142,7 +165,7 @@ func TestInstanceConfigIncompleteObservationDoesNotBlockPublication(t *testing.T
 		t.Fatal(err)
 	}
 	if current.Spec.Template.Spec.Containers[0].Resources.Requests.Cpu().String() != "1" {
-		t.Fatal("unavailable GC observation blocked normal publication")
+		t.Fatal("waiting to delete the ConfigMap blocked normal publication")
 	}
 	if err := cli.Get(context.Background(), client.ObjectKeyFromObject(cm), &corev1.ConfigMap{}); err != nil {
 		t.Fatalf("ConfigMap deleted without complete reference observations: %v", err)

@@ -33,6 +33,7 @@ import (
 	"github.com/Masterminds/sprig/v3"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -45,6 +46,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/builder"
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	"github.com/apecloud/kubeblocks/pkg/controller/graph"
+	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
@@ -222,56 +224,54 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 	for _, configs := range synth.InstanceConfigs {
 		retainConfigMapBindings(retained, configs)
 	}
-	var pending []*corev1.ConfigMap
+	its := transCtx.RunningWorkload
+	published := sets.New[string]()
+	retainInstanceSetConfigMaps(published, its)
+	pending := false
 	for name := range toDelete {
 		cm := running[name]
-		if cm.Labels[constant.KBAppInstanceTemplateLabelKey] == "" {
+		templateName := cm.Labels[constant.KBAppInstanceTemplateLabelKey]
+		switch {
+		case templateName == "":
 			graphCli.Delete(dag, cm)
-		} else if !retained.Has(name) && model.IsOwnerOf(transCtx.Component, cm) {
-			pending = append(pending, cm)
-		}
-	}
-	if len(pending) == 0 {
-		return nil
-	}
-
-	runningITS := transCtx.RunningWorkload
-	if runningITS != nil && runningITS.Status.ObservedGeneration != runningITS.Generation {
-		return configMapDeletionWait("waiting for workload to observe the published configs")
-	}
-	retainInstanceSetConfigMaps(retained, runningITS)
-	namespace := client.InNamespace(transCtx.Component.Namespace)
-	labels := client.MatchingLabels(constant.GetCompLabels(synth.ClusterName, synth.Name))
-	instances := &workloads.InstanceList{}
-	if err := transCtx.Client.List(transCtx.Context, instances, namespace, labels); err != nil {
-		return configMapDeletionWait("waiting for complete ConfigMap reference observations: " + err.Error())
-	}
-	for _, instance := range instances.Items {
-		retainPodConfigMaps(retained, &instance.Spec.Template.Spec)
-		for _, assistant := range instance.Spec.InstanceAssistantObjects {
-			if cm := assistant.ConfigMap; cm != nil && cm.Namespace == transCtx.Component.Namespace {
-				retained.Insert(cm.Name)
-			}
-		}
-	}
-	pods := &corev1.PodList{}
-	if err := transCtx.Client.List(transCtx.Context, pods, namespace, labels); err != nil {
-		return configMapDeletionWait("waiting for complete ConfigMap reference observations: " + err.Error())
-	}
-	for _, pod := range pods.Items {
-		retainPodConfigMaps(retained, &pod.Spec)
-	}
-
-	for _, cm := range pending {
-		if !retained.Has(cm.Name) {
+		case retained.Has(name) || !model.IsOwnerOf(transCtx.Component, cm):
+			continue
+		case published.Has(name) || configMapSwitchPending(its, templateName):
+			pending = true
+		default:
 			graphCli.Delete(dag, cm)
 		}
 	}
-	return configMapDeletionWait("waiting to delete removed file template ConfigMaps")
+	if pending {
+		return intctrlutil.NewDelayedRequeueError(time.Second, "waiting for workload config changes before deleting ConfigMaps")
+	}
+	return nil
 }
 
-func configMapDeletionWait(reason string) error {
-	return intctrlutil.NewDelayedRequeueError(time.Second, reason)
+func configMapSwitchPending(its *workloads.InstanceSet, templateName string) bool {
+	if its == nil {
+		return false
+	}
+	// The readiness condition is refreshed together with the instance observations.
+	condition := meta.FindStatusCondition(its.Status.Conditions, string(workloads.InstanceReady))
+	if condition == nil || condition.ObservedGeneration != its.Generation {
+		return true
+	}
+	for _, status := range its.Status.InstanceStatus {
+		if status.EffectiveDesiredState() != workloads.InstanceDesiredStateActive || status.UpToDate ||
+			(status.CurrentRevision != "" && status.CurrentRevision == status.UpdateRevision) {
+			continue
+		}
+		if status.TemplateName == nil || *status.TemplateName == templateName {
+			return true
+		}
+		// Flat names can survive a template change.
+		namedTemplate, _, err := instancetemplate.GetTemplateNameAndOrdinal(its.Name, status.PodName)
+		if err != nil || namedTemplate == "" || namedTemplate == templateName {
+			return true
+		}
+	}
+	return false
 }
 
 func retainInstanceSetConfigMaps(retained sets.Set[string], its *workloads.InstanceSet) {
@@ -280,6 +280,11 @@ func retainInstanceSetConfigMaps(retained sets.Set[string], its *workloads.Insta
 	}
 	retainPodConfigMaps(retained, &its.Spec.Template.Spec)
 	retainInstanceTemplateConfigMaps(retained, its.Spec.Instances)
+	for _, ref := range its.Spec.InstanceAssistantObjects {
+		if ref.Kind == "ConfigMap" && ref.Namespace == its.Namespace {
+			retained.Insert(ref.Name)
+		}
+	}
 }
 
 func retainInstanceTemplateConfigMaps(retained sets.Set[string], instances []workloads.InstanceTemplate) {

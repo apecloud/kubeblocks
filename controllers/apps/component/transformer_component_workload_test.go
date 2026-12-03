@@ -116,6 +116,7 @@ func workloadConfigPlan(t *testing.T, cli client.Client, comp *appsv1.Component,
 		return builder.defaultWalkFunc(v)
 	}}
 	configErr := transformer.handleTemplateObjectChanges(transCtx, dag, runningConfigMaps, desiredConfigMaps)
+	transformer.addFileTemplateAssistantObjects(transCtx, desiredConfigMaps)
 	if err := (&componentWorkloadTransformer{Client: cli}).Transform(transCtx, dag); err != nil {
 		return plan, err
 	}

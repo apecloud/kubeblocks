@@ -271,8 +271,8 @@ func (t *componentFileTemplateTransformer) newVolume(tpl component.SynthesizedFi
 	return vol
 }
 
-func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *componentTransformContext, dag *graph.DAG) (
-	map[string]*corev1.ConfigMap, map[string]*corev1.ConfigMap, error) {
+func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *componentTransformContext,
+	dag *graph.DAG) (map[string]*corev1.ConfigMap, map[string]*corev1.ConfigMap, error) {
 	running, err := t.getFileTemplateObjects(transCtx)
 	if err != nil {
 		return nil, nil, err

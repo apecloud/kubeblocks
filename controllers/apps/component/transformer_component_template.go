@@ -53,7 +53,8 @@ import (
 )
 
 const (
-	kubeBlockFileTemplateLabelKey = "apps.kubeblocks.io/file-template"
+	kubeBlockFileTemplateLabelKey   = "apps.kubeblocks.io/file-template"
+	fileTemplateFlatOrdinalLabelKey = "apps.kubeblocks.io/file-template-flat-ordinal"
 )
 
 type componentFileTemplateTransformer struct{}
@@ -208,6 +209,12 @@ func (t *componentFileTemplateTransformer) prepareSpecializedConfigMap(transCtx 
 	if current != nil {
 		desired.ResourceVersion = current.ResourceVersion
 	}
+	// A flat-named instance can keep this mount after the workload changes naming modes.
+	if transCtx.SynthesizeComponent.FlatInstanceOrdinal || (current != nil && current.Labels[fileTemplateFlatOrdinalLabelKey] == "true") {
+		desired.Labels[fileTemplateFlatOrdinalLabelKey] = "true"
+	} else {
+		delete(desired.Labels, fileTemplateFlatOrdinalLabelKey)
+	}
 	return current, desired, nil
 }
 
@@ -236,7 +243,7 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 			graphCli.Delete(dag, cm)
 		case retained.Has(name) || !model.IsOwnerOf(transCtx.Component, cm):
 			continue
-		case published.Has(name) || configMapSwitchPending(its, templateName):
+		case published.Has(name) || configMapSwitchPending(its, templateName, cm.Labels[fileTemplateFlatOrdinalLabelKey] == "true"):
 			pending = true
 		default:
 			graphCli.Delete(dag, cm)
@@ -248,7 +255,7 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 	return nil
 }
 
-func configMapSwitchPending(its *workloads.InstanceSet, templateName string) bool {
+func configMapSwitchPending(its *workloads.InstanceSet, templateName string, flatOrdinal bool) bool {
 	if its == nil {
 		return false
 	}
@@ -265,10 +272,11 @@ func configMapSwitchPending(its *workloads.InstanceSet, templateName string) boo
 		if status.TemplateName == nil || *status.TemplateName == templateName {
 			return true
 		}
-		// Flat names can survive a template change.
-		namedTemplate, _, err := instancetemplate.GetTemplateNameAndOrdinal(its.Name, status.PodName)
-		if err != nil || namedTemplate == "" || namedTemplate == templateName {
-			return true
+		if flatOrdinal || its.Spec.FlatInstanceOrdinal {
+			namedTemplate, _, err := instancetemplate.GetTemplateNameAndOrdinal(its.Name, status.PodName)
+			if err != nil || namedTemplate == "" {
+				return true
+			}
 		}
 	}
 	return false

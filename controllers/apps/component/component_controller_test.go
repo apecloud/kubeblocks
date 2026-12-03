@@ -2778,14 +2778,29 @@ var _ = Describe("Component Controller", func() {
 					g.Expect(tmpl.Configs[0].Volume.ConfigMapName).To(Equal(baseKey.Name))
 				}
 			})).Should(Succeed())
-			// This suite runs the Component controller. Acknowledge the new
-			// InstanceSet generation as its controller would in the absence of Pods.
+			// This suite runs the Component controller. Report the applied workload configuration.
 			Eventually(func() error {
 				its := &workloads.InstanceSet{}
 				if err := testCtx.Cli.Get(testCtx.Ctx, compKey, its); err != nil {
 					return err
 				}
 				its.Status.ObservedGeneration = its.Generation
+				meta.SetStatusCondition(&its.Status.Conditions, metav1.Condition{
+					Type: string(workloads.InstanceReady), Status: metav1.ConditionTrue,
+					ObservedGeneration: its.Generation, Reason: workloads.ReasonReady,
+				})
+				templates, err := instancetemplate.BuildInstanceTemplateExtMap(its, nil)
+				if err != nil {
+					return err
+				}
+				its.Status.InstanceStatus = nil
+				for name, tmpl := range templates {
+					its.Status.InstanceStatus = append(its.Status.InstanceStatus, workloads.InstanceStatus{
+						PodName: name, TemplateName: ptr.To(tmpl.Name),
+						DesiredState: workloads.InstanceDesiredStateActive, CurrentState: workloads.InstanceCurrentStatePresent,
+						UpToDate: true,
+					})
+				}
 				return testCtx.Cli.Status().Update(testCtx.Ctx, its)
 			}).Should(Succeed())
 			Eventually(testapps.CheckObjExists(&testCtx, specialKey, &corev1.ConfigMap{}, false), 8*time.Second).Should(Succeed())

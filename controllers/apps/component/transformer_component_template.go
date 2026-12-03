@@ -116,7 +116,6 @@ func (t *componentFileTemplateTransformer) handleTemplateObjectChanges(transCtx 
 	for name := range toCreate {
 		graphCli.Create(dag, desired[name])
 	}
-	deleteErr := t.deleteFileTemplateObjects(transCtx, dag, running, toDelete)
 	for name := range toUpdate {
 		current, next := running[name], desired[name]
 		if !reflect.DeepEqual(current.Data, next.Data) ||
@@ -125,7 +124,7 @@ func (t *componentFileTemplateTransformer) handleTemplateObjectChanges(transCtx 
 			graphCli.Update(dag, current, next)
 		}
 	}
-	return deleteErr
+	return t.deleteFileTemplateObjects(transCtx, dag, running, toDelete)
 }
 
 func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *componentTransformContext,
@@ -292,13 +291,13 @@ func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *
 
 	t.buildConfigTemplates(transCtx, running, desired)
 
-	if err := t.addInstanceTemplateConfigs(transCtx, dag, running, desired); err != nil {
+	if err := t.buildInstanceTemplateConfigs(transCtx, dag, running, desired); err != nil {
 		return nil, nil, err
 	}
 	return running, desired, nil
 }
 
-func (t *componentFileTemplateTransformer) addInstanceTemplateConfigs(transCtx *componentTransformContext,
+func (t *componentFileTemplateTransformer) buildInstanceTemplateConfigs(transCtx *componentTransformContext,
 	dag *graph.DAG, running, desired map[string]*corev1.ConfigMap) error {
 	synth := transCtx.SynthesizeComponent
 	baseTemplates := make(map[string]component.SynthesizedFileTemplate)

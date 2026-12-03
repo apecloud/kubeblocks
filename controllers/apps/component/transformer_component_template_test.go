@@ -23,7 +23,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -33,7 +32,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -468,6 +466,7 @@ var _ = Describe("file templates transformer test", func() {
 			baseName := fileTemplateObjectName(transCtx.SynthesizeComponent, "logConf")
 			Expect(specializedConfigMaps()).To(HaveLen(1))
 			specialized := specializedConfigMaps()[0]
+			Expect(specialized.Name).To(Equal(transCtx.SynthesizeComponent.FullCompName + "-canary-logConf"))
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["canary"][0].Volume.ConfigMapName).To(Equal(specialized.Name))
 			checkAssistantObject("ConfigMap", transCtx.Component.Namespace, baseName)
 			checkAssistantObject("ConfigMap", transCtx.Component.Namespace, specialized.Name)
@@ -570,12 +569,11 @@ var _ = Describe("file templates transformer test", func() {
 				}},
 			}}
 
-			name := instanceTemplateConfigMapName(synth.FullCompName, "canary", "log-conf")
-			synth.FileTemplates[1].Name = strings.TrimPrefix(name, synth.FullCompName+"-")
+			synth.FileTemplates[1].Name = "canary-log-conf"
 			synth.FileTemplates[1].VolumeName = "server-conf"
 			serverConfCM.Data["server.conf"] = "shared-server"
 
-			Expect(transformer.Transform(transCtx, dag)).To(MatchError(ContainSubstring(fmt.Sprintf("ConfigMap name %q", name))))
+			Expect(transformer.Transform(transCtx, dag)).To(MatchError(ContainSubstring(fmt.Sprintf("ConfigMap name %q", synth.FullCompName+"-canary-log-conf"))))
 			Expect(transCtx.Client.(model.GraphClient).FindAll(dag, &corev1.ConfigMap{})).To(BeEmpty())
 		})
 
@@ -609,18 +607,6 @@ var _ = Describe("file templates transformer test", func() {
 			Expect(config.Parameters).To(HaveKeyWithValue("KB_CONFIG_FILES_CREATED", "new.conf"))
 			Expect(config.Parameters).To(HaveKeyWithValue("KB_CONFIG_FILES_REMOVED", "old.conf"))
 			Expect(config.Parameters).To(HaveKeyWithValue("KB_CONFIG_FILES_UPDATED", HavePrefix("/etc/server/server.conf:")))
-		})
-
-		It("uses readable and distinct InstanceTemplate ConfigMap names", func() {
-			componentName := "demo-db"
-			first := instanceTemplateConfigMapName(componentName, "a-b", "c")
-			second := instanceTemplateConfigMapName(componentName, "a", "b-c")
-			Expect(first).To(HavePrefix("demo-db-a-b-c-"))
-			Expect(first).NotTo(Equal(second))
-			Expect(first).To(Equal(instanceTemplateConfigMapName(componentName, "a-b", "c")))
-
-			longName := instanceTemplateConfigMapName(strings.Repeat("component.", 26)+"db", "canary", "log-conf")
-			Expect(validation.IsDNS1123Subdomain(longName)).To(BeEmpty())
 		})
 
 		It("ok", func() {

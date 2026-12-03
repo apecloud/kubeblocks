@@ -36,7 +36,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -190,7 +189,7 @@ func (t *componentFileTemplateTransformer) prepareSpecializedConfigMap(transCtx 
 		}
 		configHash = &hash
 	}
-	name := instanceTemplateConfigMapName(transCtx.SynthesizeComponent.FullCompName, instanceTemplateName, tpl.Name)
+	name := fmt.Sprintf("%s-%s-%s", transCtx.SynthesizeComponent.FullCompName, instanceTemplateName, tpl.Name)
 	desired, err := t.buildFileTemplateObject(transCtx, name, data, configHash, instanceTemplateName)
 	if err != nil {
 		return nil, nil, err
@@ -208,14 +207,6 @@ func (t *componentFileTemplateTransformer) prepareSpecializedConfigMap(transCtx 
 		desired.ResourceVersion = current.ResourceVersion
 	}
 	return current, desired, nil
-}
-
-func instanceTemplateConfigMapName(componentName, instanceTemplateName, configName string) string {
-	parts := []string{componentName, instanceTemplateName, configName}
-	name := strings.ReplaceAll(strings.Join(parts, "-"), ".", "-")
-	// A slash cannot occur in any of the names, so the hash preserves their boundaries.
-	hash := sha256.Sum256([]byte(strings.Join(parts, "/")))
-	return constant.ShortenKubeNameWithSuffix(name, fmt.Sprintf("%x", hash[:5]), validation.DNS1123SubdomainMaxLength)
 }
 
 func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *componentTransformContext,

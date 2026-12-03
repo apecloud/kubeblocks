@@ -65,16 +65,16 @@ func TestSpecializedConfigMapDeletionWaitsForReferences(t *testing.T) {
 		{name: "offline instance present"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			comp, synth, scheme := instanceConfigFixture(t)
+			comp, synthesizedComp, scheme := instanceConfigFixture(t)
 			cm := managedSpecializedConfigMap(comp, "retired")
 			cm.Finalizers = []string{constant.DBComponentFinalizerName}
 			if tc.name == "desired config" {
-				synth.Instances = []appsv1.InstanceTemplate{{Name: "canary", Replicas: ptr.To(int32(1))}}
-				synth.InstanceConfigs = map[string][]workloads.ConfigTemplate{"canary": {{
+				synthesizedComp.Instances = []appsv1.InstanceTemplate{{Name: "canary", Replicas: ptr.To(int32(1))}}
+				synthesizedComp.InstanceConfigs = map[string][]workloads.ConfigTemplate{"canary": {{
 					Name: "main", Volume: &workloads.ConfigVolumeBinding{ConfigMapName: cm.Name},
 				}}}
 			}
-			running, err := component.BuildInstanceSet(synth, &appsv1.ComponentDefinition{})
+			running, err := component.BuildInstanceSet(synthesizedComp, &appsv1.ComponentDefinition{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -114,7 +114,7 @@ func TestSpecializedConfigMapDeletionWaitsForReferences(t *testing.T) {
 				running.Status.InstanceStatus = []workloads.InstanceStatus{status}
 			}
 			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm, running).Build()
-			plan, err := workloadConfigPlan(t, cli, comp, synth, running)
+			plan, err := workloadConfigPlan(t, cli, comp, synthesizedComp, running)
 			if (tc.wait && !intctrlutil.IsDelayedRequeueError(err)) || (!tc.wait && err != nil) {
 				t.Fatalf("expected delayed requeue=%t, got %v", tc.wait, err)
 			}
@@ -137,20 +137,20 @@ func TestSpecializedConfigMapDeletionWaitsForReferences(t *testing.T) {
 }
 
 func TestInstanceConfigDeletionWaitDoesNotBlockPublication(t *testing.T) {
-	comp, synth, scheme := instanceConfigFixture(t)
+	comp, synthesizedComp, scheme := instanceConfigFixture(t)
 	cm := managedSpecializedConfigMap(comp, "retired")
 	removedShared := managedSpecializedConfigMap(comp, "removed-shared")
 	delete(removedShared.Labels, constant.KBAppInstanceTemplateLabelKey)
-	running, err := component.BuildInstanceSet(synth, &appsv1.ComponentDefinition{})
+	running, err := component.BuildInstanceSet(synthesizedComp, &appsv1.ComponentDefinition{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	synth.PodSpec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	synthesizedComp.PodSpec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
 	running.Generation = 2
 	running.Status.ObservedGeneration = 2
 	running.Status.Conditions = []metav1.Condition{{Type: string(workloads.InstanceReady), ObservedGeneration: 1}}
 	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm, removedShared, running).Build()
-	plan, err := workloadConfigPlan(t, cli, comp, synth, running)
+	plan, err := workloadConfigPlan(t, cli, comp, synthesizedComp, running)
 	if !intctrlutil.IsDelayedRequeueError(err) {
 		t.Fatalf("expected retry: %v", err)
 	}
@@ -542,8 +542,14 @@ var _ = Describe("file templates transformer test", func() {
 
 			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
 			Expect(specializedConfigMaps()).To(HaveLen(1))
-			Expect(specializedConfigMaps()[0].Data["server.conf"]).To(Equal("alternate/2000/normal"))
+			specialized := specializedConfigMaps()[0]
+			Expect(specialized.Data["server.conf"]).To(Equal("alternate/2000/normal"))
+			Expect(specialized.Name).To(Equal(transCtx.SynthesizeComponent.FullCompName + "-large-logConf"))
 			Expect(transCtx.SynthesizeComponent.InstanceConfigs["large"][0].Parameters).To(HaveKeyWithValue("MODE", "normal"))
+			checkAssistantObject("ConfigMap", specialized.Namespace, specialized.Name)
+			Expect(transCtx.SynthesizeComponent.InstanceAssistantObjects).NotTo(ContainElement(corev1.ObjectReference{
+				Kind: "ConfigMap", Namespace: alternate.Namespace, Name: alternate.Name,
+			}))
 		})
 
 		It("retains the declared override and action parameters for identical rendered content", func() {
@@ -591,24 +597,24 @@ var _ = Describe("file templates transformer test", func() {
 		})
 
 		It("rejects duplicate desired ConfigMap names", func() {
-			synth := transCtx.SynthesizeComponent
-			synth.FileTemplates[0].Config = true
-			synth.FileTemplates[0].Name = "log-conf"
-			synth.FileTemplates[0].VolumeName = "log-conf"
-			synth.FileTemplates[0].Variables = map[string]string{"LEVEL": "info"}
+			synthesizedComp := transCtx.SynthesizeComponent
+			synthesizedComp.FileTemplates[0].Config = true
+			synthesizedComp.FileTemplates[0].Name = "log-conf"
+			synthesizedComp.FileTemplates[0].VolumeName = "log-conf"
+			synthesizedComp.FileTemplates[0].Variables = map[string]string{"LEVEL": "info"}
 			logConfCM.Data["log.conf"] = "{{.LEVEL}}"
-			synth.Instances = []appsv1.InstanceTemplate{{
+			synthesizedComp.Instances = []appsv1.InstanceTemplate{{
 				Name: "canary",
 				Configs: []appsv1.ClusterComponentConfig{{
 					Name: ptr.To("log-conf"), Variables: map[string]string{"LEVEL": "debug"},
 				}},
 			}}
 
-			synth.FileTemplates[1].Name = "canary-log-conf"
-			synth.FileTemplates[1].VolumeName = "server-conf"
+			synthesizedComp.FileTemplates[1].Name = "canary-log-conf"
+			synthesizedComp.FileTemplates[1].VolumeName = "server-conf"
 			serverConfCM.Data["server.conf"] = "shared-server"
 
-			Expect(transformer.Transform(transCtx, dag)).To(MatchError(ContainSubstring(fmt.Sprintf("ConfigMap name %q", synth.FullCompName+"-canary-log-conf"))))
+			Expect(transformer.Transform(transCtx, dag)).To(MatchError(ContainSubstring(fmt.Sprintf("ConfigMap name %q", synthesizedComp.FullCompName+"-canary-log-conf"))))
 			Expect(transCtx.Client.(model.GraphClient).FindAll(dag, &corev1.ConfigMap{})).To(BeEmpty())
 		})
 
@@ -733,6 +739,8 @@ var _ = Describe("file templates transformer test", func() {
 		})
 
 		It("external managed", func() {
+			serverConfCM.Name = "external-server-conf"
+			transCtx.SynthesizeComponent.FileTemplates[1].Template = serverConfCM.Name
 			transCtx.SynthesizeComponent.FileTemplates[1].ReconfigureRequired = ptr.To(true)
 			transCtx.SynthesizeComponent.FileTemplates[1].ReconfigureAction = &appsv1.Action{
 				Exec: &appsv1.ExecAction{
@@ -746,6 +754,10 @@ var _ = Describe("file templates transformer test", func() {
 
 			checkVolumes([]string{"logConf", "serverConf"})
 			checkTemplateObjects([]string{"logConf", "serverConf"})
+			Expect(transCtx.SynthesizeComponent.PodSpec.Volumes).To(ContainElement(And(
+				HaveField("Name", "serverConf"),
+				HaveField("ConfigMap", HaveValue(HaveField("Name", serverConfCM.Name))),
+			)))
 			checkAssistantObject("ConfigMap", serverConfCM.Namespace, serverConfCM.Name)
 			// checkEnvWithAction(component.UDFReconfigureActionName(transCtx.SynthesizeComponent.FileTemplates[1]))
 		})

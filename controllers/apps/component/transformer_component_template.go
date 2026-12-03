@@ -82,19 +82,20 @@ func (t *componentFileTemplateTransformer) Transform(ctx graph.TransformContext,
 }
 
 func (t *componentFileTemplateTransformer) addFileTemplateAssistantObjects(transCtx *componentTransformContext, desired map[string]*corev1.ConfigMap) {
-	synth := transCtx.SynthesizeComponent
+	synthesizedComp := transCtx.SynthesizeComponent
 	for _, cm := range desired {
-		component.AddInstanceAssistantObject(synth, cm)
+		component.AddInstanceAssistantObject(synthesizedComp, cm)
 	}
-	for _, tpl := range synth.FileTemplates {
+
+	for _, tpl := range synthesizedComp.FileTemplates {
 		if !isExternalManaged(tpl) {
 			continue
 		}
 		namespace := tpl.Namespace
 		if namespace == "" {
-			namespace = synth.Namespace
+			namespace = synthesizedComp.Namespace
 		}
-		component.AddInstanceAssistantObject(synth, &corev1.ConfigMap{
+		component.AddInstanceAssistantObject(synthesizedComp, &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: tpl.Template},
 		})
 	}
@@ -134,10 +135,10 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 	}
 
 	graphCli, _ := transCtx.Client.(model.GraphClient)
-	synth := transCtx.SynthesizeComponent
+	synthesizedComp := transCtx.SynthesizeComponent
 	retained := sets.New[string]()
-	retainPodConfigMaps(retained, synth.PodSpec)
-	for _, configs := range synth.InstanceConfigs {
+	retainPodConfigMaps(retained, synthesizedComp.PodSpec)
+	for _, configs := range synthesizedComp.InstanceConfigs {
 		retainConfigMapBindings(retained, configs)
 	}
 	its := transCtx.RunningWorkload
@@ -279,9 +280,9 @@ func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *
 		return nil, nil, err
 	}
 
-	synth := transCtx.SynthesizeComponent
-	for _, tpl := range synth.FileTemplates {
-		name := fileTemplateObjectName(synth, tpl.Name)
+	synthesizedComp := transCtx.SynthesizeComponent
+	for _, tpl := range synthesizedComp.FileTemplates {
+		name := fileTemplateObjectName(synthesizedComp, tpl.Name)
 		if current := running[name]; current != nil && !model.IsOwnerOf(transCtx.Component, current) {
 			return nil, nil, fmt.Errorf("the CM object name for file template %s conflicts", tpl.Name)
 		}
@@ -299,11 +300,11 @@ func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *
 
 func (t *componentFileTemplateTransformer) buildInstanceTemplateConfigs(transCtx *componentTransformContext,
 	dag *graph.DAG, running, desired map[string]*corev1.ConfigMap) error {
-	synth := transCtx.SynthesizeComponent
-	synth.InstanceConfigs = make(map[string][]workloads.ConfigTemplate)
-	for i := range synth.Instances {
-		instance := &synth.Instances[i]
-		templates, err := component.InstanceFileTemplates(synth, instance)
+	synthesizedComp := transCtx.SynthesizeComponent
+	synthesizedComp.InstanceConfigs = make(map[string][]workloads.ConfigTemplate)
+	for i := range synthesizedComp.Instances {
+		instance := &synthesizedComp.Instances[i]
+		templates, err := component.InstanceFileTemplates(synthesizedComp, instance)
 		if err != nil {
 			return err
 		}
@@ -334,9 +335,9 @@ func (t *componentFileTemplateTransformer) buildInstanceTemplateConfigs(transCtx
 				return fmt.Errorf("instance template %s config %s has no ConfigMap volume %s", instance.Name, tpl.Name, tpl.VolumeName)
 			}
 			config.Volume = &workloads.ConfigVolumeBinding{ConfigMapName: configObj.Name}
-			synth.InstanceConfigs[instance.Name] = append(synth.InstanceConfigs[instance.Name], config)
+			synthesizedComp.InstanceConfigs[instance.Name] = append(synthesizedComp.InstanceConfigs[instance.Name], config)
 		}
-		slices.SortFunc(synth.InstanceConfigs[instance.Name], func(a, b workloads.ConfigTemplate) int {
+		slices.SortFunc(synthesizedComp.InstanceConfigs[instance.Name], func(a, b workloads.ConfigTemplate) int {
 			return strings.Compare(a.Name, b.Name)
 		})
 	}
@@ -345,24 +346,24 @@ func (t *componentFileTemplateTransformer) buildInstanceTemplateConfigs(transCtx
 
 func instanceFileTemplateVars(transCtx *componentTransformContext,
 	dag *graph.DAG, instance *kbappsv1.InstanceTemplate) (map[string]string, error) {
-	synth := transCtx.SynthesizeComponent
+	synthesizedComp := transCtx.SynthesizeComponent
 	resources := instance.Resources
 	hasResourceOverrides := resources != nil && (len(resources.Requests) > 0 || len(resources.Limits) > 0)
-	inheritsVersion := instance.ServiceVersion == "" || instance.ServiceVersion == synth.ServiceVersion
+	inheritsVersion := instance.ServiceVersion == "" || instance.ServiceVersion == synthesizedComp.ServiceVersion
 	if !hasResourceOverrides && len(instance.VolumeClaimTemplates) == 0 && inheritsVersion {
-		return synth.TemplateVars, nil
+		return synthesizedComp.TemplateVars, nil
 	}
 
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	reader := &varsReader{transCtx.Client, graphCli, dag}
 	vars := slices.Clone(transCtx.CompDef.Spec.Vars)
-	vars = append(vars, synth.SidecarVars...)
-	resolved, err := component.ResolveInstanceTemplateVars(transCtx.Context, reader, synth, vars, instance)
+	vars = append(vars, synthesizedComp.SidecarVars...)
+	resolved, err := component.ResolveInstanceTemplateVars(transCtx.Context, reader, synthesizedComp, vars, instance)
 	if err != nil {
 		return nil, err
 	}
-	templateVars := make(map[string]string, len(synth.TemplateVars)+len(resolved))
-	maps.Copy(templateVars, synth.TemplateVars)
+	templateVars := make(map[string]string, len(synthesizedComp.TemplateVars)+len(resolved))
+	maps.Copy(templateVars, synthesizedComp.TemplateVars)
 	maps.Copy(templateVars, resolved)
 	return templateVars, nil
 }
@@ -412,15 +413,15 @@ func (t *componentFileTemplateTransformer) getFileTemplateObjects(transCtx *comp
 }
 
 func (t *componentFileTemplateTransformer) buildFileTemplateObjects(transCtx *componentTransformContext) (map[string]*corev1.ConfigMap, error) {
-	synth := transCtx.SynthesizeComponent
+	synthesizedComp := transCtx.SynthesizeComponent
 	objs := make(map[string]*corev1.ConfigMap)
-	for _, tpl := range synth.FileTemplates {
+	for _, tpl := range synthesizedComp.FileTemplates {
 		// If the file template is managed by external, the CM object has been rendered and created by the external manager.
 		if isExternalManaged(tpl) {
 			continue
 		}
 
-		obj, err := t.buildFileTemplateObject(transCtx, tpl, fileTemplateVariables(synth.TemplateVars, tpl.Variables), "")
+		obj, err := t.buildFileTemplateObject(transCtx, tpl, fileTemplateVariables(synthesizedComp.TemplateVars, tpl.Variables), "")
 		if err != nil {
 			return nil, err
 		}
@@ -541,14 +542,14 @@ func isExternalManaged(tpl component.SynthesizedFileTemplate) bool {
 }
 
 func (t *componentFileTemplateTransformer) buildConfigTemplates(transCtx *componentTransformContext, running, desired map[string]*corev1.ConfigMap) {
-	synth := transCtx.SynthesizeComponent
-	for _, tpl := range synth.FileTemplates {
+	synthesizedComp := transCtx.SynthesizeComponent
+	for _, tpl := range synthesizedComp.FileTemplates {
 		if tpl.Config {
-			name := fileTemplateObjectName(synth, tpl.Name)
-			synth.Configs = append(synth.Configs, t.buildConfigTemplate(transCtx, tpl, running[name], desired[name]))
+			name := fileTemplateObjectName(synthesizedComp, tpl.Name)
+			synthesizedComp.Configs = append(synthesizedComp.Configs, t.buildConfigTemplate(transCtx, tpl, running[name], desired[name]))
 		}
 	}
-	slices.SortFunc(synth.Configs, func(a, b workloads.ConfigTemplate) int {
+	slices.SortFunc(synthesizedComp.Configs, func(a, b workloads.ConfigTemplate) int {
 		return strings.Compare(a.Name, b.Name)
 	})
 }

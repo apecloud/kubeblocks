@@ -46,15 +46,13 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/builder"
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	"github.com/apecloud/kubeblocks/pkg/controller/graph"
-	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
 const (
-	kubeBlockFileTemplateLabelKey   = "apps.kubeblocks.io/file-template"
-	fileTemplateFlatOrdinalLabelKey = "apps.kubeblocks.io/file-template-flat-ordinal"
+	kubeBlockFileTemplateLabelKey = "apps.kubeblocks.io/file-template"
 )
 
 type componentFileTemplateTransformer struct{}
@@ -65,6 +63,10 @@ func (t *componentFileTemplateTransformer) Transform(ctx graph.TransformContext,
 	transCtx, _ := ctx.(*componentTransformContext)
 	if isCompDeleting(transCtx.ComponentOrig) {
 		return nil
+	}
+
+	if err := t.precheck(transCtx); err != nil {
+		return err
 	}
 
 	running, desired, err := t.prepareFileTemplateObjects(transCtx, dag)
@@ -209,12 +211,6 @@ func (t *componentFileTemplateTransformer) prepareSpecializedConfigMap(transCtx 
 	if current != nil {
 		desired.ResourceVersion = current.ResourceVersion
 	}
-	// A flat-named instance can keep this mount after the workload changes naming modes.
-	if transCtx.SynthesizeComponent.FlatInstanceOrdinal || (current != nil && current.Labels[fileTemplateFlatOrdinalLabelKey] == "true") {
-		desired.Labels[fileTemplateFlatOrdinalLabelKey] = "true"
-	} else {
-		delete(desired.Labels, fileTemplateFlatOrdinalLabelKey)
-	}
 	return current, desired, nil
 }
 
@@ -243,7 +239,7 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 			graphCli.Delete(dag, cm)
 		case retained.Has(name) || !model.IsOwnerOf(transCtx.Component, cm):
 			continue
-		case published.Has(name) || configMapSwitchPending(its, templateName, cm.Labels[fileTemplateFlatOrdinalLabelKey] == "true"):
+		case published.Has(name) || configMapSwitchPending(its, templateName):
 			pending = true
 		default:
 			graphCli.Delete(dag, cm)
@@ -255,7 +251,7 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 	return nil
 }
 
-func configMapSwitchPending(its *workloads.InstanceSet, templateName string, flatOrdinal bool) bool {
+func configMapSwitchPending(its *workloads.InstanceSet, templateName string) bool {
 	if its == nil {
 		return false
 	}
@@ -269,14 +265,9 @@ func configMapSwitchPending(its *workloads.InstanceSet, templateName string, fla
 			(status.CurrentRevision != "" && status.CurrentRevision == status.UpdateRevision) {
 			continue
 		}
-		if status.TemplateName == nil || *status.TemplateName == templateName {
+		// With flat ordinals, an instance can keep its name when assigned to another template.
+		if its.Spec.FlatInstanceOrdinal || status.TemplateName == nil || *status.TemplateName == templateName {
 			return true
-		}
-		if flatOrdinal || its.Spec.FlatInstanceOrdinal {
-			namedTemplate, _, err := instancetemplate.GetTemplateNameAndOrdinal(its.Name, status.PodName)
-			if err != nil || namedTemplate == "" {
-				return true
-			}
 		}
 	}
 	return false
@@ -409,10 +400,6 @@ func (t *componentFileTemplateTransformer) newVolume(tpl component.SynthesizedFi
 
 func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *componentTransformContext, dag *graph.DAG) (
 	map[string]*corev1.ConfigMap, map[string]*corev1.ConfigMap, error) {
-	if err := t.precheck(transCtx); err != nil {
-		return nil, nil, err
-	}
-
 	running, err := t.getFileTemplateObjects(transCtx)
 	if err != nil {
 		return nil, nil, err

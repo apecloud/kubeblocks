@@ -60,7 +60,6 @@ func TestSpecializedConfigMapDeletionWaitsForReferences(t *testing.T) {
 		{name: "active absent instance switching", keep: true, wait: true},
 		{name: "status from previous generation", keep: true, wait: true},
 		{name: "flat name reassigned to default", keep: true, wait: true},
-		{name: "flat name reassigned after changing naming modes", keep: true, wait: true},
 		{name: "unrelated default instance updating"},
 		{name: "retiring instance present"},
 		{name: "offline instance present"},
@@ -103,13 +102,10 @@ func TestSpecializedConfigMapDeletionWaitsForReferences(t *testing.T) {
 				running.Status.InstanceStatus = []workloads.InstanceStatus{status}
 			case "status from previous generation":
 				running.Status.Conditions[0].ObservedGeneration = 1
-			case "flat name reassigned to default", "flat name reassigned after changing naming modes", "unrelated default instance updating":
+			case "flat name reassigned to default", "unrelated default instance updating":
 				status.PodName, status.TemplateName = running.Name+"-0", ptr.To("")
 				running.Status.InstanceStatus = []workloads.InstanceStatus{status}
 				running.Spec.FlatInstanceOrdinal = tc.name == "flat name reassigned to default"
-				if tc.name == "flat name reassigned after changing naming modes" {
-					cm.Labels[fileTemplateFlatOrdinalLabelKey] = "true"
-				}
 			case "retiring instance present":
 				status.DesiredState = workloads.InstanceDesiredStateReleased
 				running.Status.InstanceStatus = []workloads.InstanceStatus{status}

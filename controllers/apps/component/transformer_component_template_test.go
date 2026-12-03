@@ -570,7 +570,7 @@ var _ = Describe("file templates transformer test", func() {
 				}},
 			}}
 
-			name := instanceFileTemplateObjectName(synth, "canary", "log-conf")
+			name := instanceTemplateConfigMapName(synth.FullCompName, "canary", "log-conf")
 			synth.FileTemplates[1].Name = strings.TrimPrefix(name, synth.FullCompName+"-")
 			synth.FileTemplates[1].VolumeName = "server-conf"
 			serverConfCM.Data["server.conf"] = "shared-server"
@@ -611,14 +611,16 @@ var _ = Describe("file templates transformer test", func() {
 			Expect(config.Parameters).To(HaveKeyWithValue("KB_CONFIG_FILES_UPDATED", HavePrefix("/etc/server/server.conf:")))
 		})
 
-		It("keeps stable tuple names within the ConfigMap name limit", func() {
-			synth := *transCtx.SynthesizeComponent
-			synth.FullCompName = strings.Repeat("component", 30)
-			first := instanceFileTemplateObjectName(&synth, "a-b", "c")
-			second := instanceFileTemplateObjectName(&synth, "a", "b-c")
-			Expect(validation.IsDNS1123Subdomain(first)).To(BeEmpty())
+		It("uses readable and distinct InstanceTemplate ConfigMap names", func() {
+			componentName := "demo-db"
+			first := instanceTemplateConfigMapName(componentName, "a-b", "c")
+			second := instanceTemplateConfigMapName(componentName, "a", "b-c")
+			Expect(first).To(HavePrefix("demo-db-a-b-c-"))
 			Expect(first).NotTo(Equal(second))
-			Expect(first).To(Equal(instanceFileTemplateObjectName(&synth, "a-b", "c")))
+			Expect(first).To(Equal(instanceTemplateConfigMapName(componentName, "a-b", "c")))
+
+			longName := instanceTemplateConfigMapName(strings.Repeat("component.", 26)+"db", "canary", "log-conf")
+			Expect(validation.IsDNS1123Subdomain(longName)).To(BeEmpty())
 		})
 
 		It("ok", func() {

@@ -36,6 +36,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -189,7 +190,7 @@ func (t *componentFileTemplateTransformer) prepareSpecializedConfigMap(transCtx 
 		}
 		configHash = &hash
 	}
-	name := instanceFileTemplateObjectName(transCtx.SynthesizeComponent, instanceTemplateName, tpl.Name)
+	name := instanceTemplateConfigMapName(transCtx.SynthesizeComponent.FullCompName, instanceTemplateName, tpl.Name)
 	desired, err := t.buildFileTemplateObject(transCtx, name, data, configHash, instanceTemplateName)
 	if err != nil {
 		return nil, nil, err
@@ -209,12 +210,12 @@ func (t *componentFileTemplateTransformer) prepareSpecializedConfigMap(transCtx 
 	return current, desired, nil
 }
 
-func instanceFileTemplateObjectName(synth *component.SynthesizedComponent, instance, config string) string {
-	// Length prefixes distinguish names containing separators without relying on truncation.
-	hash := sha256.Sum256([]byte(fmt.Sprintf("%d:%s%d:%s%d:%s", len(synth.FullCompName), synth.FullCompName,
-		len(instance), instance, len(config), config)))
-	prefix := strings.TrimRight(synth.FullCompName[:min(len(synth.FullCompName), 220)], ".-")
-	return fmt.Sprintf("%s-itcfg-%x", prefix, hash[:10])
+func instanceTemplateConfigMapName(componentName, instanceTemplateName, configName string) string {
+	parts := []string{componentName, instanceTemplateName, configName}
+	name := strings.ReplaceAll(strings.Join(parts, "-"), ".", "-")
+	// A slash cannot occur in any of the names, so the hash preserves their boundaries.
+	hash := sha256.Sum256([]byte(strings.Join(parts, "/")))
+	return constant.ShortenKubeNameWithSuffix(name, fmt.Sprintf("%x", hash[:5]), validation.DNS1123SubdomainMaxLength)
 }
 
 func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *componentTransformContext,

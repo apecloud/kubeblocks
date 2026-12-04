@@ -51,7 +51,7 @@ func TestInstanceTemplateConfigDeletionWaitsForReferences(t *testing.T) {
 		keep bool
 		wait bool
 	}{
-		{name: "desired config", keep: true},
+		{name: "desired volume reference", keep: true},
 		{name: "published workload", keep: true, wait: true},
 		{name: "published assistant object", keep: true, wait: true},
 		{name: "active instance switching", keep: true, wait: true},
@@ -68,15 +68,13 @@ func TestInstanceTemplateConfigDeletionWaitsForReferences(t *testing.T) {
 			comp, synthesizedComp, scheme := componentConfigFixture(t)
 			cm := newInstanceTemplateConfigMap(comp, "retired")
 			cm.Finalizers = []string{constant.DBComponentFinalizerName}
-			if tc.name == "desired config" {
-				synthesizedComp.Instances = []appsv1.InstanceTemplate{{Name: "canary", Replicas: ptr.To(int32(1))}}
-				synthesizedComp.InstanceConfigs = map[string][]workloads.ConfigTemplate{"canary": {{
-					Name: "main", Volume: &workloads.ConfigVolumeBinding{ConfigMapName: cm.Name},
-				}}}
-			}
 			running, err := component.BuildInstanceSet(synthesizedComp, &appsv1.ComponentDefinition{})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.name == "desired volume reference" {
+				synthesizedComp.PodSpec = synthesizedComp.PodSpec.DeepCopy()
+				synthesizedComp.PodSpec.Volumes[0].ConfigMap.Name = cm.Name
 			}
 			running.Generation = 2
 			running.Status.ObservedGeneration = 2

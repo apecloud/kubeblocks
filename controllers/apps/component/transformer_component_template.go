@@ -137,12 +137,8 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 	}
 
 	graphCli, _ := transCtx.Client.(model.GraphClient)
-	synthesizedComp := transCtx.SynthesizeComponent
 	retained := sets.New[string]()
-	addPodConfigReferences(retained, synthesizedComp.PodSpec)
-	for _, configs := range synthesizedComp.InstanceConfigs {
-		addBoundConfigReferences(retained, configs)
-	}
+	addVolumeConfigReferences(retained, transCtx.SynthesizeComponent.PodSpec.Volumes)
 	its := transCtx.RunningWorkload
 	published := sets.New[string]()
 	addInstanceSetConfigReferences(published, its)
@@ -193,7 +189,7 @@ func addInstanceSetConfigReferences(retained sets.Set[string], its *workloads.In
 	if its == nil {
 		return
 	}
-	addPodConfigReferences(retained, &its.Spec.Template.Spec)
+	addVolumeConfigReferences(retained, its.Spec.Template.Spec.Volumes)
 	addInstanceTemplateConfigReferences(retained, its.Spec.Instances)
 	for _, ref := range its.Spec.InstanceAssistantObjects {
 		if ref.Kind == "ConfigMap" && ref.Namespace == its.Namespace {
@@ -204,20 +200,16 @@ func addInstanceSetConfigReferences(retained sets.Set[string], its *workloads.In
 
 func addInstanceTemplateConfigReferences(retained sets.Set[string], instances []workloads.InstanceTemplate) {
 	for _, instance := range instances {
-		addBoundConfigReferences(retained, instance.Configs)
-	}
-}
-
-func addBoundConfigReferences(retained sets.Set[string], configs []workloads.ConfigTemplate) {
-	for _, config := range configs {
-		if config.Volume != nil {
-			retained.Insert(config.Volume.ConfigMapName)
+		for _, config := range instance.Configs {
+			if config.Volume != nil {
+				retained.Insert(config.Volume.ConfigMapName)
+			}
 		}
 	}
 }
 
-func addPodConfigReferences(retained sets.Set[string], spec *corev1.PodSpec) {
-	for _, volume := range spec.Volumes {
+func addVolumeConfigReferences(retained sets.Set[string], volumes []corev1.Volume) {
+	for _, volume := range volumes {
 		if volume.ConfigMap != nil {
 			retained.Insert(volume.ConfigMap.Name)
 		}
@@ -529,7 +521,9 @@ func (t *componentFileTemplateTransformer) buildConfigTemplates(transCtx *compon
 			}
 			name := fileTemplateObjectName(synthesizedComp, tpl.Name, instanceTemplateName)
 			config := t.buildConfigTemplate(transCtx, tpl, running[name], desired[name])
-			if instanceTemplateName != "" {
+			if instanceTemplateName == "" {
+				config.Volume = t.configVolumeBinding(transCtx, tpl)
+			} else {
 				config.Volume = &workloads.ConfigVolumeBinding{ConfigMapName: name}
 			}
 			configs = append(configs, config)
@@ -545,11 +539,23 @@ func (t *componentFileTemplateTransformer) buildConfigTemplates(transCtx *compon
 	}
 }
 
+func (t *componentFileTemplateTransformer) configVolumeBinding(transCtx *componentTransformContext,
+	tpl component.SynthesizedFileTemplate) *workloads.ConfigVolumeBinding {
+	if isExternalManaged(tpl) {
+		return nil
+	}
+	for _, volume := range transCtx.SynthesizeComponent.PodSpec.Volumes {
+		if volume.Name == tpl.VolumeName && volume.ConfigMap != nil {
+			return &workloads.ConfigVolumeBinding{VolumeName: volume.Name}
+		}
+	}
+	return nil
+}
+
 func (t *componentFileTemplateTransformer) buildConfigTemplate(transCtx *componentTransformContext,
 	tpl component.SynthesizedFileTemplate, current, desired *corev1.ConfigMap) workloads.ConfigTemplate {
 	config := workloads.ConfigTemplate{
 		Name:            tpl.Name,
-		Volume:          t.configVolumeBinding(transCtx, tpl),
 		Restart:         tpl.RestartOnFileChange,
 		Parameters:      tpl.Variables,
 		ReconfigureArgs: tpl.ReconfigureArgs,
@@ -581,19 +587,6 @@ func (t *componentFileTemplateTransformer) buildConfigTemplate(transCtx *compone
 		}
 	}
 	return config
-}
-
-func (t *componentFileTemplateTransformer) configVolumeBinding(transCtx *componentTransformContext,
-	tpl component.SynthesizedFileTemplate) *workloads.ConfigVolumeBinding {
-	if isExternalManaged(tpl) {
-		return nil
-	}
-	for _, volume := range transCtx.SynthesizeComponent.PodSpec.Volumes {
-		if volume.Name == tpl.VolumeName && volume.ConfigMap != nil {
-			return &workloads.ConfigVolumeBinding{VolumeName: volume.Name}
-		}
-	}
-	return nil
 }
 
 func (t *componentFileTemplateTransformer) fileTemplateChanges(transCtx *componentTransformContext,

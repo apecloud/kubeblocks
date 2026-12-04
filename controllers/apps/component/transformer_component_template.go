@@ -361,21 +361,23 @@ func (t *componentFileTemplateTransformer) buildFileTemplateObjects(transCtx *co
 func resolveInstanceTemplateVars(transCtx *componentTransformContext,
 	dag *graph.DAG, instance *kbappsv1.InstanceTemplate) (map[string]string, error) {
 	synthesizedComp := transCtx.SynthesizeComponent
+	componentVars := synthesizedComp.TemplateVars
 	if canReuseComponentVars(instance, synthesizedComp.ServiceVersion) {
-		return synthesizedComp.TemplateVars, nil
+		return componentVars, nil
 	}
+
+	definedVars := slices.Concat(transCtx.CompDef.Spec.Vars, synthesizedComp.SidecarVars)
 
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	reader := &varsReader{transCtx.Client, graphCli, dag}
-	vars := slices.Clone(transCtx.CompDef.Spec.Vars)
-	vars = append(vars, synthesizedComp.SidecarVars...)
-	resolved, err := component.ResolveInstanceTemplateVars(transCtx.Context, reader, synthesizedComp, vars, instance)
+	instanceVars, err := component.ResolveInstanceTemplateVars(transCtx.Context, reader, synthesizedComp, definedVars, instance)
 	if err != nil {
 		return nil, err
 	}
-	templateVars := make(map[string]string, len(synthesizedComp.TemplateVars)+len(resolved))
-	maps.Copy(templateVars, synthesizedComp.TemplateVars)
-	maps.Copy(templateVars, resolved)
+
+	templateVars := make(map[string]string, len(componentVars)+len(instanceVars))
+	maps.Copy(templateVars, componentVars)
+	maps.Copy(templateVars, instanceVars)
 	return templateVars, nil
 }
 

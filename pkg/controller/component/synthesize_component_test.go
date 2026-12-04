@@ -36,7 +36,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/constant"
 )
 
-func TestBuildInstanceTemplateConfigOverrides(t *testing.T) {
+func TestBuildInstanceTemplateConfigs(t *testing.T) {
 	action := &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}}
 	comp := &SynthesizedComponent{
 		Namespace: "component-ns",
@@ -60,7 +60,7 @@ func TestBuildInstanceTemplateConfigOverrides(t *testing.T) {
 			LocalObjectReference: corev1.LocalObjectReference{Name: "instance-source"},
 		}},
 	}}}
-	templates, err := BuildInstanceTemplateConfigOverrides(comp, instance)
+	templates, err := BuildInstanceTemplateConfigs(comp, instance)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,14 +78,14 @@ func TestBuildInstanceTemplateConfigOverrides(t *testing.T) {
 	if comp.FileTemplates[0].Variables["keep"] != "parent" || instance.Configs[0].Variables["add"] != "instance" {
 		t.Fatal("derived variables alias Component or instance inputs")
 	}
-	inherited, err := BuildInstanceTemplateConfigOverrides(comp, &appsv1.InstanceTemplate{Name: "inherit"})
+	inherited, err := BuildInstanceTemplateConfigs(comp, &appsv1.InstanceTemplate{Name: "inherit"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(inherited) != 0 {
 		t.Fatalf("empty overrides produced instance configuration: %#v", inherited)
 	}
-	inherited, err = BuildInstanceTemplateConfigOverrides(comp, &appsv1.InstanceTemplate{
+	inherited, err = BuildInstanceTemplateConfigs(comp, &appsv1.InstanceTemplate{
 		Name:    "inherit",
 		Configs: []appsv1.ClusterComponentConfig{{Name: ptr.To("server")}},
 	})
@@ -97,7 +97,7 @@ func TestBuildInstanceTemplateConfigOverrides(t *testing.T) {
 	}
 }
 
-func TestBuildInstanceTemplateConfigOverridesRejectsInvalidOverrides(t *testing.T) {
+func TestBuildInstanceTemplateConfigsRejectsInvalidOverrides(t *testing.T) {
 	config := func(name string) appsv1.ClusterComponentConfig {
 		return appsv1.ClusterComponentConfig{Name: ptr.To(name)}
 	}
@@ -138,7 +138,7 @@ func TestBuildInstanceTemplateConfigOverridesRejectsInvalidOverrides(t *testing.
 			if tc.extra {
 				instance.Configs = append(instance.Configs, config("server"))
 			}
-			_, err := BuildInstanceTemplateConfigOverrides(comp, instance)
+			_, err := BuildInstanceTemplateConfigs(comp, instance)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got error %v, want %q", err, tc.want)
 			}

@@ -285,7 +285,7 @@ func resolveSynthesizedFileTemplates(synthesizedComp *component.SynthesizedCompo
 	}
 	for i := range synthesizedComp.Instances {
 		instance := &synthesizedComp.Instances[i]
-		templates, err := component.BuildInstanceTemplateConfigOverrides(synthesizedComp, instance)
+		templates, err := component.BuildInstanceTemplateConfigs(synthesizedComp, instance)
 		if err != nil {
 			return nil, err
 		}

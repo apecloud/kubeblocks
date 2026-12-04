@@ -95,6 +95,38 @@ func (t *componentWorkloadTransformer) Transform(ctx graph.TransformContext, dag
 	return nil
 }
 
+func setWorkloadConfigMapDependencies(cli model.GraphClient, dag *graph.DAG, synthesizedComp *component.SynthesizedComponent, its *workloads.InstanceSet) {
+	names := boundConfigMapNames(its)
+	names.Insert(constant.GenerateClusterComponentEnvPattern(synthesizedComp.ClusterName, synthesizedComp.Name))
+	configMaps := make([]client.Object, 0, len(names))
+	for name := range names {
+		configMaps = append(configMaps, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: its.Namespace,
+				Name:      name,
+			},
+		})
+	}
+	cli.DependOn(dag, its, configMaps...)
+}
+
+func boundConfigMapNames(its *workloads.InstanceSet) sets.Set[string] {
+	names := sets.New[string]()
+	volumes := sets.New[string]()
+	for _, config := range its.Spec.Configs {
+		if config.Volume != nil {
+			volumes.Insert(config.Volume.VolumeName)
+		}
+	}
+	for _, volume := range its.Spec.Template.Spec.Volumes {
+		if volume.ConfigMap != nil && volume.ConfigMap.Name != "" && volumes.Has(volume.Name) {
+			names.Insert(volume.ConfigMap.Name)
+		}
+	}
+	addInstanceTemplateConfigMapNames(names, its.Spec.Instances)
+	return names
+}
+
 func (t *componentWorkloadTransformer) reconcileWorkload(ctx context.Context, cli client.Reader,
 	synthesizedComp *component.SynthesizedComponent, comp *appsv1.Component, runningITS, protoITS *workloads.InstanceSet) error {
 	// if runningITS already exists, the image changes in protoITS will be
@@ -169,38 +201,6 @@ func (t *componentWorkloadTransformer) buildWorkloadUpdate(transCtx *componentTr
 		}
 	}
 	return copyAndMergeITS(runningITS, protoITS, legacyConfigManagerRequired(comp))
-}
-
-func setWorkloadConfigMapDependencies(cli model.GraphClient, dag *graph.DAG, synthesizedComp *component.SynthesizedComponent, its *workloads.InstanceSet) {
-	names := boundConfigMapNames(its)
-	names.Insert(constant.GenerateClusterComponentEnvPattern(synthesizedComp.ClusterName, synthesizedComp.Name))
-	configMaps := make([]client.Object, 0, len(names))
-	for name := range names {
-		configMaps = append(configMaps, &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: its.Namespace,
-				Name:      name,
-			},
-		})
-	}
-	cli.DependOn(dag, its, configMaps...)
-}
-
-func boundConfigMapNames(its *workloads.InstanceSet) sets.Set[string] {
-	names := sets.New[string]()
-	volumes := sets.New[string]()
-	for _, config := range its.Spec.Configs {
-		if config.Volume != nil {
-			volumes.Insert(config.Volume.VolumeName)
-		}
-	}
-	for _, volume := range its.Spec.Template.Spec.Volumes {
-		if volume.ConfigMap != nil && volume.ConfigMap.Name != "" && volumes.Has(volume.Name) {
-			names.Insert(volume.ConfigMap.Name)
-		}
-	}
-	addInstanceTemplateConfigMapNames(names, its.Spec.Instances)
-	return names
 }
 
 func (t *componentWorkloadTransformer) handleWorkloadStartNStop(transCtx *componentTransformContext, synthesizedComp *component.SynthesizedComponent,

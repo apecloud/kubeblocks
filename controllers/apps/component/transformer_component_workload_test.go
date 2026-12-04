@@ -47,6 +47,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	"github.com/apecloud/kubeblocks/pkg/controller/graph"
+	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	kbacli "github.com/apecloud/kubeblocks/pkg/kbagent/client"
@@ -1807,3 +1808,206 @@ var _ = Describe("Component Workload Operations Test", func() {
 		})
 	})
 })
+
+func TestInstanceTemplateExternalConfigPublication(t *testing.T) {
+	model.AddScheme(workloads.AddToScheme)
+	for _, scenario := range []struct {
+		name           string
+		sharedExternal bool
+		viaInstance    bool
+	}{
+		{name: "managed shared/direct Pod"},
+		{name: "managed shared/Instance", viaInstance: true},
+		{name: "external shared/direct Pod", sharedExternal: true},
+		{name: "external shared/Instance", sharedExternal: true, viaInstance: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			sharedExternal := scenario.sharedExternal
+			ctx := context.Background()
+			comp, _, scheme := componentConfigFixture(t)
+			if err := clientgoscheme.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			comp.Annotations = map[string]string{constant.KBAppClusterUIDKey: "cluster-uid"}
+			comp.Spec.Replicas = 3
+			comp.Spec.EnableInstanceAPI = ptr.To(scenario.viaInstance)
+			comp.Spec.Configs = []appsv1.ClusterComponentConfig{{Name: ptr.To("main"), Restart: ptr.To(true)}}
+			if sharedExternal {
+				comp.Spec.Configs[0] = externalManagedConfig("main", "shared-source")
+				comp.Spec.Configs[0].ExternalManaged = ptr.To(true)
+				comp.Spec.Configs[0].Restart = ptr.To(true)
+			}
+			hot := externalManagedConfig("main", "rendered")
+			hot.ExternalManaged, hot.ConfigHash = ptr.To(true), ptr.To("hot-1")
+			hot.Restart, hot.Reconfigure = ptr.To(false), ptr.To(true)
+			hot.ReconfigureArgs = [][]string{{"hot"}}
+			hot.Variables = map[string]string{"scope": "hot"}
+			comp.Spec.Instances = []appsv1.InstanceTemplate{{Name: "hot", Configs: []appsv1.ClusterComponentConfig{hot}}, {Name: "cold"}}
+			if !sharedExternal {
+				comp.Spec.Instances[1].Configs = []appsv1.ClusterComponentConfig{{Name: ptr.To("main"), Variables: map[string]string{"scope": "cold"}}}
+			}
+			declaredAction := &appsv1.Action{Exec: &appsv1.ExecAction{Container: "db", Command: []string{"reload"}}}
+			definition := &appsv1.ComponentDefinition{Spec: appsv1.ComponentDefinitionSpec{
+				PodManagementPolicy: ptr.To(k8sappsv1.ParallelPodManagement),
+				Runtime:             corev1.PodSpec{Containers: []corev1.Container{{Name: "db", Image: "db:1", VolumeMounts: []corev1.VolumeMount{{Name: "config", MountPath: "/etc/db"}}}}},
+				Configs:             []appsv1.ComponentFileTemplate{{Name: "main", Template: "shared-source", Namespace: comp.Namespace, VolumeName: "config", Reconfigure: declaredAction}},
+			}}
+			if scenario.viaInstance {
+				definition.Spec.Configs[0].Reconfigure = nil
+				definition.Spec.LifecycleActions = &appsv1.ComponentLifecycleActions{Reconfigure: declaredAction}
+			}
+			source := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "shared-source", Namespace: comp.Namespace, Labels: constant.GetCompLabels("db", "mysql")}, Data: map[string]string{"config": "{{ .scope }}"}}
+			rendered := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "rendered", Namespace: comp.Namespace, Labels: constant.GetCompLabels("db", "mysql")}, Data: map[string]string{"config": "literal {{ .unresolved }}"}}
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&workloads.InstanceSet{}, &workloads.Instance{}, &corev1.Pod{}).WithObjects(comp, source, rendered).
+				WithInterceptorFuncs(interceptor.Funcs{Update: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if desired, ok := obj.(*workloads.InstanceSet); ok {
+						current := &workloads.InstanceSet{}
+						if err := cli.Get(ctx, client.ObjectKeyFromObject(desired), current); err != nil {
+							return err
+						}
+						if !reflect.DeepEqual(current.Spec, desired.Spec) {
+							desired.Generation = current.Generation + 1
+						}
+					}
+					return cli.Update(ctx, obj, opts...)
+				}}).Build()
+			publish := func(running *workloads.InstanceSet) (*workloads.InstanceSet, *component.SynthesizedComponent) {
+				t.Helper()
+				synthesized, err := component.BuildSynthesizedComponent(ctx, cli, definition.DeepCopy(), comp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				synthesized.TemplateVars = map[string]string{"scope": "shared"}
+				graphCli := model.NewGraphClient(cli)
+				dag := graph.NewDAG()
+				graphCli.Root(dag, comp, comp, model.ActionStatusPtr())
+				transCtx := &componentTransformContext{Context: ctx, Client: graphCli, Component: comp, ComponentOrig: comp.DeepCopy(), CompDef: definition, SynthesizeComponent: synthesized, RunningWorkload: running}
+				for _, transform := range []graph.Transformer{&componentValidationTransformer{}, &componentFileTemplateTransformer{}, &componentWorkloadTransformer{Client: cli}} {
+					if err := transform.Transform(transCtx, dag); err != nil {
+						t.Fatal(err)
+					}
+				}
+				builder := &componentPlanBuilder{cli: cli, transCtx: transCtx}
+				plan := &componentPlan{dag: dag, transCtx: transCtx, walkFunc: func(v graph.Vertex) error {
+					if _, ok := v.(*model.ObjectVertex).Obj.(*appsv1.Component); ok {
+						return nil
+					}
+					return builder.defaultWalkFunc(v)
+				}}
+				if err := plan.Execute(); err != nil {
+					t.Fatal(err)
+				}
+				its := &workloads.InstanceSet{}
+				if err := cli.Get(ctx, client.ObjectKeyFromObject(comp), its); err != nil {
+					t.Fatal(err)
+				}
+				return its, synthesized
+			}
+			its, synthesized := publish(nil)
+			recorder := record.NewFakeRecorder(100)
+			directController := &workloadctrl.InstanceSetReconciler{Client: cli, Scheme: scheme, Recorder: recorder}
+			instanceSetController := &workloadctrl.InstanceSetReconciler2{Client: cli, Scheme: scheme, Recorder: recorder}
+			instanceController := &workloadctrl.InstanceReconciler{Client: cli, Scheme: scheme, Recorder: recorder}
+			for range 6 {
+				request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(its)}
+				if !scenario.viaInstance {
+					if _, err := directController.Reconcile(ctx, request); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
+				if _, err := instanceSetController.Reconcile(ctx, request); err != nil {
+					t.Fatal(err)
+				}
+				instances := &workloads.InstanceList{}
+				if err := cli.List(ctx, instances); err != nil {
+					t.Fatal(err)
+				}
+				for _, instance := range instances.Items {
+					if _, err := instanceController.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&instance)}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			hotPod := &corev1.Pod{}
+			if err := cli.Get(ctx, client.ObjectKey{Namespace: comp.Namespace, Name: comp.Name + "-hot-0"}, hotPod); err != nil {
+				t.Fatal(err)
+			}
+			if hotPod.Spec.Volumes[0].ConfigMap.Name != rendered.Name {
+				t.Fatal("workload controller did not mount the external scoped ConfigMap")
+			}
+			if err := cli.Get(ctx, client.ObjectKeyFromObject(its), its); err != nil {
+				t.Fatal(err)
+			}
+			templates, err := instancetemplate.BuildInstanceTemplateExtMap(its, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			effective := templates[comp.Name+"-hot-0"]
+			if effective == nil || effective.Spec.Volumes[0].ConfigMap.Name != rendered.Name || *effective.Configs[0].ConfigHash != "hot-1" ||
+				ptr.Deref(effective.Configs[0].Restart, true) || effective.Configs[0].Reconfigure == nil || !reflect.DeepEqual(effective.Configs[0].ReconfigureArgs, hot.ReconfigureArgs) {
+				t.Fatalf("scoped external source/reload intent was not published: %#v", effective)
+			}
+			if !sharedExternal {
+				cold := &corev1.ConfigMap{}
+				if err := cli.Get(ctx, client.ObjectKey{Namespace: comp.Namespace, Name: comp.Name + "-cold-main"}, cold); err != nil || cold.Data["config"] != "cold" {
+					t.Fatalf("managed sibling was not rendered: %v, %#v", err, cold.Data)
+				}
+			}
+			for _, revision := range []string{"hot-2", "hot-3"} {
+				rendered.Data["config"] = revision
+				if err := cli.Update(ctx, rendered); err != nil {
+					t.Fatal(err)
+				}
+				comp.Spec.Instances[0].Configs[0].ConfigHash = ptr.To(revision)
+				comp.Spec.Instances[0].Configs[0].Reconfigure = ptr.To(revision == "hot-3")
+				next, nextSynthesized := publish(its)
+				if !reflect.DeepEqual(synthesized.PodSpec, nextSynthesized.PodSpec) || *next.Spec.Instances[0].Configs[0].ConfigHash != revision {
+					t.Fatal("scoped revision/reload update changed the shared pod template or was lost")
+				}
+				its = next
+			}
+			scopedBeforeSharedUpdate := its.Spec.Instances[0].Configs[0].DeepCopy()
+			comp.Spec.Configs[0].ConfigHash = ptr.To("shared-new")
+			comp.Spec.Configs[0].Restart, comp.Spec.Configs[0].Reconfigure = ptr.To(false), ptr.To(false)
+			comp.Spec.Configs[0].Variables = map[string]string{"scope": "shared-new"}
+			comp.Spec.Configs[0].ReconfigureArgs = [][]string{{"shared-new"}}
+			its, _ = publish(its)
+			if !reflect.DeepEqual(its.Spec.Instances[0].Configs[0], *scopedBeforeSharedUpdate) {
+				t.Fatal("shared runtime update changed scoped config execution")
+			}
+			// The first withdrawal sees status for the old, fully applied scoped intent.
+			its.Status.Conditions = []metav1.Condition{{Type: string(workloads.InstanceReady), ObservedGeneration: its.Generation}}
+			its.Status.InstanceStatus = []workloads.InstanceStatus{{TemplateName: ptr.To("hot"), DesiredState: workloads.InstanceDesiredStateActive, UpToDate: true}}
+			comp.Spec.Instances[0].Configs = nil
+			withdrawn, _ := publish(its)
+			if withdrawn.Spec.Configs[0].Volume == nil || len(withdrawn.Spec.Instances[0].Configs) != 0 {
+				t.Fatal("first withdrawal dropped the shared binding before replacing the scoped mount")
+			}
+			templates, err = instancetemplate.BuildInstanceTemplateExtMap(withdrawn, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			desired := templates[comp.Name+"-hot-0"]
+			if len(instancetemplate.ConfigsForMountedVolumes(desired.Configs, &corev1.Pod{Spec: effective.Spec}, &corev1.Pod{Spec: desired.Spec})) != 0 {
+				t.Fatal("withdrawal reloads shared files while the scoped ConfigMap remains mounted")
+			}
+			pending, _ := publish(withdrawn)
+			if pending.Spec.Configs[0].Volume == nil {
+				t.Fatal("withdrawal released the association before fresh workload observations")
+			}
+			if sharedExternal {
+				pending.Status.Conditions = []metav1.Condition{{Type: string(workloads.InstanceReady), ObservedGeneration: pending.Generation}}
+				pending.Status.InstanceStatus = []workloads.InstanceStatus{{TemplateName: ptr.To("hot"), DesiredState: workloads.InstanceDesiredStateActive, UpToDate: true}}
+				converged, _ := publish(pending)
+				if converged.Spec.Configs[0].Volume != nil {
+					t.Fatal("converged shared-only external configuration did not recover legacy binding behavior")
+				}
+			}
+			untouched := &corev1.ConfigMap{}
+			if err := cli.Get(ctx, client.ObjectKeyFromObject(rendered), untouched); err != nil || !reflect.DeepEqual(untouched.Data, rendered.Data) || len(untouched.OwnerReferences) != 0 || len(untouched.Finalizers) != 0 {
+				t.Fatalf("Apps changed external source lifecycle/content: %v, %#v", err, untouched)
+			}
+		})
+	}
+}

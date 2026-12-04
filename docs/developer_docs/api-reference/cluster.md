@@ -9324,10 +9324,14 @@ Add new or override existing envs.</p>
 </td>
 <td>
 <em>(Optional)</em>
-<p>Configs overrides managed file configurations for all instances of this template.
-Each entry must name a distinct configuration declared in the ComponentDefinition
-and managed by the Component. Each override accepts only name, variables, and configMap.name.
-Unspecified settings and configurations are inherited from the Component.</p>
+<p>Configs overrides file configurations for all instances of this template.
+Each entry must name a distinct configuration declared in the ComponentDefinition.
+A Component-managed override accepts only name, variables, and configMap.name.
+Set externalManaged to true to use configMap.name as a reference to an already rendered
+ConfigMap in the Component namespace. The ConfigMap must carry the common KubeBlocks component labels.
+An external override can also set configHash, restart, reconfigure, and reconfigureArgs.
+Reconfigure uses the config or Component lifecycle action declared in the ComponentDefinition.
+Configurations without an override are inherited from the Component.</p>
 </td>
 </tr>
 </tbody>

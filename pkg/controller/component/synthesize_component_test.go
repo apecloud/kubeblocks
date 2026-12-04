@@ -146,6 +146,71 @@ func TestBuildInstanceTemplateConfigsRejectsInvalidOverrides(t *testing.T) {
 	}
 }
 
+func TestBuildInstanceTemplateExternalConfigs(t *testing.T) {
+	action := &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}}
+	for _, sharedExternal := range []bool{false, true} {
+		t.Run(map[bool]string{false: "managed parent", true: "external parent"}[sharedExternal], func(t *testing.T) {
+			parent := SynthesizedFileTemplate{
+				ComponentFileTemplate: appsv1.ComponentFileTemplate{Name: "server", Template: "shared", ExternalManaged: ptr.To(sharedExternal), RestartOnFileChange: ptr.To(true), Reconfigure: action},
+				Config:                true, ConfigHash: ptr.To("shared-hash"), Variables: map[string]string{"shared": "value"},
+				ReconfigureRequired: ptr.To(false), ReconfigureArgs: [][]string{{"shared"}},
+				ReconfigureAction: &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload", "shared-value"}}},
+			}
+			comp := &SynthesizedComponent{Namespace: "component-ns", FileTemplates: []SynthesizedFileTemplate{parent}}
+			config := appsv1.ClusterComponentConfig{
+				Name: ptr.To("server"), ExternalManaged: ptr.To(true), Restart: ptr.To(false), Reconfigure: ptr.To(true),
+				ClusterComponentConfigSource: appsv1.ClusterComponentConfigSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "rendered"}}},
+			}
+			instance := &appsv1.InstanceTemplate{Name: "hot", Configs: []appsv1.ClusterComponentConfig{config}}
+			templates, err := BuildInstanceTemplateConfigs(comp, instance)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := templates[0]
+			if got.Template != "rendered" || got.Namespace != comp.Namespace || !ptr.Deref(got.ExternalManaged, false) ||
+				got.ConfigHash != nil || got.Variables != nil || got.ReconfigureArgs != nil || ptr.Deref(got.RestartOnFileChange, true) ||
+				!ptr.Deref(got.ReconfigureRequired, false) || got.Reconfigure != action || got.ReconfigureAction != nil {
+				t.Fatalf("scoped source inherited shared execution inputs: %#v", got)
+			}
+			if !reflect.DeepEqual(comp.FileTemplates[0], parent) {
+				t.Fatal("scoped derivation modified shared configuration")
+			}
+			instance.Configs[0].ConfigMap = nil
+			if _, err := BuildInstanceTemplateConfigs(comp, instance); err == nil || !strings.Contains(err.Error(), "requires configMap.name") {
+				t.Fatalf("external override without its own source accepted: %v", err)
+			}
+			instance.Configs[0] = config
+			instance.Configs[0].ReconfigureAction = action
+			if _, err := BuildInstanceTemplateConfigs(comp, instance); err == nil {
+				t.Fatal("scoped arbitrary action accepted")
+			}
+		})
+	}
+}
+
+func TestScopedExternalConfigRetainsDeclaredAction(t *testing.T) {
+	action := &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}}
+	declared := appsv1.ComponentFileTemplate{Name: "server", Reconfigure: action}
+	comp := &appsv1.Component{Spec: appsv1.ComponentSpec{Configs: []appsv1.ClusterComponentConfig{{Name: ptr.To("server"), Reconfigure: ptr.To(false)}}}}
+	if got := synthesizeFileTemplate(comp, declared, true); got.Reconfigure != nil {
+		t.Fatal("legacy shared-only disabled action changed")
+	}
+	comp.Spec.Instances = []appsv1.InstanceTemplate{{Name: "hot", Configs: []appsv1.ClusterComponentConfig{{Name: ptr.To("server"), ExternalManaged: ptr.To(true)}}}}
+	for _, reconfigure := range []*bool{nil, ptr.To(false), ptr.To(true)} {
+		comp.Spec.Instances[0].Configs[0].Reconfigure = reconfigure
+		synthesized := synthesizeFileTemplate(comp, declared, true)
+		if synthesized.Reconfigure != action || ptr.Deref(synthesized.ReconfigureRequired, true) {
+			t.Fatal("scoped reload policy changed shared action declaration or enabled shared reload")
+		}
+		sc := &SynthesizedComponent{FileTemplates: []SynthesizedFileTemplate{synthesized}}
+		registered := false
+		traverseUserDefinedActions(sc, func(_ string, got *appsv1.Action) { registered = got == action })
+		if !registered {
+			t.Fatal("scoped configuration's inherited action was not registered")
+		}
+	}
+}
+
 var _ = Describe("synthesized component", func() {
 	var (
 		cli     client.Reader

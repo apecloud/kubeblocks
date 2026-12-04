@@ -495,7 +495,11 @@ func synthesizeFileTemplate(comp *appsv1.Component, tpl appsv1.ComponentFileTemp
 
 		if utpl.Reconfigure != nil {
 			stpl.ReconfigureRequired = utpl.Reconfigure
-			if !*utpl.Reconfigure {
+			if !*utpl.Reconfigure && !slices.ContainsFunc(comp.Spec.Instances, func(instance appsv1.InstanceTemplate) bool {
+				return ptr.Deref(instance.Replicas, int32(1)) > 0 && slices.ContainsFunc(instance.Configs, func(config appsv1.ClusterComponentConfig) bool {
+					return ptr.Deref(config.Name, "") == tpl.Name && ptr.Deref(config.ExternalManaged, false)
+				})
+			}) {
 				stpl.Reconfigure = nil
 			}
 		}
@@ -558,12 +562,19 @@ func BuildInstanceTemplateConfigs(synthesizedComp *SynthesizedComponent, instanc
 		if !ok {
 			return nil, fmt.Errorf("instance template %s: config template %s is not defined", instance.Name, name)
 		}
-		if ptr.Deref(tpl.ExternalManaged, false) {
+		external := ptr.Deref(config.ExternalManaged, false)
+		if ptr.Deref(tpl.ExternalManaged, false) && !external {
 			return nil, fmt.Errorf("instance template %s: config template %s is externally managed", instance.Name, name)
 		}
-		if config.ExternalManaged != nil || config.ConfigHash != nil || config.Restart != nil ||
-			config.Reconfigure != nil || config.ReconfigureAction != nil || config.ReconfigureArgs != nil {
+		if external && config.ReconfigureAction != nil {
+			return nil, fmt.Errorf("instance template %s: external-managed config template %s uses the declared reconfigure action", instance.Name, name)
+		}
+		if !external && (config.ExternalManaged != nil || config.ConfigHash != nil || config.Restart != nil ||
+			config.Reconfigure != nil || config.ReconfigureAction != nil || config.ReconfigureArgs != nil) {
 			return nil, fmt.Errorf("instance template %s: config template %s accepts only name, variables and configMap.name", instance.Name, name)
+		}
+		if external && (config.ConfigMap == nil || config.ConfigMap.Name == "") {
+			return nil, fmt.Errorf("instance template %s: external-managed config template %s requires configMap.name", instance.Name, name)
 		}
 		if source := config.ConfigMap; source != nil {
 			if source.Items != nil || source.DefaultMode != nil || source.Optional != nil {
@@ -571,6 +582,18 @@ func BuildInstanceTemplateConfigs(synthesizedComp *SynthesizedComponent, instanc
 			}
 			tpl.Template = source.Name
 			tpl.Namespace = synthesizedComp.Namespace
+		}
+		if external {
+			tpl.ExternalManaged = config.ExternalManaged
+			tpl.ConfigHash = config.ConfigHash
+			// The shared runtime action can carry parameters for the shared configuration.
+			tpl.ReconfigureAction = nil
+			tpl.ReconfigureArgs = config.ReconfigureArgs
+			tpl.Variables = maps.Clone(config.Variables)
+			tpl.RestartOnFileChange = config.Restart
+			tpl.ReconfigureRequired = config.Reconfigure
+			templates = append(templates, tpl)
+			continue
 		}
 		tpl.Variables = maps.Clone(tpl.Variables)
 		if len(config.Variables) > 0 {

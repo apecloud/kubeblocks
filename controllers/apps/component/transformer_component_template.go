@@ -165,7 +165,7 @@ func fileTemplateObjectsToKeep(transCtx *componentTransformContext,
 		case templateName == "":
 			// Preserve the existing policy of deleting shared ConfigMaps as soon as they become obsolete.
 			continue
-		case published.Has(name) || instancesMayStillUseConfig(its, templateName):
+		case published.Has(name) || configReleasePending(its, templateName):
 			retained.Insert(name)
 		}
 	}
@@ -188,7 +188,7 @@ func instanceTemplateConfigReferences(instances []workloads.InstanceTemplate) se
 	return names
 }
 
-func instancesMayStillUseConfig(its *workloads.InstanceSet, templateName string) bool {
+func configReleasePending(its *workloads.InstanceSet, templateName string) bool {
 	if its == nil {
 		return false
 	}
@@ -362,7 +362,7 @@ func resolveInstanceTemplateVars(transCtx *componentTransformContext,
 	dag *graph.DAG, instance *kbappsv1.InstanceTemplate) (map[string]string, error) {
 	synthesizedComp := transCtx.SynthesizeComponent
 	componentVars := synthesizedComp.TemplateVars
-	if canReuseComponentVars(instance, synthesizedComp.ServiceVersion) {
+	if !requiresInstanceVarResolution(instance, synthesizedComp.ServiceVersion) {
 		return componentVars, nil
 	}
 
@@ -381,15 +381,14 @@ func resolveInstanceTemplateVars(transCtx *componentTransformContext,
 	return templateVars, nil
 }
 
-// canReuseComponentVars reports whether the InstanceTemplate can use the Component's
-// resolved vars without evaluating expressions again. ResolveInstanceTemplateVars
-// uses resources, volume claim templates, and service version for references to
-// the current Component. Update this check when the resolver uses another field.
-func canReuseComponentVars(instance *kbappsv1.InstanceTemplate, componentServiceVersion string) bool {
+// requiresInstanceVarResolution checks whether resource, volume claim template,
+// or service version overrides affect references to the current Component.
+// Instances that inherit these inputs reuse the resolved vars and skip expression evaluation.
+func requiresInstanceVarResolution(instance *kbappsv1.InstanceTemplate, componentServiceVersion string) bool {
 	resources := instance.Resources
 	hasResourceOverrides := resources != nil && (len(resources.Requests) > 0 || len(resources.Limits) > 0)
-	inheritsVersion := instance.ServiceVersion == "" || instance.ServiceVersion == componentServiceVersion
-	return !hasResourceOverrides && len(instance.VolumeClaimTemplates) == 0 && inheritsVersion
+	hasVersionOverride := instance.ServiceVersion != "" && instance.ServiceVersion != componentServiceVersion
+	return hasResourceOverrides || len(instance.VolumeClaimTemplates) > 0 || hasVersionOverride
 }
 
 func (t *componentFileTemplateTransformer) buildFileTemplateObject(transCtx *componentTransformContext,
@@ -399,8 +398,7 @@ func (t *componentFileTemplateTransformer) buildFileTemplateObject(transCtx *com
 		synthesizedComp = transCtx.SynthesizeComponent
 	)
 
-	variables := mergeFileTemplateVariables(templateVars, tpl.Variables)
-	data, err := t.buildFileTemplateData(transCtx, tpl, variables)
+	data, err := t.buildFileTemplateData(transCtx, tpl, templateVars)
 	if err != nil {
 		return nil, err
 	}
@@ -434,19 +432,8 @@ func (t *componentFileTemplateTransformer) buildFileTemplateObject(transCtx *com
 	return obj, nil
 }
 
-func mergeFileTemplateVariables(templateVars, configVars map[string]string) map[string]any {
-	variables := make(map[string]any)
-	for k, v := range templateVars {
-		variables[k] = v
-	}
-	for k, v := range configVars {
-		variables[k] = v // override
-	}
-	return variables
-}
-
 func (t *componentFileTemplateTransformer) buildFileTemplateData(transCtx *componentTransformContext,
-	tpl component.SynthesizedFileTemplate, variables map[string]any) (map[string]string, error) {
+	tpl component.SynthesizedFileTemplate, templateVars map[string]string) (map[string]string, error) {
 	namespace := tpl.Namespace
 	if namespace == "" {
 		namespace = "default"
@@ -460,12 +447,21 @@ func (t *componentFileTemplateTransformer) buildFileTemplateData(transCtx *compo
 	if err := transCtx.Client.Get(transCtx.Context, key, cm); err != nil {
 		return nil, err
 	}
-	return renderFileTemplateData(tpl.Name, cm.Data, variables)
+	return renderFileTemplateData(tpl, cm.Data, templateVars)
 }
 
-func renderFileTemplateData(name string, data map[string]string, variables map[string]any) (map[string]string, error) {
+func renderFileTemplateData(fileTemplate component.SynthesizedFileTemplate,
+	data, templateVars map[string]string) (map[string]string, error) {
+	variables := make(map[string]any)
+	for k, v := range templateVars {
+		variables[k] = v
+	}
+	for k, v := range fileTemplate.Variables {
+		variables[k] = v // override
+	}
+
 	rendered := make(map[string]string)
-	tpl := template.New(name).Option("missingkey=error").Funcs(sprig.TxtFuncMap())
+	tpl := template.New(fileTemplate.Name).Option("missingkey=error").Funcs(sprig.TxtFuncMap())
 	for key, val := range data {
 		ptpl, err := tpl.Clone()
 		if err != nil {
@@ -579,32 +575,26 @@ func (t *componentFileTemplateTransformer) buildConfigTemplate(transCtx *compone
 }
 
 func (t *componentFileTemplateTransformer) fileTemplateChanges(transCtx *componentTransformContext,
-	tplName string, rData, pData map[string]string) fileTemplateChanges {
-	var (
-		items = make([][]string, 3)
-	)
-
-	toAdd, toDelete, toUpdate := mapDiff(rData, pData)
-
-	items[0], items[1] = sets.List(toAdd), sets.List(toDelete)
-	for item := range toUpdate {
-		if !reflect.DeepEqual(rData[item], pData[item]) {
-			absPath := t.absoluteFilePath(transCtx, tplName, item)
-			if len(absPath) > 0 {
-				checksum := sha256.Sum256([]byte(pData[item]))
-				items[2] = append(items[2], fmt.Sprintf("%s:%x", absPath, checksum))
-			}
+	tplName string, current, desired map[string]string) fileTemplateChanges {
+	created, removed, common := mapDiff(current, desired)
+	var updated []string
+	for name := range common {
+		if current[name] == desired[name] {
+			continue
 		}
+		path := t.absoluteFilePath(transCtx, tplName, name)
+		if path == "" {
+			continue
+		}
+		checksum := sha256.Sum256([]byte(desired[name]))
+		updated = append(updated, fmt.Sprintf("%s:%x", path, checksum))
 	}
-
-	for i := range items {
-		slices.Sort(items[i])
-	}
+	slices.Sort(updated)
 
 	return fileTemplateChanges{
-		Created: strings.Join(items[0], ","),
-		Removed: strings.Join(items[1], ","),
-		Updated: strings.Join(items[2], ","),
+		Created: strings.Join(sets.List(created), ","),
+		Removed: strings.Join(sets.List(removed), ","),
+		Updated: strings.Join(updated, ","),
 	}
 }
 

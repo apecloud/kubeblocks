@@ -114,9 +114,9 @@ func (t *componentFileTemplateTransformer) precheck(transCtx *componentTransform
 
 func (t *componentFileTemplateTransformer) handleTemplateObjectChanges(transCtx *componentTransformContext,
 	dag *graph.DAG, running, desired map[string]*corev1.ConfigMap) error {
-	graphCli, _ := transCtx.Client.(model.GraphClient)
 	toCreate, obsolete, toUpdate := mapDiff(running, desired)
 
+	graphCli, _ := transCtx.Client.(model.GraphClient)
 	for name := range toCreate {
 		graphCli.Create(dag, desired[name])
 	}
@@ -137,9 +137,9 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 		return nil
 	}
 
-	graphCli, _ := transCtx.Client.(model.GraphClient)
 	retained, err := fileTemplateObjectsToKeep(transCtx, running, obsolete)
 
+	graphCli, _ := transCtx.Client.(model.GraphClient)
 	for name := range obsolete.Difference(retained) {
 		graphCli.Delete(dag, running[name])
 	}

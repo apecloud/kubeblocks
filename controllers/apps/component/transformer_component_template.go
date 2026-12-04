@@ -382,10 +382,7 @@ func (t *componentFileTemplateTransformer) buildFileTemplateObjects(transCtx *co
 func resolveInstanceTemplateVars(transCtx *componentTransformContext,
 	dag *graph.DAG, instance *kbappsv1.InstanceTemplate) (map[string]string, error) {
 	synthesizedComp := transCtx.SynthesizeComponent
-	resources := instance.Resources
-	hasResourceOverrides := resources != nil && (len(resources.Requests) > 0 || len(resources.Limits) > 0)
-	inheritsVersion := instance.ServiceVersion == "" || instance.ServiceVersion == synthesizedComp.ServiceVersion
-	if !hasResourceOverrides && len(instance.VolumeClaimTemplates) == 0 && inheritsVersion {
+	if canReuseComponentVars(instance, synthesizedComp.ServiceVersion) {
 		return synthesizedComp.TemplateVars, nil
 	}
 
@@ -401,6 +398,17 @@ func resolveInstanceTemplateVars(transCtx *componentTransformContext,
 	maps.Copy(templateVars, synthesizedComp.TemplateVars)
 	maps.Copy(templateVars, resolved)
 	return templateVars, nil
+}
+
+// canReuseComponentVars reports whether the InstanceTemplate can use the Component's
+// resolved vars without evaluating expressions again. ResolveInstanceTemplateVars
+// uses resources, volume claim templates, and service version for references to
+// the current Component. Update this check when the resolver uses another field.
+func canReuseComponentVars(instance *kbappsv1.InstanceTemplate, componentServiceVersion string) bool {
+	resources := instance.Resources
+	hasResourceOverrides := resources != nil && (len(resources.Requests) > 0 || len(resources.Limits) > 0)
+	inheritsVersion := instance.ServiceVersion == "" || instance.ServiceVersion == componentServiceVersion
+	return !hasResourceOverrides && len(instance.VolumeClaimTemplates) == 0 && inheritsVersion
 }
 
 func (t *componentFileTemplateTransformer) buildFileTemplateObject(transCtx *componentTransformContext,

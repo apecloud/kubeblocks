@@ -20,6 +20,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package component
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -495,7 +496,13 @@ func synthesizeFileTemplate(comp *appsv1.Component, tpl appsv1.ComponentFileTemp
 
 		if utpl.Reconfigure != nil {
 			stpl.ReconfigureRequired = utpl.Reconfigure
-			if !*utpl.Reconfigure {
+			sharedExternal := ptr.Deref(tpl.ExternalManaged, false) || ptr.Deref(utpl.ExternalManaged, false)
+			if !*utpl.Reconfigure && !slices.ContainsFunc(comp.Spec.Instances, func(instance appsv1.InstanceTemplate) bool {
+				return ptr.Deref(instance.Replicas, int32(1)) > 0 && slices.ContainsFunc(instance.Configs, func(config appsv1.ClusterComponentConfig) bool {
+					return ptr.Deref(config.Name, "") == tpl.Name &&
+						(ptr.Deref(config.ExternalManaged, sharedExternal) || config.Reconfigure != nil)
+				})
+			}) {
 				stpl.Reconfigure = nil
 			}
 		}
@@ -558,12 +565,20 @@ func BuildInstanceTemplateConfigs(synthesizedComp *SynthesizedComponent, instanc
 		if !ok {
 			return nil, fmt.Errorf("instance template %s: config template %s is not defined", instance.Name, name)
 		}
-		if ptr.Deref(tpl.ExternalManaged, false) {
-			return nil, fmt.Errorf("instance template %s: config template %s is externally managed", instance.Name, name)
+		if config.ReconfigureAction != nil {
+			return nil, fmt.Errorf("instance template %s: config template %s uses the declared reconfigure action", instance.Name, name)
 		}
-		if config.ExternalManaged != nil || config.ConfigHash != nil || config.Restart != nil ||
-			config.Reconfigure != nil || config.ReconfigureAction != nil || config.ReconfigureArgs != nil {
-			return nil, fmt.Errorf("instance template %s: config template %s accepts only name, variables and configMap.name", instance.Name, name)
+		tpl.ExternalManaged = cmp.Or(config.ExternalManaged, tpl.ExternalManaged)
+		if ptr.Deref(tpl.ExternalManaged, false) {
+			if config.ConfigMap == nil || config.ConfigMap.Name == "" {
+				return nil, fmt.Errorf("instance template %s: external-managed config template %s requires configMap.name", instance.Name, name)
+			}
+			// The external source has its own update policy and action inputs.
+			tpl.Variables = nil
+			tpl.RestartOnFileChange = nil
+			tpl.ReconfigureRequired = nil
+			tpl.ReconfigureAction = nil
+			tpl.ReconfigureArgs = nil
 		}
 		if source := config.ConfigMap; source != nil {
 			if source.Items != nil || source.DefaultMode != nil || source.Optional != nil {
@@ -571,6 +586,12 @@ func BuildInstanceTemplateConfigs(synthesizedComp *SynthesizedComponent, instanc
 			}
 			tpl.Template = source.Name
 			tpl.Namespace = synthesizedComp.Namespace
+		}
+		tpl.ConfigHash = config.ConfigHash
+		tpl.RestartOnFileChange = cmp.Or(config.Restart, tpl.RestartOnFileChange)
+		tpl.ReconfigureRequired = cmp.Or(config.Reconfigure, tpl.ReconfigureRequired)
+		if config.ReconfigureArgs != nil {
+			tpl.ReconfigureArgs = config.ReconfigureArgs
 		}
 		tpl.Variables = maps.Clone(tpl.Variables)
 		if len(config.Variables) > 0 {

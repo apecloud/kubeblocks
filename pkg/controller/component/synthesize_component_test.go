@@ -69,6 +69,7 @@ func TestBuildInstanceTemplateConfigs(t *testing.T) {
 	}
 	want := comp.FileTemplates[0]
 	want.Namespace, want.Template = comp.Namespace, "instance-source"
+	want.ConfigHash = nil
 	want.Variables = map[string]string{"keep": "parent", "override": "instance", "add": "instance"}
 	if !reflect.DeepEqual(templates[0], want) {
 		t.Fatalf("effective template differs: got %#v, want %#v", templates[0], want)
@@ -92,7 +93,9 @@ func TestBuildInstanceTemplateConfigs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(inherited) != 1 || !reflect.DeepEqual(inherited[0], comp.FileTemplates[0]) {
+	want = comp.FileTemplates[0]
+	want.ConfigHash = nil
+	if len(inherited) != 1 || !reflect.DeepEqual(inherited[0], want) {
 		t.Fatalf("name-only entry did not inherit the config template: %#v", inherited)
 	}
 }
@@ -111,14 +114,8 @@ func TestBuildInstanceTemplateConfigsRejectsInvalidOverrides(t *testing.T) {
 		{name: "empty name", modify: func(c *appsv1.ClusterComponentConfig) { c.Name = ptr.To("") }, want: "name is required"},
 		{name: "unknown name", modify: func(c *appsv1.ClusterComponentConfig) { c.Name = ptr.To("unknown") }, want: "not defined"},
 		{name: "script target", modify: func(c *appsv1.ClusterComponentConfig) { c.Name = ptr.To("script") }, want: "not defined"},
-		{name: "external target", modify: func(c *appsv1.ClusterComponentConfig) { c.Name = ptr.To("external") }, want: "externally managed"},
 		{name: "duplicate name", extra: true, want: "duplicated"},
-		{name: "external managed", modify: func(c *appsv1.ClusterComponentConfig) { c.ExternalManaged = ptr.To(false) }, want: "accepts only"},
-		{name: "config hash", modify: func(c *appsv1.ClusterComponentConfig) { c.ConfigHash = ptr.To("") }, want: "accepts only"},
-		{name: "restart", modify: func(c *appsv1.ClusterComponentConfig) { c.Restart = ptr.To(false) }, want: "accepts only"},
-		{name: "reconfigure", modify: func(c *appsv1.ClusterComponentConfig) { c.Reconfigure = ptr.To(false) }, want: "accepts only"},
-		{name: "action", modify: func(c *appsv1.ClusterComponentConfig) { c.ReconfigureAction = &appsv1.Action{} }, want: "accepts only"},
-		{name: "args", modify: func(c *appsv1.ClusterComponentConfig) { c.ReconfigureArgs = [][]string{} }, want: "accepts only"},
+		{name: "action", modify: func(c *appsv1.ClusterComponentConfig) { c.ReconfigureAction = &appsv1.Action{} }, want: "uses the declared reconfigure action"},
 		{name: "source items", modify: func(c *appsv1.ClusterComponentConfig) { c.ConfigMap.Items = []corev1.KeyToPath{} }, want: "accepts only configMap.name"},
 		{name: "source mode", modify: func(c *appsv1.ClusterComponentConfig) { c.ConfigMap.DefaultMode = ptr.To(int32(0444)) }, want: "accepts only configMap.name"},
 		{name: "source optional", modify: func(c *appsv1.ClusterComponentConfig) { c.ConfigMap.Optional = ptr.To(false) }, want: "accepts only configMap.name"},
@@ -143,6 +140,99 @@ func TestBuildInstanceTemplateConfigsRejectsInvalidOverrides(t *testing.T) {
 				t.Fatalf("got error %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestInstanceTemplateOverridesConfigPolicy(t *testing.T) {
+	for _, externalManaged := range []bool{false, true} {
+		t.Run(map[bool]string{false: "rendered by Component", true: "rendered externally"}[externalManaged], func(t *testing.T) {
+			comp := &SynthesizedComponent{
+				FileTemplates: []SynthesizedFileTemplate{{
+					ComponentFileTemplate: appsv1.ComponentFileTemplate{Name: "server", Template: "shared", ExternalManaged: ptr.To(externalManaged), RestartOnFileChange: ptr.To(true)},
+					Config:                true,
+				}},
+			}
+			config := appsv1.ClusterComponentConfig{
+				Name: ptr.To("server"), ConfigHash: ptr.To("instance-hash"), Restart: ptr.To(false), Reconfigure: ptr.To(true),
+				ClusterComponentConfigSource: appsv1.ClusterComponentConfigSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "instance"}}},
+				ReconfigureArgs:              [][]string{{"instance"}},
+			}
+			templates, err := BuildInstanceTemplateConfigs(comp, &appsv1.InstanceTemplate{Name: "canary", Configs: []appsv1.ClusterComponentConfig{config}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := templates[0]
+			if ptr.Deref(got.ExternalManaged, false) != externalManaged || got.Template != "instance" ||
+				!ptr.Equal(got.ConfigHash, config.ConfigHash) || !ptr.Equal(got.RestartOnFileChange, config.Restart) ||
+				!ptr.Equal(got.ReconfigureRequired, config.Reconfigure) || !reflect.DeepEqual(got.ReconfigureArgs, config.ReconfigureArgs) {
+				t.Fatalf("instance config overrides were not applied: %#v", got)
+			}
+		})
+	}
+}
+
+func TestBuildInstanceTemplateExternalConfigs(t *testing.T) {
+	action := &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}}
+	for _, sharedExternal := range []bool{false, true} {
+		t.Run(map[bool]string{false: "managed parent", true: "external parent"}[sharedExternal], func(t *testing.T) {
+			parent := SynthesizedFileTemplate{
+				ComponentFileTemplate: appsv1.ComponentFileTemplate{Name: "server", Template: "shared", ExternalManaged: ptr.To(sharedExternal), RestartOnFileChange: ptr.To(true), Reconfigure: action},
+				Config:                true, ConfigHash: ptr.To("shared-hash"), Variables: map[string]string{"shared": "value"},
+				ReconfigureRequired: ptr.To(false), ReconfigureArgs: [][]string{{"shared"}},
+				ReconfigureAction: &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload", "shared-value"}}},
+			}
+			comp := &SynthesizedComponent{Namespace: "component-ns", FileTemplates: []SynthesizedFileTemplate{parent}}
+			config := appsv1.ClusterComponentConfig{
+				Name: ptr.To("server"), ExternalManaged: ptr.To(true), Restart: ptr.To(false), Reconfigure: ptr.To(true),
+				ClusterComponentConfigSource: appsv1.ClusterComponentConfigSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "rendered"}}},
+			}
+			instance := &appsv1.InstanceTemplate{Name: "hot", Configs: []appsv1.ClusterComponentConfig{config}}
+			templates, err := BuildInstanceTemplateConfigs(comp, instance)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := templates[0]
+			if got.Template != "rendered" || got.Namespace != comp.Namespace || !ptr.Deref(got.ExternalManaged, false) ||
+				got.ConfigHash != nil || got.Variables != nil || got.ReconfigureArgs != nil || ptr.Deref(got.RestartOnFileChange, true) ||
+				!ptr.Deref(got.ReconfigureRequired, false) || got.Reconfigure != action || got.ReconfigureAction != nil {
+				t.Fatalf("scoped source inherited shared execution inputs: %#v", got)
+			}
+			if !reflect.DeepEqual(comp.FileTemplates[0], parent) {
+				t.Fatal("scoped derivation modified shared configuration")
+			}
+			instance.Configs[0].ConfigMap = nil
+			if _, err := BuildInstanceTemplateConfigs(comp, instance); err == nil || !strings.Contains(err.Error(), "requires configMap.name") {
+				t.Fatalf("external override without its own source accepted: %v", err)
+			}
+			instance.Configs[0] = config
+			instance.Configs[0].ReconfigureAction = action
+			if _, err := BuildInstanceTemplateConfigs(comp, instance); err == nil {
+				t.Fatal("scoped arbitrary action accepted")
+			}
+		})
+	}
+}
+
+func TestScopedExternalConfigRetainsDeclaredAction(t *testing.T) {
+	action := &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}}
+	declared := appsv1.ComponentFileTemplate{Name: "server", Reconfigure: action}
+	comp := &appsv1.Component{Spec: appsv1.ComponentSpec{Configs: []appsv1.ClusterComponentConfig{{Name: ptr.To("server"), Reconfigure: ptr.To(false)}}}}
+	if got := synthesizeFileTemplate(comp, declared, true); got.Reconfigure != nil {
+		t.Fatal("legacy shared-only disabled action changed")
+	}
+	comp.Spec.Instances = []appsv1.InstanceTemplate{{Name: "hot", Configs: []appsv1.ClusterComponentConfig{{Name: ptr.To("server"), ExternalManaged: ptr.To(true)}}}}
+	for _, reconfigure := range []*bool{nil, ptr.To(false), ptr.To(true)} {
+		comp.Spec.Instances[0].Configs[0].Reconfigure = reconfigure
+		synthesized := synthesizeFileTemplate(comp, declared, true)
+		if synthesized.Reconfigure != action || ptr.Deref(synthesized.ReconfigureRequired, true) {
+			t.Fatal("scoped reload policy changed shared action declaration or enabled shared reload")
+		}
+		sc := &SynthesizedComponent{FileTemplates: []SynthesizedFileTemplate{synthesized}}
+		registered := false
+		traverseUserDefinedActions(sc, func(_ string, got *appsv1.Action) { registered = got == action })
+		if !registered {
+			t.Fatal("scoped configuration's inherited action was not registered")
+		}
 	}
 }
 

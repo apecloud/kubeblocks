@@ -101,6 +101,18 @@ func (t *componentFileTemplateTransformer) addFileTemplateAssistantObjects(trans
 			},
 		})
 	}
+	for _, instance := range synthesizedComp.Instances {
+		if ptr.Deref(instance.Replicas, int32(1)) == 0 {
+			continue
+		}
+		for _, config := range instance.Configs {
+			if config.ConfigMap != nil && isInstanceConfigExternalManaged(synthesizedComp, config) {
+				component.AddInstanceAssistantObject(synthesizedComp, &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{Namespace: synthesizedComp.Namespace, Name: config.ConfigMap.Name},
+				})
+			}
+		}
+	}
 }
 
 func (t *componentFileTemplateTransformer) precheck(transCtx *componentTransformContext) error {
@@ -203,7 +215,7 @@ func configReleasePending(its *workloads.InstanceSet, templateName string) bool 
 			continue
 		}
 		// With flat ordinals, an instance can keep its name when assigned to another template.
-		if its.Spec.FlatInstanceOrdinal || status.TemplateName == nil || *status.TemplateName == templateName {
+		if templateName == "" || its.Spec.FlatInstanceOrdinal || status.TemplateName == nil || *status.TemplateName == templateName {
 			return true
 		}
 	}
@@ -251,7 +263,7 @@ func (t *componentFileTemplateTransformer) newVolume(tpl component.SynthesizedFi
 
 func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *componentTransformContext,
 	dag *graph.DAG) (map[string]*corev1.ConfigMap, map[string]*corev1.ConfigMap, error) {
-	fileTemplates, err := resolveSynthesizedFileTemplates(transCtx.SynthesizeComponent)
+	fileTemplates, err := resolveSynthesizedFileTemplates(transCtx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -272,7 +284,8 @@ func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *
 	return running, desired, nil
 }
 
-func resolveSynthesizedFileTemplates(synthesizedComp *component.SynthesizedComponent) (map[string][]component.SynthesizedFileTemplate, error) {
+func resolveSynthesizedFileTemplates(transCtx *componentTransformContext) (map[string][]component.SynthesizedFileTemplate, error) {
+	synthesizedComp := transCtx.SynthesizeComponent
 	fileTemplates := map[string][]component.SynthesizedFileTemplate{
 		"": synthesizedComp.FileTemplates,
 	}
@@ -284,6 +297,13 @@ func resolveSynthesizedFileTemplates(synthesizedComp *component.SynthesizedCompo
 		}
 		if ptr.Deref(instance.Replicas, int32(1)) == 0 || len(templates) == 0 {
 			continue
+		}
+		for j := range templates {
+			for _, declared := range transCtx.CompDef.Spec.Configs {
+				if declared.Name == templates[j].Name && ptr.Deref(declared.RestartOnFileChange, false) {
+					templates[j].RestartOnFileChange = declared.RestartOnFileChange
+				}
+			}
 		}
 		fileTemplates[instance.Name] = templates
 	}
@@ -333,7 +353,9 @@ func (t *componentFileTemplateTransformer) buildFileTemplateObjects(transCtx *co
 	objs := make(map[string]*corev1.ConfigMap)
 	for _, instanceTemplateName := range slices.Sorted(maps.Keys(fileTemplates)) {
 		templateVars := synthesizedComp.TemplateVars
-		if instanceTemplateName != "" {
+		if instanceTemplateName != "" && slices.ContainsFunc(fileTemplates[instanceTemplateName], func(tpl component.SynthesizedFileTemplate) bool {
+			return !isExternalManaged(tpl)
+		}) {
 			var err error
 			templateVars, err = resolveInstanceTemplateVars(transCtx, dag, instancesByName[instanceTemplateName])
 			if err != nil {
@@ -404,7 +426,7 @@ func (t *componentFileTemplateTransformer) buildFileTemplateObject(transCtx *com
 	}
 
 	configHash := tpl.ConfigHash
-	if configHash == nil || instanceTemplateName != "" {
+	if configHash == nil {
 		hash, err := intctrlutil.ComputeHash(data)
 		if err != nil {
 			return nil, err
@@ -491,6 +513,15 @@ func isExternalManaged(tpl component.SynthesizedFileTemplate) bool {
 	return ptr.Deref(tpl.ExternalManaged, false)
 }
 
+func isInstanceConfigExternalManaged(synthesizedComp *component.SynthesizedComponent, config kbappsv1.ClusterComponentConfig) bool {
+	if config.ExternalManaged != nil {
+		return *config.ExternalManaged
+	}
+	return slices.ContainsFunc(synthesizedComp.FileTemplates, func(tpl component.SynthesizedFileTemplate) bool {
+		return tpl.Config && ptr.Deref(config.Name, "") == tpl.Name && isExternalManaged(tpl)
+	})
+}
+
 func (t *componentFileTemplateTransformer) buildConfigTemplates(transCtx *componentTransformContext,
 	fileTemplates map[string][]component.SynthesizedFileTemplate, running, desired map[string]*corev1.ConfigMap) {
 	synthesizedComp := transCtx.SynthesizeComponent
@@ -509,6 +540,9 @@ func (t *componentFileTemplateTransformer) buildConfigTemplates(transCtx *compon
 			if instanceTemplateName == "" {
 				config.Volume = t.configVolumeBinding(transCtx, tpl)
 			} else {
+				if isExternalManaged(tpl) {
+					name = tpl.Template
+				}
 				config.Volume = &workloads.ConfigVolumeBinding{ConfigMapName: name}
 			}
 			configs = append(configs, config)
@@ -526,7 +560,7 @@ func (t *componentFileTemplateTransformer) buildConfigTemplates(transCtx *compon
 
 func (t *componentFileTemplateTransformer) configVolumeBinding(transCtx *componentTransformContext,
 	tpl component.SynthesizedFileTemplate) *workloads.ConfigVolumeBinding {
-	if isExternalManaged(tpl) {
+	if isExternalManaged(tpl) && !scopedConfigBindingRequired(transCtx, tpl.Name) {
 		return nil
 	}
 	for _, volume := range transCtx.SynthesizeComponent.PodSpec.Volumes {
@@ -535,6 +569,35 @@ func (t *componentFileTemplateTransformer) configVolumeBinding(transCtx *compone
 		}
 	}
 	return nil
+}
+
+func scopedConfigBindingRequired(transCtx *componentTransformContext, name string) bool {
+	for _, instance := range transCtx.SynthesizeComponent.Instances {
+		if ptr.Deref(instance.Replicas, int32(1)) == 0 {
+			continue
+		}
+		if slices.ContainsFunc(instance.Configs, func(config kbappsv1.ClusterComponentConfig) bool {
+			return ptr.Deref(config.Name, "") == name
+		}) {
+			return true
+		}
+	}
+	its := transCtx.RunningWorkload
+	if its == nil || !slices.ContainsFunc(its.Spec.Configs, func(config workloads.ConfigTemplate) bool {
+		return config.Name == name && config.Volume != nil
+	}) {
+		return false
+	}
+	for _, instance := range its.Spec.Instances {
+		if slices.ContainsFunc(instance.Configs, func(config workloads.ConfigTemplate) bool {
+			return config.Name == name && config.Volume != nil
+		}) {
+			return true
+		}
+	}
+	// Keep the association while instances replace scoped sources with the shared source,
+	// so workload reconciliation does not reload files that are still mounted from the old source.
+	return configReleasePending(its, "")
 }
 
 func (t *componentFileTemplateTransformer) buildConfigTemplate(transCtx *componentTransformContext,

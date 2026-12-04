@@ -176,6 +176,18 @@ func fileTemplateObjectsToKeep(transCtx *componentTransformContext,
 	return retained, nil
 }
 
+func instanceTemplateConfigReferences(instances []workloads.InstanceTemplate) sets.Set[string] {
+	names := sets.New[string]()
+	for _, instance := range instances {
+		for _, config := range instance.Configs {
+			if config.Volume != nil {
+				names.Insert(config.Volume.ConfigMapName)
+			}
+		}
+	}
+	return names
+}
+
 func instancesMayStillUseConfig(its *workloads.InstanceSet, templateName string) bool {
 	if its == nil {
 		return false
@@ -196,18 +208,6 @@ func instancesMayStillUseConfig(its *workloads.InstanceSet, templateName string)
 		}
 	}
 	return false
-}
-
-func instanceTemplateConfigReferences(instances []workloads.InstanceTemplate) sets.Set[string] {
-	names := sets.New[string]()
-	for _, instance := range instances {
-		for _, config := range instance.Configs {
-			if config.Volume != nil {
-				names.Insert(config.Volume.ConfigMapName)
-			}
-		}
-	}
-	return names
 }
 
 func (t *componentFileTemplateTransformer) buildPodVolumes(transCtx *componentTransformContext) {

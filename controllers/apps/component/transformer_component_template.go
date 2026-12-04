@@ -32,7 +32,6 @@ import (
 
 	"github.com/Masterminds/sprig/v3"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -378,19 +377,6 @@ func (t *componentFileTemplateTransformer) getFileTemplateObjects(transCtx *comp
 	for _, templateSet := range templateSets {
 		for _, tpl := range templateSet.templates {
 			name := fileTemplateObjectName(synthesizedComp, tpl.Name, templateSet.instanceTemplateName)
-			if templateSet.instanceTemplateName != "" {
-				// Check the expected name even if the ConfigMap is absent from the labeled list.
-				obj := &corev1.ConfigMap{}
-				key := client.ObjectKey{Namespace: synthesizedComp.Namespace, Name: name}
-				if err := transCtx.Client.Get(transCtx.Context, key, obj); err != nil {
-					if !apierrors.IsNotFound(err) {
-						return nil, err
-					}
-					delete(objs, name)
-				} else {
-					objs[name] = obj
-				}
-			}
 			if current := objs[name]; current != nil && !model.IsOwnerOf(transCtx.Component, current) {
 				return nil, fmt.Errorf("the ConfigMap %q for file template %s conflicts with an existing object", name, tpl.Name)
 			}

@@ -109,6 +109,14 @@ spec:
                   template.
                 minLength: 1
                 type: string
+              instanceTemplateName:
+                description: |-
+                  InstanceTemplateName selects an InstanceTemplate in the associated Component.spec.instances.
+                  An empty value selects the shared component inputs.
+                  A named view reads that template's effective configuration and writes only its named Desired overrides.
+                maxLength: 54
+                pattern: ^$|^[a-z0-9]([a-z0-9\.\-]*[a-z0-9])?$
+                type: string
               mode:
                 default: ReadWrite
                 description: Mode controls whether edits are allowed to be translated

@@ -99,6 +99,33 @@ type ComponentParameterSpec struct {
 	//
 	// +optional
 	Desired *ParameterInputs `json:"desired,omitempty"`
+
+	// Instances overrides parameters for all replicas of named InstanceTemplates in Component.spec.instances.
+	// Unspecified inputs inherit the shared Initial and Desired inputs.
+	// Removing an override restores inheritance after reconciliation.
+	//
+	// +optional
+	// +patchMergeKey=name
+	// +patchStrategy=merge,retainKeys
+	// +listType=map
+	// +listMapKey=name
+	Instances []InstanceTemplateParameters `json:"instances,omitempty"`
+}
+
+// InstanceTemplateParameters provides parameter overrides for one InstanceTemplate.
+type InstanceTemplateParameters struct {
+	// Name identifies an InstanceTemplate in the associated Component.spec.instances.
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=54
+	// +kubebuilder:validation:Pattern:=`^[a-z0-9]([a-z0-9\.\-]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// Desired supplies parameter inputs for this InstanceTemplate.
+	// Explicit Remove updates delete inherited keys. Omitting an assignment or update restores inheritance.
+	//
+	// +optional
+	Desired *ParameterInputs `json:"desired,omitempty"`
 }
 
 // Deprecated: It is retained for API compatibility with existing ComponentParameter objects.
@@ -284,6 +311,56 @@ type ComponentParameterStatus struct {
 	// +listType=map
 	// +listMapKey=name
 	ConfigurationItemStatus []ConfigTemplateItemDetailStatus `json:"configurationStatus"`
+
+	// Instances reports named parameter intent and pending withdrawal of prior overrides.
+	// Templates that only inherit shared inputs have no entry.
+	// Withdrawn entries remain until inheritance and release of prior scoped configurations converge.
+	//
+	// +optional
+	// +patchMergeKey=name
+	// +patchStrategy=merge,retainKeys
+	// +listType=map
+	// +listMapKey=name
+	Instances []InstanceTemplateParameterStatus `json:"instances,omitempty"`
+}
+
+// InstanceTemplateParameterStatus reports parameter processing for one InstanceTemplate.
+type InstanceTemplateParameterStatus struct {
+	// Name identifies the InstanceTemplate whose parameter intent or withdrawal is being processed.
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=54
+	// +kubebuilder:validation:Pattern:=`^[a-z0-9]([a-z0-9\.\-]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// Phase summarizes configuration processing and pending withdrawal.
+	//
+	// +optional
+	Phase ParameterPhase `json:"phase,omitempty"`
+
+	// Message describes abnormal processing or validation results.
+	//
+	// +optional
+	Message string `json:"message,omitempty"`
+
+	// Conditions reports validation and processing status for this InstanceTemplate.
+	//
+	// +optional
+	// +patchMergeKey=type
+	// +patchStrategy=merge
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// ConfigurationItemStatus reports configs addressed by named inputs or still returning to inheritance.
+	// Each config's revisions and application counts refer only to this template's consumers.
+	//
+	// +optional
+	// +patchMergeKey=name
+	// +patchStrategy=merge,retainKeys
+	// +listType=map
+	// +listMapKey=name
+	ConfigurationItemStatus []ConfigTemplateItemDetailStatus `json:"configurationStatus,omitempty"`
 }
 
 type ConfigTemplateItemDetailStatus struct {

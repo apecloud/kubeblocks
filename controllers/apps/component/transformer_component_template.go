@@ -466,19 +466,20 @@ func mergeFileTemplateVariables(templateVars, configVars map[string]string) map[
 
 func (t *componentFileTemplateTransformer) buildFileTemplateData(transCtx *componentTransformContext,
 	tpl component.SynthesizedFileTemplate, variables map[string]any) (map[string]string, error) {
-	cm := &corev1.ConfigMap{}
-	if err := transCtx.Client.Get(transCtx.Context, fileTemplateSourceKey(tpl), cm); err != nil {
-		return nil, err
-	}
-	return renderFileTemplateData(tpl.Name, cm.Data, variables)
-}
-
-func fileTemplateSourceKey(tpl component.SynthesizedFileTemplate) types.NamespacedName {
 	namespace := tpl.Namespace
 	if namespace == "" {
 		namespace = "default"
 	}
-	return types.NamespacedName{Namespace: namespace, Name: tpl.Template}
+	key := types.NamespacedName{
+		Namespace: namespace,
+		Name:      tpl.Template,
+	}
+
+	cm := &corev1.ConfigMap{}
+	if err := transCtx.Client.Get(transCtx.Context, key, cm); err != nil {
+		return nil, err
+	}
+	return renderFileTemplateData(tpl.Name, cm.Data, variables)
 }
 
 func renderFileTemplateData(name string, data map[string]string, variables map[string]any) (map[string]string, error) {

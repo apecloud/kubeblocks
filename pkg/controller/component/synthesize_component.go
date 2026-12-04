@@ -22,6 +22,7 @@ package component
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 
@@ -528,6 +529,59 @@ func synthesizeFileTemplate(comp *appsv1.Component, tpl appsv1.ComponentFileTemp
 		return merge(stpl, appsv1.ClusterComponentConfig{})
 	}
 	return stpl // script
+}
+
+// BuildInstanceTemplateConfigs derives file templates for the InstanceTemplate's config overrides.
+func BuildInstanceTemplateConfigs(synthesizedComp *SynthesizedComponent, instance *appsv1.InstanceTemplate) ([]SynthesizedFileTemplate, error) {
+	if len(instance.Configs) == 0 {
+		return nil, nil
+	}
+
+	byName := make(map[string]SynthesizedFileTemplate)
+	for _, tpl := range synthesizedComp.FileTemplates {
+		if tpl.Config {
+			byName[tpl.Name] = tpl
+		}
+	}
+	templates := make([]SynthesizedFileTemplate, 0, len(instance.Configs))
+	seen := make(map[string]bool)
+	for _, config := range instance.Configs {
+		name := ptr.Deref(config.Name, "")
+		if name == "" {
+			return nil, fmt.Errorf("instance template %s: config name is required", instance.Name)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("instance template %s: duplicated config template %s", instance.Name, name)
+		}
+		seen[name] = true
+		tpl, ok := byName[name]
+		if !ok {
+			return nil, fmt.Errorf("instance template %s: config template %s is not defined", instance.Name, name)
+		}
+		if ptr.Deref(tpl.ExternalManaged, false) {
+			return nil, fmt.Errorf("instance template %s: config template %s is externally managed", instance.Name, name)
+		}
+		if config.ExternalManaged != nil || config.ConfigHash != nil || config.Restart != nil ||
+			config.Reconfigure != nil || config.ReconfigureAction != nil || config.ReconfigureArgs != nil {
+			return nil, fmt.Errorf("instance template %s: config template %s accepts only name, variables and configMap.name", instance.Name, name)
+		}
+		if source := config.ConfigMap; source != nil {
+			if source.Items != nil || source.DefaultMode != nil || source.Optional != nil {
+				return nil, fmt.Errorf("instance template %s: config template %s accepts only configMap.name", instance.Name, name)
+			}
+			tpl.Template = source.Name
+			tpl.Namespace = synthesizedComp.Namespace
+		}
+		tpl.Variables = maps.Clone(tpl.Variables)
+		if len(config.Variables) > 0 {
+			if tpl.Variables == nil {
+				tpl.Variables = make(map[string]string)
+			}
+			maps.Copy(tpl.Variables, config.Variables)
+		}
+		templates = append(templates, tpl)
+	}
+	return templates, nil
 }
 
 func buildRuntimeClassName(synthesizeComp *SynthesizedComponent, comp *appsv1.Component) {

@@ -1487,7 +1487,7 @@ var _ = Describe("Component Controller", func() {
 		itsKey := compKey
 		fileTemplateCMKey := types.NamespacedName{
 			Namespace: testCtx.DefaultNamespace,
-			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate),
+			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate, ""),
 		}
 		Eventually(testapps.CheckObj(&testCtx, itsKey, func(g Gomega, its *workloads.InstanceSet) {
 			expectVolume := corev1.Volume{
@@ -1576,7 +1576,7 @@ var _ = Describe("Component Controller", func() {
 		By("check the file template object")
 		fileTemplateCMKey := types.NamespacedName{
 			Namespace: testCtx.DefaultNamespace,
-			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate),
+			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate, ""),
 		}
 		Eventually(testapps.CheckObj(&testCtx, fileTemplateCMKey, func(g Gomega, cm *corev1.ConfigMap) {
 			g.Expect(cm.Data).Should(HaveKeyWithValue("level", "info"))
@@ -1631,7 +1631,7 @@ var _ = Describe("Component Controller", func() {
 		By("check the file template object")
 		fileTemplateCMKey := types.NamespacedName{
 			Namespace: testCtx.DefaultNamespace,
-			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate),
+			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate, ""),
 		}
 		Eventually(testapps.CheckObj(&testCtx, fileTemplateCMKey, func(g Gomega, cm *corev1.ConfigMap) {
 			g.Expect(cm.Data).Should(HaveKeyWithValue("level", "debug"))
@@ -1693,7 +1693,7 @@ var _ = Describe("Component Controller", func() {
 		By("check new file template object")
 		newFileTemplateCMKey := types.NamespacedName{
 			Namespace: testCtx.DefaultNamespace,
-			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, "server-conf"),
+			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, "server-conf", ""),
 		}
 		Eventually(testapps.CheckObjExists(&testCtx, newFileTemplateCMKey, &corev1.ConfigMap{}, true)).Should(Succeed())
 
@@ -1720,7 +1720,7 @@ var _ = Describe("Component Controller", func() {
 		By("check the file template object")
 		fileTemplateCMKey := types.NamespacedName{
 			Namespace: testCtx.DefaultNamespace,
-			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate),
+			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate, ""),
 		}
 		Eventually(testapps.CheckObj(&testCtx, fileTemplateCMKey, func(g Gomega, cm *corev1.ConfigMap) {
 			g.Expect(cm.Data).Should(HaveKeyWithValue("level", "info"))
@@ -1765,7 +1765,7 @@ var _ = Describe("Component Controller", func() {
 		By("check the file template object")
 		fileTemplateCMKey := types.NamespacedName{
 			Namespace: testCtx.DefaultNamespace,
-			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate),
+			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate, ""),
 		}
 		Eventually(testapps.CheckObj(&testCtx, fileTemplateCMKey, func(g Gomega, cm *corev1.ConfigMap) {
 			g.Expect(cm.Data).Should(HaveKeyWithValue("level", "info"))
@@ -2700,6 +2700,141 @@ var _ = Describe("Component Controller", func() {
 			Entry("Pod API", false),
 			Entry("Instance API", true),
 		)
+
+		It("publishes and retires a specialized InstanceTemplate configuration", func() {
+			createCompObj(defaultCompName, compDefObj.Name, func(f *testapps.MockComponentFactory) {
+				f.SetReplicas(2).SetConfigs([]kbappsv1.ClusterComponentConfig{{
+					Name:       ptr.To(fileTemplate),
+					ConfigHash: ptr.To("shared-v1"),
+				}}).AddInstances(kbappsv1.InstanceTemplate{
+					Name: "canary",
+					Configs: []kbappsv1.ClusterComponentConfig{{
+						Name:      ptr.To(fileTemplate),
+						Variables: map[string]string{"LOG_LEVEL": "info"},
+					}},
+				})
+			})
+
+			var specialKey client.ObjectKey
+			var firstHash string
+			baseKey := client.ObjectKey{Namespace: compKey.Namespace, Name: compKey.Name + "-" + fileTemplate}
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
+				templates, err := instancetemplate.BuildInstanceTemplateExtMap(its, nil)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(templates).To(HaveLen(2))
+				for _, tmpl := range templates {
+					g.Expect(tmpl.Configs).To(HaveLen(1))
+					config := tmpl.Configs[0]
+					g.Expect(config.Volume).NotTo(BeNil())
+					if tmpl.Name == "canary" {
+						g.Expect(config.Volume.ConfigMapName).NotTo(Equal(baseKey.Name))
+						specialKey = client.ObjectKey{Namespace: its.Namespace, Name: config.Volume.ConfigMapName}
+						firstHash = ptr.Deref(config.ConfigHash, "")
+					} else {
+						g.Expect(config.Volume.ConfigMapName).To(Equal(baseKey.Name))
+					}
+				}
+				g.Expect(specialKey.Name).NotTo(BeEmpty())
+				g.Expect(firstHash).NotTo(BeEmpty())
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, baseKey, func(g Gomega, cm *corev1.ConfigMap) {
+				g.Expect(cm.Data).To(HaveKeyWithValue("level", "info"))
+				g.Expect(cm.Annotations).To(HaveKeyWithValue(constant.CMInsConfigurationHashLabelKey, "shared-v1"))
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, specialKey, func(g Gomega, cm *corev1.ConfigMap) {
+				g.Expect(cm.Data).To(HaveKeyWithValue("level", "info"))
+				owner := metav1.GetControllerOf(cm)
+				g.Expect(owner).NotTo(BeNil())
+				g.Expect(owner.UID).To(Equal(compObj.UID))
+			})).Should(Succeed())
+
+			Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+				comp.Spec.Configs[0].ConfigHash = ptr.To("shared-v2")
+			})()).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
+				g.Expect(its.Spec.Configs).To(HaveLen(1))
+				g.Expect(its.Spec.Configs[0].ConfigHash).To(HaveValue(Equal("shared-v2")))
+				g.Expect(its.Spec.Instances[0].Configs).To(HaveLen(1))
+				config := its.Spec.Instances[0].Configs[0]
+				g.Expect(config.ConfigHash).To(HaveValue(Equal(firstHash)))
+			})).Should(Succeed())
+
+			Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+				comp.Spec.Stop = ptr.To(true)
+			})()).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
+				g.Expect(ptr.Deref(its.Spec.Stop, false)).To(BeTrue())
+			})).Should(Succeed())
+			Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+				comp.Spec.Instances[0].Configs[0].Variables["LOG_LEVEL"] = "trace"
+				comp.Spec.Stop = nil
+			})()).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
+				g.Expect(ptr.Deref(its.Spec.Stop, false)).To(BeFalse())
+				g.Expect(its.Spec.Instances[0].Configs).To(HaveLen(1))
+				config := its.Spec.Instances[0].Configs[0]
+				g.Expect(config.Volume.ConfigMapName).To(Equal(specialKey.Name))
+				g.Expect(ptr.Deref(config.ConfigHash, "")).NotTo(BeElementOf("", firstHash))
+				g.Expect(config.Parameters).To(HaveKeyWithValue("LOG_LEVEL", "trace"))
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, specialKey, func(g Gomega, cm *corev1.ConfigMap) {
+				g.Expect(cm.Data).To(HaveKeyWithValue("level", "trace"))
+			})).Should(Succeed())
+
+			Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+				comp.Spec.Instances[0].Configs[0].Variables["LOG_LEVEL"] = "info"
+			})()).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
+				g.Expect(its.Spec.Instances[0].Configs).To(HaveLen(1))
+				config := its.Spec.Instances[0].Configs[0]
+				g.Expect(config.Volume).NotTo(BeNil())
+				g.Expect(config.Volume.ConfigMapName).To(Equal(specialKey.Name))
+				g.Expect(ptr.Deref(config.ConfigHash, "")).To(Equal(firstHash))
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, specialKey, func(g Gomega, cm *corev1.ConfigMap) {
+				g.Expect(cm.Data).To(HaveKeyWithValue("level", "info"))
+			})).Should(Succeed())
+
+			Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+				comp.Spec.Instances[0].Configs = nil
+			})()).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
+				g.Expect(its.Spec.Instances[0].Configs).To(BeEmpty())
+				templates, err := instancetemplate.BuildInstanceTemplateExtMap(its, nil)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(templates).To(HaveLen(2))
+				for _, tmpl := range templates {
+					g.Expect(tmpl.Configs[0].Volume.ConfigMapName).To(Equal(baseKey.Name))
+				}
+			})).Should(Succeed())
+			// This suite runs the Component controller. Report the applied workload configuration.
+			Eventually(func() error {
+				its := &workloads.InstanceSet{}
+				if err := testCtx.Cli.Get(testCtx.Ctx, compKey, its); err != nil {
+					return err
+				}
+				its.Status.ObservedGeneration = its.Generation
+				meta.SetStatusCondition(&its.Status.Conditions, metav1.Condition{
+					Type: string(workloads.InstanceReady), Status: metav1.ConditionTrue,
+					ObservedGeneration: its.Generation, Reason: workloads.ReasonReady,
+				})
+				templates, err := instancetemplate.BuildInstanceTemplateExtMap(its, nil)
+				if err != nil {
+					return err
+				}
+				its.Status.InstanceStatus = nil
+				for name, tmpl := range templates {
+					its.Status.InstanceStatus = append(its.Status.InstanceStatus, workloads.InstanceStatus{
+						PodName: name, TemplateName: ptr.To(tmpl.Name),
+						DesiredState: workloads.InstanceDesiredStateActive, CurrentState: workloads.InstanceCurrentStatePresent,
+						UpToDate: true,
+					})
+				}
+				return testCtx.Cli.Status().Update(testCtx.Ctx, its)
+			}).Should(Succeed())
+			Eventually(testapps.CheckObjExists(&testCtx, specialKey, &corev1.ConfigMap{}, false), 8*time.Second).Should(Succeed())
+			Expect(testCtx.Cli.Get(testCtx.Ctx, baseKey, &corev1.ConfigMap{})).Should(Succeed())
+		})
 
 		It("reconfigure - action udf", func() {
 			testReconfigureActionUDF(defaultCompName, compDefObj.Name, fileTemplate)

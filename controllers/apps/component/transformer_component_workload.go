@@ -77,16 +77,53 @@ func (t *componentWorkloadTransformer) Transform(ctx graph.TransformContext, dag
 				return err
 			}
 			graphCli.Create(dag, protoITS)
-			return nil
 		}
 	} else {
 		if protoITS == nil {
 			graphCli.Delete(dag, runningITS)
 		} else {
-			err = t.handleUpdate(transCtx, graphCli, dag, synthesizeComp, comp, runningITS, protoITS)
+			protoITS, err = t.buildWorkloadUpdate(transCtx, dag, synthesizeComp, comp, runningITS, protoITS)
+			if err != nil || protoITS == nil {
+				return err
+			}
+			graphCli.Update(dag, nil, protoITS, &model.ReplaceIfExistingOption{})
 		}
 	}
-	return err
+	if protoITS != nil {
+		setWorkloadConfigDependencies(graphCli, dag, synthesizeComp, protoITS)
+	}
+	return nil
+}
+
+func setWorkloadConfigDependencies(cli model.GraphClient, dag *graph.DAG, synthesizedComp *component.SynthesizedComponent, its *workloads.InstanceSet) {
+	names := boundConfigReferences(its)
+	names.Insert(constant.GenerateClusterComponentEnvPattern(synthesizedComp.ClusterName, synthesizedComp.Name))
+	dependencies := make([]client.Object, 0, len(names))
+	for name := range names {
+		dependencies = append(dependencies, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: its.Namespace,
+				Name:      name,
+			},
+		})
+	}
+	cli.DependOn(dag, its, dependencies...)
+}
+
+func boundConfigReferences(its *workloads.InstanceSet) sets.Set[string] {
+	names := instanceTemplateConfigReferences(its.Spec.Instances)
+	volumes := sets.New[string]()
+	for _, config := range its.Spec.Configs {
+		if config.Volume != nil {
+			volumes.Insert(config.Volume.VolumeName)
+		}
+	}
+	for _, volume := range its.Spec.Template.Spec.Volumes {
+		if volume.ConfigMap != nil && volume.ConfigMap.Name != "" && volumes.Has(volume.Name) {
+			names.Insert(volume.ConfigMap.Name)
+		}
+	}
+	return names
 }
 
 func (t *componentWorkloadTransformer) reconcileWorkload(ctx context.Context, cli client.Reader,
@@ -153,31 +190,16 @@ func (t *componentWorkloadTransformer) reconcileReplicasStatus(ctx context.Conte
 	return component.StatusReplicasStatus(protoITS, replicas, hasMemberJoinDefined, hasDataActionDefined)
 }
 
-func (t *componentWorkloadTransformer) handleUpdate(transCtx *componentTransformContext, cli model.GraphClient, dag *graph.DAG,
-	synthesizedComp *component.SynthesizedComponent, comp *appsv1.Component, runningITS, protoITS *workloads.InstanceSet) error {
+func (t *componentWorkloadTransformer) buildWorkloadUpdate(transCtx *componentTransformContext, dag *graph.DAG,
+	synthesizedComp *component.SynthesizedComponent, comp *appsv1.Component, runningITS, protoITS *workloads.InstanceSet) (*workloads.InstanceSet, error) {
 	start, stop := t.handleWorkloadStartNStop(transCtx, synthesizedComp, runningITS, &protoITS)
 	if !(start || stop) {
 		// postpone the update of the workload until the component is back to running.
 		if err := t.handleWorkloadUpdate(transCtx, dag, synthesizedComp, comp, runningITS, protoITS); err != nil {
-			return err
+			return nil, err
 		}
 	}
-
-	objCopy, err := copyAndMergeITS(runningITS, protoITS, legacyConfigManagerRequired(comp))
-	if err != nil {
-		return err
-	}
-	if objCopy != nil {
-		cli.Update(dag, nil, objCopy, &model.ReplaceIfExistingOption{})
-		// make sure the workload is updated after the env CM
-		cli.DependOn(dag, &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: synthesizedComp.Namespace,
-				Name:      constant.GenerateClusterComponentEnvPattern(synthesizedComp.ClusterName, synthesizedComp.Name),
-			},
-		})
-	}
-	return nil
+	return copyAndMergeITS(runningITS, protoITS, legacyConfigManagerRequired(comp))
 }
 
 func (t *componentWorkloadTransformer) handleWorkloadStartNStop(transCtx *componentTransformContext, synthesizedComp *component.SynthesizedComponent,

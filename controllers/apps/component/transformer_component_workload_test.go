@@ -18,21 +18,32 @@ package component
 import (
 	"context"
 	"errors"
+	"reflect"
+	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/golang/mock/gomock"
+	k8sappsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	appsutil "github.com/apecloud/kubeblocks/controllers/apps/util"
+	workloadctrl "github.com/apecloud/kubeblocks/controllers/workloads"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	"github.com/apecloud/kubeblocks/pkg/controller/graph"
@@ -43,6 +54,312 @@ import (
 	testapps "github.com/apecloud/kubeblocks/pkg/testutil/apps"
 	viper "github.com/apecloud/kubeblocks/pkg/viperx"
 )
+
+func componentConfigFixture(t *testing.T) (*appsv1.Component, *component.SynthesizedComponent, *runtime.Scheme) {
+	t.Helper()
+	model.AddScheme(appsv1.AddToScheme)
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, appsv1.AddToScheme, workloads.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	comp := &appsv1.Component{ObjectMeta: metav1.ObjectMeta{Name: "db-mysql", Namespace: "default", UID: types.UID("current-component"), Labels: constant.GetCompLabels("db", "mysql")}}
+	synthesizedComp := &component.SynthesizedComponent{
+		Namespace: comp.Namespace, ClusterName: "db", Name: "mysql", FullCompName: comp.Name, Generation: "2", Replicas: 1,
+		PodSpec:          &corev1.PodSpec{Containers: []corev1.Container{{Name: "db", Image: "db:old"}}, Volumes: []corev1.Volume{{Name: "config", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "default-config"}}}}}},
+		Configs:          []workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("default-hash"), Volume: &workloads.ConfigVolumeBinding{VolumeName: "config"}}},
+		LifecycleActions: component.SynthesizedLifecycleActions{ComponentLifecycleActions: &appsv1.ComponentLifecycleActions{}},
+	}
+	return comp, synthesizedComp, scheme
+}
+
+func newInstanceTemplateConfigMap(comp *appsv1.Component, name string) *corev1.ConfigMap {
+	labels := constant.GetCompLabels("db", "mysql")
+	labels[kubeBlockFileTemplateLabelKey] = "true"
+	labels[constant.KBAppInstanceTemplateLabelKey] = "canary"
+	return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: comp.Namespace, UID: types.UID(name + "-uid"), Labels: labels,
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: appsv1.GroupVersion.String(), Kind: "Component", Name: comp.Name, UID: comp.UID, Controller: ptr.To(true)}}}, Data: map[string]string{"config": "value"}}
+}
+
+func buildWorkloadConfigPlan(t *testing.T, cli client.Client, comp *appsv1.Component, synthesizedComp *component.SynthesizedComponent, running *workloads.InstanceSet, maps ...*corev1.ConfigMap) (*componentPlan, error) {
+	t.Helper()
+	graphCli := model.NewGraphClient(cli)
+	dag := graph.NewDAG()
+	graphCli.Root(dag, comp, comp, model.ActionStatusPtr())
+	transCtx := &componentTransformContext{Context: context.Background(), Client: graphCli, Component: comp, ComponentOrig: comp.DeepCopy(), CompDef: &appsv1.ComponentDefinition{}, SynthesizeComponent: synthesizedComp, RunningWorkload: running}
+	transformer := &componentFileTemplateTransformer{}
+	runningConfigMaps, err := transformer.getFileTemplateObjects(transCtx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desiredConfigMaps := make(map[string]*corev1.ConfigMap, len(maps))
+	for _, cm := range maps {
+		old := &corev1.ConfigMap{}
+		if err := cli.Get(transCtx.Context, client.ObjectKeyFromObject(cm), old); apierrors.IsNotFound(err) {
+			desiredConfigMaps[cm.Name] = cm
+		} else if err != nil {
+			t.Fatal(err)
+		} else {
+			runningConfigMaps[cm.Name] = old
+			updated := old.DeepCopy()
+			updated.Data = cm.Data
+			updated.Annotations = cm.Annotations
+			desiredConfigMaps[cm.Name] = updated
+		}
+	}
+	builder := &componentPlanBuilder{cli: cli, transCtx: transCtx}
+	plan := &componentPlan{dag: dag, transCtx: transCtx, walkFunc: func(v graph.Vertex) error {
+		if _, ok := v.(*model.ObjectVertex).Obj.(*appsv1.Component); ok {
+			return nil
+		}
+		return builder.defaultWalkFunc(v)
+	}}
+	configErr := transformer.handleTemplateObjectChanges(transCtx, dag, runningConfigMaps, desiredConfigMaps)
+	transformer.addFileTemplateAssistantObjects(transCtx, desiredConfigMaps)
+	if err := (&componentWorkloadTransformer{Client: cli}).Transform(transCtx, dag); err != nil {
+		return plan, err
+	}
+	return plan, configErr
+}
+
+func TestConfigPublicationPrecedesWorkload(t *testing.T) {
+	for _, update := range []bool{false, true} {
+		for _, name := range []string{"shared config", "specialized config", "env"} {
+			operation := "create"
+			if update {
+				operation = "update"
+			}
+			t.Run(operation+"/"+name, func(t *testing.T) {
+				comp, synthesizedComp, scheme := componentConfigFixture(t)
+				setTemplateNEnvVars(synthesizedComp, nil, nil)
+				synthesizedComp.Instances = []appsv1.InstanceTemplate{{Name: "canary", Replicas: ptr.To(int32(1))}}
+				synthesizedComp.InstanceConfigs = map[string][]workloads.ConfigTemplate{"canary": {{
+					Name: "main", ConfigHash: ptr.To("special-hash"), Volume: &workloads.ConfigVolumeBinding{ConfigMapName: "special"},
+				}}}
+				maps := map[string]*corev1.ConfigMap{
+					"shared config":      {ObjectMeta: metav1.ObjectMeta{Name: "default-config", Namespace: comp.Namespace}},
+					"specialized config": newInstanceTemplateConfigMap(comp, "special"),
+					"env": {ObjectMeta: metav1.ObjectMeta{
+						Namespace: comp.Namespace,
+						Name:      constant.GenerateClusterComponentEnvPattern(synthesizedComp.ClusterName, synthesizedComp.Name),
+					}},
+				}
+				cm := maps[name]
+				cm.Data = map[string]string{"value": "new"}
+				var running *workloads.InstanceSet
+				var objects []client.Object
+				if update {
+					var err error
+					running, err = component.BuildInstanceSet(synthesizedComp, &appsv1.ComponentDefinition{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					running.Spec.Instances[0].Configs = nil
+					oldCM := cm.DeepCopy()
+					oldCM.Data = map[string]string{"value": "old"}
+					objects = append(objects, running, oldCM)
+				}
+				failure := errors.New("config map persistence failed")
+				failMap := true
+				workloadWrites := 0
+				beforeWrite := func(ctx context.Context, c client.Client, obj client.Object) error {
+					switch obj := obj.(type) {
+					case *corev1.ConfigMap:
+						if obj.Name == cm.Name && failMap {
+							return failure
+						}
+					case *workloads.InstanceSet:
+						workloadWrites++
+						persisted := &corev1.ConfigMap{}
+						if err := c.Get(ctx, client.ObjectKeyFromObject(cm), persisted); err != nil || !reflect.DeepEqual(persisted.Data, cm.Data) {
+							t.Fatalf("workload written before ConfigMap %s was persisted: %v, %v", cm.Name, persisted.Data, err)
+						}
+					}
+					return nil
+				}
+				base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+				cli := interceptor.NewClient(base, interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if err := beforeWrite(ctx, c, obj); err != nil {
+							return err
+						}
+						return c.Create(ctx, obj, opts...)
+					},
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						if err := beforeWrite(ctx, c, obj); err != nil {
+							return err
+						}
+						return c.Update(ctx, obj, opts...)
+					},
+				})
+				execute := func(plan *componentPlan) error {
+					// Exercise the order that can publish the workload first without the dependency.
+					return plan.dag.WalkReverseTopoOrder(plan.walkFunc, func(a, b graph.Vertex) bool {
+						_, aWorkload := a.(*model.ObjectVertex).Obj.(*workloads.InstanceSet)
+						_, bWorkload := b.(*model.ObjectVertex).Obj.(*workloads.InstanceSet)
+						return aWorkload && !bWorkload
+					})
+				}
+				plan, err := buildWorkloadConfigPlan(t, cli, comp, synthesizedComp, running, cm)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := execute(plan); !errors.Is(err, failure) {
+					t.Fatalf("expected ConfigMap write failure, got %v", err)
+				}
+				if workloadWrites != 0 {
+					t.Fatal("workload written despite prerequisite failure")
+				}
+
+				failMap = false
+				plan, err = buildWorkloadConfigPlan(t, cli, comp, synthesizedComp, running, cm)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := execute(plan); err != nil {
+					t.Fatal(err)
+				}
+				its := &workloads.InstanceSet{}
+				if err := cli.Get(context.Background(), client.ObjectKeyFromObject(comp), its); err != nil {
+					t.Fatal(err)
+				}
+				configs := its.Spec.Instances[0].Configs
+				if len(configs) != 1 || configs[0].Volume == nil || configs[0].Volume.ConfigMapName != "special" ||
+					ptr.Deref(configs[0].ConfigHash, "") != "special-hash" {
+					t.Fatalf("workload did not publish the desired config: %v", configs)
+				}
+			})
+		}
+	}
+}
+
+func TestStopPreservesPublishedComponentConfig(t *testing.T) {
+	comp, synthesizedComp, scheme := componentConfigFixture(t)
+	running, err := component.BuildInstanceSet(synthesizedComp, &appsv1.ComponentDefinition{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	running = running.DeepCopy()
+	synthesizedComp.Stop = ptr.To(true)
+	synthesizedComp.Configs[0].ConfigHash = ptr.To("deferred-hash")
+	synthesizedComp.PodSpec.Volumes[0].ConfigMap.Name = "deferred-map"
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(running).Build()
+	plan, err := buildWorkloadConfigPlan(t, cli, comp, synthesizedComp, running)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	current := &workloads.InstanceSet{}
+	if err := cli.Get(context.Background(), client.ObjectKeyFromObject(running), current); err != nil {
+		t.Fatal(err)
+	}
+	if !ptr.Deref(current.Spec.Stop, false) || current.Spec.Template.Spec.Volumes[0].ConfigMap.Name != "default-config" || *current.Spec.Configs[0].ConfigHash != "default-hash" {
+		t.Fatal("Stop did not preserve published config")
+	}
+}
+
+func TestStartRestoresComponentAndInstanceTemplateConfigMounts(t *testing.T) {
+	model.AddScheme(workloads.AddToScheme)
+	for _, viaInstance := range []bool{false, true} {
+		t.Run(map[bool]string{false: "direct Pod", true: "Instance"}[viaInstance], func(t *testing.T) {
+			ctx := context.Background()
+			comp, synthesizedComp, scheme := componentConfigFixture(t)
+			if err := clientgoscheme.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			synthesizedComp.EnableInstanceAPI = ptr.To(viaInstance)
+			synthesizedComp.PodManagementPolicy = ptr.To(k8sappsv1.ParallelPodManagement)
+			synthesizedComp.PodSpec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "config", MountPath: "/etc/db"}}
+			synthesizedComp.Replicas = 2
+			synthesizedComp.Instances = []appsv1.InstanceTemplate{{Name: "canary", Replicas: ptr.To(int32(1))}}
+			shared := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "default-config", Namespace: comp.Namespace}, Data: map[string]string{"config": "shared"}}
+			specialized := newInstanceTemplateConfigMap(comp, "specialized-config")
+			specialized.Data["config"] = "canary"
+			synthesizedComp.InstanceConfigs = map[string][]workloads.ConfigTemplate{"canary": {{
+				Name: "main", ConfigHash: ptr.To("specialized-hash"), Volume: &workloads.ConfigVolumeBinding{ConfigMapName: specialized.Name},
+			}}}
+			running, err := component.BuildInstanceSet(synthesizedComp, &appsv1.ComponentDefinition{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			running.UID = "running-its"
+			running.Spec.Stop = ptr.To(true)
+			cli := fake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&workloads.InstanceSet{}, &workloads.Instance{}, &corev1.Pod{}).
+				WithObjects(running, shared, specialized).Build()
+			plan, err := buildWorkloadConfigPlan(t, cli, comp, synthesizedComp, running, shared, specialized)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := plan.Execute(); err != nil {
+				t.Fatal(err)
+			}
+
+			key := client.ObjectKeyFromObject(running)
+			started := &workloads.InstanceSet{}
+			if err := cli.Get(ctx, key, started); err != nil {
+				t.Fatal(err)
+			}
+			if ptr.Deref(started.Spec.Stop, false) || !reflect.DeepEqual(started.Spec.Configs, running.Spec.Configs) ||
+				!reflect.DeepEqual(started.Spec.Instances[0].Configs, running.Spec.Instances[0].Configs) {
+				t.Fatal("Start did not retain the published configurations")
+			}
+
+			recorder := record.NewFakeRecorder(100)
+			directController := &workloadctrl.InstanceSetReconciler{Client: cli, Scheme: scheme, Recorder: recorder}
+			instanceSetController := &workloadctrl.InstanceSetReconciler2{Client: cli, Scheme: scheme, Recorder: recorder}
+			instanceController := &workloadctrl.InstanceReconciler{Client: cli, Scheme: scheme, Recorder: recorder}
+			for range 6 {
+				request := ctrl.Request{NamespacedName: key}
+				if !viaInstance {
+					if _, err := directController.Reconcile(ctx, request); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
+				if _, err := instanceSetController.Reconcile(ctx, request); err != nil {
+					t.Fatal(err)
+				}
+				instances := &workloads.InstanceList{}
+				if err := cli.List(ctx, instances); err != nil {
+					t.Fatal(err)
+				}
+				for _, instance := range instances.Items {
+					if _, err := instanceController.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&instance)}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			for suffix, want := range map[string]*corev1.ConfigMap{"-0": shared, "-canary-0": specialized} {
+				pod := &corev1.Pod{}
+				if err := cli.Get(ctx, client.ObjectKey{Namespace: comp.Namespace, Name: running.Name + suffix}, pod); err != nil {
+					t.Fatal(err)
+				}
+				var source string
+				for _, volume := range pod.Spec.Volumes {
+					if volume.Name == "config" && volume.ConfigMap != nil {
+						source = volume.ConfigMap.Name
+						break
+					}
+				}
+				if source != want.Name {
+					t.Fatalf("Pod %s mounts ConfigMap %q, want %q", pod.Name, source, want.Name)
+				}
+				mounted := &corev1.ConfigMap{}
+				if err := cli.Get(ctx, client.ObjectKeyFromObject(want), mounted); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(mounted.Data, want.Data) {
+					t.Fatalf("ConfigMap %s data = %v, want %v", mounted.Name, mounted.Data, want.Data)
+				}
+			}
+		})
+	}
+}
 
 var _ = Describe("Component Workload Operations Test", func() {
 	const (

@@ -164,6 +164,7 @@ func fileTemplateObjectsToKeep(transCtx *componentTransformContext,
 		templateName := obj.Labels[constant.KBAppInstanceTemplateLabelKey]
 		switch {
 		case templateName == "":
+			// Preserve the existing policy of deleting shared ConfigMaps as soon as they become obsolete.
 			continue
 		case published.Has(name) || instancesMayStillUseConfig(its, templateName):
 			retained.Insert(name)

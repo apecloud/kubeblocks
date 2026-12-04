@@ -30,6 +30,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/pointer"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -112,10 +113,10 @@ func reconcileParameterValuesIntoSpec(ctx context.Context, cli client.Client, co
 	// Rebuild managed overlays even when Desired has been removed.
 	clearManagedParameterOverlays(specCopy)
 
-	if err := applyParameterInputs(specCopy, compParam.Spec.Initial, initialParameters, false, ctx, cli, fetchTask, configmaps, configDescs, paramsDefs); err != nil {
+	if _, err := applyParameterInputs(specCopy, compParam.Spec.Initial, initialParameters, false, ctx, cli, fetchTask, configmaps, configDescs, paramsDefs); err != nil {
 		return false, err
 	}
-	if err := applyParameterInputs(specCopy, compParam.Spec.Desired, nil, true, ctx, cli, fetchTask, configmaps, configDescs, paramsDefs); err != nil {
+	if _, err := applyParameterInputs(specCopy, compParam.Spec.Desired, nil, true, ctx, cli, fetchTask, configmaps, configDescs, paramsDefs); err != nil {
 		return false, err
 	}
 
@@ -133,46 +134,54 @@ func applyParameterInputs(spec *parametersv1alpha1.ComponentParameterSpec,
 	ctx context.Context, cli client.Client, fetchTask *Task,
 	configmaps map[string]*corev1.ConfigMap,
 	configDescs []parametersv1alpha1.ComponentConfigDescription,
-	paramsDefs []*parametersv1alpha1.ParametersDefinition) error {
+	paramsDefs []*parametersv1alpha1.ParametersDefinition) (sets.Set[string], error) {
 	if inputs == nil {
-		return nil
+		return nil, nil
 	}
 	if err := validateCustomTemplate(ctx, cli, inputs.Templates); err != nil {
-		return err
+		return nil, err
 	}
 	classifiedParameters, err := classifyManagedParameterInputs(inputs, fetchTask.ComponentDefObj, configmaps, configDescs, paramsDefs)
 	if err != nil {
-		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "%s", err.Error())
+		return nil, intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "%s", err.Error())
 	}
+	names := sets.New[string]()
 	for templateName, paramsInFile := range classifiedParameters {
 		configDescriptions := parameters.GetComponentConfigDescriptions(configDescs, templateName)
 		if len(configDescriptions) == 0 {
-			return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "not found config description for template: %s", templateName)
+			return nil, intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "not found config description for template: %s", templateName)
 		}
 		item := parameters.GetConfigTemplateItem(spec, templateName)
 		if item == nil {
-			return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "not found config template item: %s", templateName)
+			return nil, intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "not found config template item: %s", templateName)
 		}
 		patch := parameters.DerefMapValues(paramsInFile)
 		initial := parameters.DerefMapValues(initialParameters[templateName])
 		if _, err := parameters.DoMerge(resolveBaseData(configmaps[templateName], paramsInFile), patch, initial, paramsDefs, configDescriptions); err != nil {
-			return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "%s", err.Error())
+			return nil, intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "%s", err.Error())
 		}
 		mergeItemParameters(item, patch)
+		names.Insert(templateName)
 	}
 	for templateName, templateExtension := range inputs.Templates {
 		item := parameters.GetConfigTemplateItem(spec, templateName)
 		if item == nil {
-			return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "not found config template item: %s", templateName)
+			return nil, intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "not found config template item: %s", templateName)
 		}
 		if override || item.CustomTemplates == nil {
 			item.CustomTemplates = templateExtension.DeepCopy()
 		}
+		names.Insert(templateName)
 	}
 	if err := applyUnmanagedParameterUpdates(spec, inputs.UnmanagedUpdates, override, configDescs, nil); err != nil {
-		return err
+		return nil, err
 	}
-	return nil
+	for _, update := range inputs.UnmanagedUpdates {
+		if len(update.Updates) > 0 {
+			names.Insert(update.Template)
+		}
+	}
+	return names, nil
 }
 
 func classifyManagedParameterInputs(inputs *parametersv1alpha1.ParameterInputs,
@@ -313,7 +322,9 @@ func resolveComponentRefConfigMap(ctx context.Context, cli client.Client, namesp
 	configmaps := make(map[string]*corev1.ConfigMap, len(configMapList.Items))
 	for i := range configMapList.Items {
 		item := &configMapList.Items[i]
-		configmaps[item.Labels[constant.CMConfigurationSpecProviderLabelKey]] = item
+		if item.Labels[constant.KBAppInstanceTemplateLabelKey] == "" {
+			configmaps[item.Labels[constant.CMConfigurationSpecProviderLabelKey]] = item
+		}
 	}
 	return configmaps, nil
 }
@@ -541,25 +552,9 @@ func syncImpl(taskCtx *taskContext,
 		return err
 	}
 
-	reconcileCtx := &render.ReconcileCtx{
-		ResourceCtx:          fetcher.ResourceCtx,
-		Cluster:              fetcher.ClusterObj,
-		Component:            fetcher.ComponentObj,
-		SynthesizedComponent: taskCtx.component,
-		PodSpec:              taskCtx.component.PodSpec,
-	}
-
-	var baseConfig *corev1.ConfigMap
-	var updatedConfig *corev1.ConfigMap
-	if baseConfig, err = parameters.RerenderParametersTemplate(reconcileCtx, item, taskCtx.configDescs, taskCtx.paramsDefs); err != nil {
+	updatedConfig, err := renderParameterConfig(taskCtx, fetcher, item)
+	if err != nil {
 		return failStatus(err)
-	}
-	updatedConfig = baseConfig
-	if len(item.ConfigFileParams) != 0 {
-		initial := parameters.DerefMapValues(taskCtx.initialParameters[item.Name])
-		if updatedConfig, err = parameters.ApplyParameters(item, baseConfig, initial, taskCtx.configDescs, taskCtx.paramsDefs); err != nil {
-			return failStatus(err)
-		}
 	}
 	if err = mergeAndApplyConfig(fetcher.ResourceCtx, updatedConfig, configMap, fetcher.ComponentParameterObj, item, fetcher.ComponentObj.Generation, revision); err != nil {
 		return failStatus(err)
@@ -569,6 +564,22 @@ func syncImpl(taskCtx *taskContext,
 	status.Phase = parametersv1alpha1.CMergedPhase
 	status.UpdateRevision = revision
 	return nil
+}
+
+func renderParameterConfig(taskCtx *taskContext, fetcher *Task, item parametersv1alpha1.ConfigTemplateItemDetail) (*corev1.ConfigMap, error) {
+	reconcileCtx := &render.ReconcileCtx{
+		ResourceCtx:          fetcher.ResourceCtx,
+		Cluster:              fetcher.ClusterObj,
+		Component:            fetcher.ComponentObj,
+		SynthesizedComponent: taskCtx.component,
+		PodSpec:              taskCtx.component.PodSpec,
+	}
+	base, err := parameters.RerenderParametersTemplate(reconcileCtx, item, taskCtx.configDescs, taskCtx.paramsDefs)
+	if err != nil || len(item.ConfigFileParams) == 0 {
+		return base, err
+	}
+	initial := parameters.DerefMapValues(taskCtx.initialParameters[item.Name])
+	return parameters.ApplyParameters(item, base, initial, taskCtx.configDescs, taskCtx.paramsDefs)
 }
 
 func mergeAndApplyConfig(resourceCtx *render.ResourceCtx, expected, running *corev1.ConfigMap, owner client.Object,

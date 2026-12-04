@@ -720,7 +720,7 @@ func TestParameterViewDesiredSetReplacesStaleUpdates(t *testing.T) {
 		},
 	}}
 	r, cli := newParameterViewTestReconciler(t, cp)
-	if err := r.patchComponentParameterDesired(context.Background(), cp, map[string]*string{"mode": ptr.To("new")}); err != nil {
+	if err := r.patchComponentParameterDesired(context.Background(), cp, "", map[string]*string{"mode": ptr.To("new")}); err != nil {
 		t.Fatal(err)
 	}
 	if err := cli.Get(context.Background(), client.ObjectKeyFromObject(cp), cp); err != nil {
@@ -731,6 +731,40 @@ func TestParameterViewDesiredSetReplacesStaleUpdates(t *testing.T) {
 	}
 	if len(cp.Spec.Desired.Updates) != 1 || cp.Spec.Desired.Updates[0].Key != "unrelated" {
 		t.Fatalf("stale updates remain: %#v", cp.Spec.Desired.Updates)
+	}
+}
+
+func TestParameterViewUpdatesOnlyTheSelectedInstanceTemplate(t *testing.T) {
+	cp := &parametersv1alpha1.ComponentParameter{
+		ObjectMeta: metav1.ObjectMeta{Name: componentParameterName, Namespace: parameterViewNamespace},
+		Spec: parametersv1alpha1.ComponentParameterSpec{
+			Desired: &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{"mode": ptr.To("shared")}},
+			Instances: []parametersv1alpha1.InstanceTemplateParameters{{
+				Name: "other", Desired: &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{"mode": ptr.To("other")}},
+			}},
+		},
+	}
+	r, cli := newParameterViewTestReconciler(t, cp)
+	ctx := context.Background()
+	if err := r.patchComponentParameterDesired(ctx, cp, "canary", map[string]*string{"mode": ptr.To("canary")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []string{"", "canary", "other"} {
+		want := scope
+		if scope == "" {
+			want = "shared"
+		}
+		if !desiredParametersContain(parameterViewDesiredInputs(cp, scope), map[string]*string{"mode": ptr.To(want)}) {
+			t.Fatalf("unexpected inputs for template %q: %#v", scope, cp.Spec)
+		}
+	}
+	cp.Status.Phase = parametersv1alpha1.CFinishedPhase
+	source := &parameterViewSource{instanceTemplateName: "canary", revision: "current"}
+	if phase, _, _ := resolveSubmissionResult(cp, "server", source); phase != parametersv1alpha1.ParameterViewSubmissionProcessingPhase {
+		t.Fatal("shared success completed the named submission")
 	}
 }
 
@@ -779,10 +813,10 @@ func TestParameterViewStaleDesiredPatchConflicts(t *testing.T) {
 	if err := cli.Get(context.Background(), client.ObjectKeyFromObject(cp), stale); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.patchComponentParameterDesired(context.Background(), first, map[string]*string{"first": nil}); err != nil {
+	if err := r.patchComponentParameterDesired(context.Background(), first, "", map[string]*string{"first": nil}); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.patchComponentParameterDesired(context.Background(), stale, map[string]*string{"second": nil}); !apierrors.IsConflict(err) {
+	if err := r.patchComponentParameterDesired(context.Background(), stale, "", map[string]*string{"second": nil}); !apierrors.IsConflict(err) {
 		t.Fatalf("stale patch error = %v, want conflict", err)
 	}
 	if err := cli.Get(context.Background(), client.ObjectKeyFromObject(cp), cp); err != nil {

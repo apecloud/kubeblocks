@@ -146,7 +146,7 @@ func (r *ComponentParameterReconciler) reconcile(reqCtx intctrlutil.RequestCtx, 
 	}
 
 	tasks := generateReconcileTasks(reqCtx, compParam, fetcherTask.ComponentObj.Generation)
-	if len(tasks) == 0 {
+	if len(tasks) == 0 && len(compParam.Spec.Instances) == 0 && len(compParam.Status.Instances) == 0 {
 		reqCtx.Log.Info("nothing to reconcile")
 		return intctrlutil.Reconciled()
 	}
@@ -157,6 +157,15 @@ func (r *ComponentParameterReconciler) reconcile(reqCtx intctrlutil.RequestCtx, 
 	if err := r.runTasks(taskCtx, tasks, fetcherTask); err != nil {
 		return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log,
 			errors.Wrap(err, "failed to run parameters reconcile task").Error())
+	}
+	if len(compParam.Spec.Instances) > 0 || len(compParam.Status.Instances) > 0 {
+		wait, err := r.reconcileInstanceParameters(taskCtx, fetcherTask)
+		if err != nil {
+			return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "failed to reconcile instance template parameters")
+		}
+		if wait {
+			return intctrlutil.RequeueAfter(configReconcileInterval, reqCtx.Log, "waiting for instance template configuration")
+		}
 	}
 	return intctrlutil.Reconciled()
 }
@@ -248,6 +257,17 @@ func (r *ComponentParameterReconciler) updateCompParamStatus(status *parametersv
 	status.ObservedGeneration = generation
 	status.Message = ""
 	status.Phase = aggregatePhase(status.ConfigurationItemStatus)
+	if !parameters.IsFailedPhase(status.Phase) {
+		for _, instance := range status.Instances {
+			if parameters.IsFailedPhase(instance.Phase) {
+				status.Phase = instance.Phase
+				break
+			}
+			if !parameters.IsParameterFinished(instance.Phase) {
+				status.Phase = parametersv1alpha1.CRunningPhase
+			}
+		}
+	}
 	if len(errs) > 0 {
 		status.Message = utilerrors.NewAggregate(errs).Error()
 	}

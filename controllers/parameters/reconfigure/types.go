@@ -21,6 +21,9 @@ package reconfigure
 
 import (
 	"fmt"
+	"slices"
+
+	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -80,10 +83,11 @@ type Context struct {
 	intctrlutil.RequestCtx
 	Client client.Client
 
-	ConfigTemplate appsv1.ComponentFileTemplate
-	ConfigMapName  string
-	ConfigHash     *string // the hash of the new configuration content
-	ConfigData     map[string]string
+	InstanceTemplateName string
+	ConfigTemplate       appsv1.ComponentFileTemplate
+	ConfigMapName        string
+	ConfigHash           *string // the hash of the new configuration content
+	ConfigData           map[string]string
 
 	Cluster          *appsv1.Cluster
 	ClusterComponent *appsv1.ClusterComponentSpec
@@ -100,6 +104,16 @@ func (c *Context) getTargetConfigHash() *string {
 }
 
 func (c *Context) getTargetReplicas() int {
+	if c.InstanceTemplateName != "" {
+		if c.ClusterComponent != nil {
+			for _, instance := range c.ClusterComponent.Instances {
+				if instance.Name == c.InstanceTemplateName {
+					return int(ptr.Deref(instance.Replicas, 1))
+				}
+			}
+		}
+		return 0
+	}
 	if c.Component == nil || c.Component.Labels[constant.KBAppShardingNameLabelKey] == "" {
 		return int(c.ClusterComponent.Replicas)
 	}
@@ -107,10 +121,38 @@ func (c *Context) getTargetReplicas() int {
 }
 
 func (c *Context) targetConfigs() *[]appsv1.ClusterComponentConfig {
+	if c.InstanceTemplateName != "" {
+		if c.ClusterComponent != nil {
+			return instanceConfigs(c.ClusterComponent.Instances, c.InstanceTemplateName)
+		}
+		return nil
+	}
 	if c.Component == nil || c.Component.Labels[constant.KBAppShardingNameLabelKey] == "" {
 		return &c.ClusterComponent.Configs
 	}
 	return &c.Component.Spec.Configs
+}
+
+func instanceConfigs(instances []appsv1.InstanceTemplate, name string) *[]appsv1.ClusterComponentConfig {
+	index := slices.IndexFunc(instances, func(instance appsv1.InstanceTemplate) bool { return instance.Name == name })
+	if index == -1 {
+		return nil
+	}
+	return &instances[index].Configs
+}
+
+func (c *Context) TargetConfig() *appsv1.ClusterComponentConfig {
+	configs := c.targetConfigs()
+	if configs == nil {
+		return nil
+	}
+	index := slices.IndexFunc(*configs, func(config appsv1.ClusterComponentConfig) bool {
+		return ptr.Deref(config.Name, "") == c.ConfigTemplate.Name
+	})
+	if index == -1 {
+		return nil
+	}
+	return &(*configs)[index]
 }
 
 // Policy defines the policy of reconfiguring.

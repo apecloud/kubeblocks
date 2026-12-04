@@ -43,6 +43,7 @@ import (
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	opsv1alpha1 "github.com/apecloud/kubeblocks/apis/operations/v1alpha1"
 	parametersv1alpha1 "github.com/apecloud/kubeblocks/apis/parameters/v1alpha1"
+	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	opscontroller "github.com/apecloud/kubeblocks/controllers/operations"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/parameters"
@@ -104,6 +105,113 @@ var _ = Describe("ComponentParameter Controller", func() {
 				g.Expect(status).ShouldNot(BeNil())
 				g.Expect(status.UpdateRevision).Should(Equal(strconv.FormatInt(cfg.Generation, 10)))
 				g.Expect(status.Phase).Should(BeEquivalentTo(parametersv1alpha1.CFinishedPhase))
+			})).Should(Succeed())
+		})
+
+		It("applies and withdraws parameters for a named instance template", func() {
+			_, cluster, comp, _, its := mockReconcileResource()
+			clusterKey := client.ObjectKeyFromObject(cluster)
+			compKey := client.ObjectKeyFromObject(comp)
+			itsKey := client.ObjectKeyFromObject(its)
+			const scope = "canary"
+			instances := []appsv1.InstanceTemplate{{Name: scope, Replicas: cfgutil.ToPointer(int32(1))}}
+			Expect(testapps.GetAndChangeObj(&testCtx, clusterKey, func(obj *appsv1.Cluster) {
+				obj.Spec.ComponentSpecs[0].Replicas = 2
+				obj.Spec.ComponentSpecs[0].Instances = instances
+			})()).Should(Succeed())
+			Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(obj *appsv1.Component) {
+				obj.Spec.Replicas = 2
+				obj.Spec.Instances = instances
+			})()).Should(Succeed())
+			key := client.ObjectKey{Namespace: comp.Namespace, Name: core.GenerateComponentConfigurationName(clusterName, defaultCompName)}
+			cp := &parametersv1alpha1.ComponentParameter{}
+			Eventually(func() error { return testCtx.Cli.Get(testCtx.Ctx, key, cp) }).Should(Succeed())
+			cmName := instanceParameterConfigMapName(cp, scope, configSpecName)
+			cmKey := client.ObjectKey{Namespace: comp.Namespace, Name: cmName}
+			sharedKey := client.ObjectKey{Namespace: comp.Namespace, Name: core.GetComponentCfgName(clusterName, defaultCompName, configSpecName)}
+			var sharedData string
+			Eventually(testapps.CheckObj(&testCtx, sharedKey, func(g Gomega, cm *corev1.ConfigMap) {
+				sharedData = cm.Data[testparameters.MysqlConfigFile]
+				g.Expect(sharedData).ShouldNot(BeEmpty())
+			})).Should(Succeed())
+
+			observeMount := func(hash *string, configPublished, upToDate bool) {
+				Expect(testapps.GetAndChangeObj(&testCtx, itsKey, func(obj *workloads.InstanceSet) {
+					obj.Spec.Replicas = cfgutil.ToPointer(int32(2))
+					obj.Spec.Instances = []workloads.InstanceTemplate{{Name: scope, Replicas: cfgutil.ToPointer(int32(1))}}
+					if configPublished {
+						obj.Spec.Instances[0].Configs = []workloads.ConfigTemplate{{
+							Name: configSpecName, Volume: &workloads.ConfigVolumeBinding{ConfigMapName: cmName}, ConfigHash: hash,
+						}}
+					}
+				})()).Should(Succeed())
+				Expect(testapps.GetAndChangeObjStatus(&testCtx, itsKey, func(obj *workloads.InstanceSet) {
+					obj.Status.Replicas = 2
+					obj.Status.Conditions = []metav1.Condition{{
+						Type: string(workloads.InstanceReady), Status: metav1.ConditionTrue, Reason: "Ready",
+						ObservedGeneration: obj.Generation, LastTransitionTime: metav1.Now(),
+					}}
+					obj.Status.InstanceStatus = []workloads.InstanceStatus{
+						{PodName: obj.Name + "-0", TemplateName: cfgutil.ToPointer(""), UpToDate: true},
+						{PodName: obj.Name + "-" + scope + "-0", TemplateName: cfgutil.ToPointer(scope), UpToDate: upToDate,
+							Configs: []workloads.InstanceConfigStatus{{Name: configSpecName, ConfigHash: hash}}},
+					}
+				})()).Should(Succeed())
+			}
+			for _, value := range []string{"1000", "1200"} {
+				Expect(testapps.GetAndChangeObj(&testCtx, key, func(obj *parametersv1alpha1.ComponentParameter) {
+					obj.Spec.Instances = []parametersv1alpha1.InstanceTemplateParameters{{
+						Name: scope, Desired: &parametersv1alpha1.ParameterInputs{
+							Assignments: map[string]*string{"max_connections": cfgutil.ToPointer(value)},
+						},
+					}}
+				})()).Should(Succeed())
+				var target appsv1.ClusterComponentConfig
+				var hash string
+				Eventually(testapps.CheckObj(&testCtx, cmKey, func(g Gomega, cm *corev1.ConfigMap) {
+					g.Expect(cm.Data[testparameters.MysqlConfigFile]).Should(ContainSubstring("max_connections=" + value))
+					hash = cm.Labels[constant.CMInsConfigurationHashLabelKey]
+					g.Expect(hash).ShouldNot(BeEmpty())
+				})).Should(Succeed())
+				Eventually(testapps.CheckObj(&testCtx, clusterKey, func(g Gomega, obj *appsv1.Cluster) {
+					configs := obj.Spec.ComponentSpecs[0].Instances[0].Configs
+					g.Expect(configs).Should(HaveLen(1))
+					target = configs[0]
+					g.Expect(target.ConfigMap).ShouldNot(BeNil())
+					g.Expect(target.ConfigMap.Name).Should(Equal(cmName))
+					g.Expect(target.ConfigHash).Should(Equal(cfgutil.ToPointer(hash)))
+				})).Should(Succeed())
+				Eventually(testapps.CheckObj(&testCtx, sharedKey, func(g Gomega, cm *corev1.ConfigMap) {
+					g.Expect(cm.Data[testparameters.MysqlConfigFile]).Should(Equal(sharedData))
+				})).Should(Succeed())
+				Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(obj *appsv1.Component) {
+					obj.Spec.Instances[0].Configs = []appsv1.ClusterComponentConfig{target}
+				})()).Should(Succeed())
+				observeMount(target.ConfigHash, true, false)
+				Consistently(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ComponentParameter) {
+					g.Expect(parameterInstanceStatus(obj, scope).Phase).ShouldNot(Equal(parametersv1alpha1.CFinishedPhase))
+				})).Should(Succeed())
+				observeMount(target.ConfigHash, true, true)
+				Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ComponentParameter) {
+					g.Expect(parameterInstanceStatus(obj, scope).Phase).Should(Equal(parametersv1alpha1.CFinishedPhase))
+				})).Should(Succeed())
+			}
+
+			Expect(testapps.GetAndChangeObj(&testCtx, key, func(obj *parametersv1alpha1.ComponentParameter) {
+				obj.Spec.Instances = nil
+			})()).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, clusterKey, func(g Gomega, obj *appsv1.Cluster) {
+				g.Expect(obj.Spec.ComponentSpecs[0].Instances[0].Configs).Should(BeEmpty())
+			})).Should(Succeed())
+			Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(obj *appsv1.Component) {
+				obj.Spec.Instances[0].Configs = nil
+			})()).Should(Succeed())
+			observeMount(nil, false, false)
+			Consistently(testapps.CheckObjExists(&testCtx, cmKey, &corev1.ConfigMap{}, true)).Should(Succeed())
+			observeMount(nil, false, true)
+			Eventually(testapps.CheckObjExists(&testCtx, cmKey, &corev1.ConfigMap{}, false)).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ComponentParameter) {
+				g.Expect(obj.Status.Instances).Should(BeEmpty())
 			})).Should(Succeed())
 		})
 

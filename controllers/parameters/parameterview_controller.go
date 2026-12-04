@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -41,6 +42,7 @@ import (
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	parametersv1alpha1 "github.com/apecloud/kubeblocks/apis/parameters/v1alpha1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
+	"github.com/apecloud/kubeblocks/pkg/controller/model"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	"github.com/apecloud/kubeblocks/pkg/parameters"
 	parameterscore "github.com/apecloud/kubeblocks/pkg/parameters/core"
@@ -244,7 +246,7 @@ func (r *ParameterViewReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			if err != nil {
 				return r.markInvalidForDesiredPatchError(reqCtx, view, err, nil)
 			}
-			if desiredParametersContain(compParam.Spec.Desired, desiredPatch) {
+			if desiredParametersContain(parameterViewDesiredInputs(compParam, view.Spec.InstanceTemplateName), desiredPatch) {
 				if syncBaseRevision(view, source) {
 					statusChanged = true
 				}
@@ -257,7 +259,7 @@ func (r *ParameterViewReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 					submissionResultUpdate,
 				))
 			}
-			if err := r.patchComponentParameterDesired(reqCtx.Ctx, compParam, desiredPatch); err != nil {
+			if err := r.patchComponentParameterDesired(reqCtx.Ctx, compParam, view.Spec.InstanceTemplateName, desiredPatch); err != nil {
 				if errors.IsConflict(err) {
 					return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "failed to update desired parameters")
 				}
@@ -523,29 +525,42 @@ func syncSubmissionResultsStatus(status *parametersv1alpha1.ParameterViewStatus,
 
 func resolveSubmissionResult(compParam *parametersv1alpha1.ComponentParameter, templateName string,
 	source *parameterViewSource) (parametersv1alpha1.ParameterViewSubmissionPhase, string, string) {
-	if itemStatus := findConfigItemStatus(compParam.Status.ConfigurationItemStatus, templateName); itemStatus != nil {
+	items, phase, message := compParam.Status.ConfigurationItemStatus, compParam.Status.Phase, compParam.Status.Message
+	if source.instanceTemplateName != "" {
+		items, phase, message = nil, parametersv1alpha1.CRunningPhase, ""
+		if instance := parameterInstanceStatus(compParam, source.instanceTemplateName); instance != nil {
+			valid := meta.FindStatusCondition(instance.Conditions, "Valid")
+			if valid != nil && valid.ObservedGeneration == compParam.Generation {
+				items, phase, message = instance.ConfigurationItemStatus, instance.Phase, instance.Message
+			}
+		}
+	} else if len(compParam.Status.Instances) > 0 && message == "" {
+		phase = parametersv1alpha1.CRunningPhase
+	}
+	if itemStatus := findConfigItemStatus(items, templateName); itemStatus != nil {
 		switch itemStatus.Phase {
 		case parametersv1alpha1.CMergeFailedPhase:
-			return parametersv1alpha1.ParameterViewSubmissionFailedPhase, parameterViewSubmissionReasonMergeFailed, firstNonEmptyPtr(itemStatus.Message, compParam.Status.Message)
+			return parametersv1alpha1.ParameterViewSubmissionFailedPhase, parameterViewSubmissionReasonMergeFailed, firstNonEmptyPtr(itemStatus.Message, message)
 		case parametersv1alpha1.CFailedPhase, parametersv1alpha1.CFailedAndPausePhase:
-			return parametersv1alpha1.ParameterViewSubmissionFailedPhase, parameterViewSubmissionReasonReconfigureFailed, configItemFailureMessage(itemStatus, compParam.Status.Message)
+			return parametersv1alpha1.ParameterViewSubmissionFailedPhase, parameterViewSubmissionReasonReconfigureFailed, configItemFailureMessage(itemStatus, message)
 		case parametersv1alpha1.CFinishedPhase:
-			if itemStatus.LastDoneRevision == "" || itemStatus.LastDoneRevision == source.revision {
+			if itemStatus.LastDoneRevision == source.revision || (source.instanceTemplateName == "" && itemStatus.LastDoneRevision == "") {
 				return parametersv1alpha1.ParameterViewSubmissionSucceededPhase, parameterViewSubmissionReasonSucceeded, "submission has been applied successfully"
 			}
 		}
 	}
 
-	switch compParam.Status.Phase {
+	switch phase {
 	case parametersv1alpha1.CMergeFailedPhase:
-		return parametersv1alpha1.ParameterViewSubmissionFailedPhase, parameterViewSubmissionReasonMergeFailed, firstNonEmpty(compParam.Status.Message, "component parameter merge failed")
+		return parametersv1alpha1.ParameterViewSubmissionFailedPhase, parameterViewSubmissionReasonMergeFailed, firstNonEmpty(message, "component parameter merge failed")
 	case parametersv1alpha1.CFailedPhase, parametersv1alpha1.CFailedAndPausePhase:
-		return parametersv1alpha1.ParameterViewSubmissionFailedPhase, parameterViewSubmissionReasonReconfigureFailed, firstNonEmpty(compParam.Status.Message, "component parameter reconfigure failed")
+		return parametersv1alpha1.ParameterViewSubmissionFailedPhase, parameterViewSubmissionReasonReconfigureFailed, firstNonEmpty(message, "component parameter reconfigure failed")
 	case parametersv1alpha1.CFinishedPhase:
-		return parametersv1alpha1.ParameterViewSubmissionSucceededPhase, parameterViewSubmissionReasonSucceeded, "submission has been applied successfully"
-	default:
-		return parametersv1alpha1.ParameterViewSubmissionProcessingPhase, parameterViewSubmissionReasonProcessing, "submission is being processed by ComponentParameter"
+		if source.instanceTemplateName == "" {
+			return parametersv1alpha1.ParameterViewSubmissionSucceededPhase, parameterViewSubmissionReasonSucceeded, "submission has been applied successfully"
+		}
 	}
+	return parametersv1alpha1.ParameterViewSubmissionProcessingPhase, parameterViewSubmissionReasonProcessing, "submission is being processed by ComponentParameter"
 }
 
 func updateSubmissionResult(submission *parametersv1alpha1.ParameterViewSubmission,
@@ -636,10 +651,11 @@ func (r *ParameterViewReconciler) patchView(reqCtx intctrlutil.RequestCtx, view 
 }
 
 type parameterViewSource struct {
-	content    string
-	hash       string
-	fileFormat parametersv1alpha1.CfgFileFormat
-	revision   string
+	instanceTemplateName string
+	content              string
+	hash                 string
+	fileFormat           parametersv1alpha1.CfgFileFormat
+	revision             string
 }
 
 func (r *ParameterViewReconciler) resolveSource(ctx context.Context,
@@ -654,30 +670,50 @@ func (r *ParameterViewReconciler) resolveSource(ctx context.Context,
 		return nil, err
 	}
 
-	content, err := r.resolveContent(ctx, compParam, item, view.Spec.FileName)
+	running, err := r.parameterViewConfigMap(ctx, compParam, item.Name, view.Spec.InstanceTemplateName)
+	if err != nil {
+		return nil, err
+	}
+	content, err := r.resolveContent(ctx, compParam, item, view.Spec.FileName, running)
 	if err != nil {
 		return nil, err
 	}
 
 	return &parameterViewSource{
-		content:    content,
-		hash:       hashContent(content),
-		fileFormat: fileFormat,
-		revision:   r.resolveSourceRevision(ctx, compParam, item),
+		instanceTemplateName: view.Spec.InstanceTemplateName,
+		content:              content,
+		hash:                 hashContent(content),
+		fileFormat:           fileFormat,
+		revision:             parameterViewRevision(compParam, running),
 	}, nil
 }
 
-func (r *ParameterViewReconciler) resolveSourceRevision(ctx context.Context,
-	compParam *parametersv1alpha1.ComponentParameter, item *parametersv1alpha1.ConfigTemplateItemDetail) string {
-	running := &corev1.ConfigMap{}
-	runningKey := client.ObjectKey{
-		Namespace: compParam.Namespace,
-		Name:      parameterscore.GetComponentCfgName(compParam.Spec.ClusterName, compParam.Spec.ComponentName, item.Name),
-	}
-	if err := r.Client.Get(ctx, runningKey, running); err == nil && running.Annotations != nil {
-		if revision := running.Annotations[constant.ConfigurationRevision]; revision != "" {
-			return revision
+func (r *ParameterViewReconciler) parameterViewConfigMap(ctx context.Context,
+	compParam *parametersv1alpha1.ComponentParameter, config, instance string) (*corev1.ConfigMap, error) {
+	key := client.ObjectKey{Namespace: compParam.Namespace}
+	if instance != "" {
+		key.Name = instanceParameterConfigMapName(compParam, instance, config)
+		scoped := &corev1.ConfigMap{}
+		if err := r.Client.Get(ctx, key, scoped); err == nil {
+			if model.IsOwnerOf(compParam, scoped) && scoped.Labels[constant.KBAppInstanceTemplateLabelKey] == instance &&
+				scoped.Labels[constant.CMConfigurationSpecProviderLabelKey] == config {
+				return scoped, nil
+			}
+		} else if !errors.IsNotFound(err) {
+			return nil, err
 		}
+	}
+	key.Name = parameterscore.GetComponentCfgName(compParam.Spec.ClusterName, compParam.Spec.ComponentName, config)
+	shared := &corev1.ConfigMap{}
+	if err := r.Client.Get(ctx, key, shared); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	return shared, nil
+}
+
+func parameterViewRevision(compParam *parametersv1alpha1.ComponentParameter, cm *corev1.ConfigMap) string {
+	if cm != nil && cm.Annotations[constant.ConfigurationRevision] != "" {
+		return cm.Annotations[constant.ConfigurationRevision]
 	}
 	return strconv.FormatInt(compParam.Generation, 10)
 }
@@ -695,18 +731,11 @@ func (r *ParameterViewReconciler) resolveFileFormat(ctx context.Context,
 }
 
 func (r *ParameterViewReconciler) resolveContent(ctx context.Context, compParam *parametersv1alpha1.ComponentParameter,
-	item *parametersv1alpha1.ConfigTemplateItemDetail, fileName string) (string, error) {
-	running := &corev1.ConfigMap{}
-	runningKey := client.ObjectKey{
-		Namespace: compParam.Namespace,
-		Name:      parameterscore.GetComponentCfgName(compParam.Spec.ClusterName, compParam.Spec.ComponentName, item.Name),
-	}
-	if err := r.Client.Get(ctx, runningKey, running); err == nil {
+	item *parametersv1alpha1.ConfigTemplateItemDetail, fileName string, running *corev1.ConfigMap) (string, error) {
+	if running != nil {
 		if content, ok := running.Data[fileName]; ok {
 			return content, nil
 		}
-	} else if !errors.IsNotFound(err) {
-		return "", err
 	}
 
 	if item.ConfigFileParams != nil {
@@ -747,6 +776,16 @@ func (r *ParameterViewReconciler) resolveConfigContext(ctx context.Context,
 	fetchTask, err := prepareReconcileTask(reqCtx, r.Client, compParam)
 	if err != nil {
 		return nil, err
+	}
+	if view.Spec.InstanceTemplateName != "" {
+		if fetchTask.ClusterObj.Spec.GetComponentByName(compParam.Spec.ComponentName) == nil {
+			return nil, fmt.Errorf("instance template parameters require a component declared in spec.componentSpecs")
+		}
+		if !slices.ContainsFunc(fetchTask.ComponentObj.Spec.Instances, func(instance appsv1.InstanceTemplate) bool {
+			return instance.Name == view.Spec.InstanceTemplateName
+		}) {
+			return nil, fmt.Errorf("instance template %q is not defined for this component", view.Spec.InstanceTemplateName)
+		}
 	}
 	configDescs, paramsDefs, err := parameters.ResolveCmpdParametersDefs(ctx, r.Client, fetchTask.ComponentDefObj)
 	if err != nil {
@@ -938,13 +977,35 @@ func desiredParametersContain(inputs *parametersv1alpha1.ParameterInputs, patch 
 	return true
 }
 
+func parameterViewDesiredInputs(compParam *parametersv1alpha1.ComponentParameter, name string) *parametersv1alpha1.ParameterInputs {
+	if name == "" {
+		return compParam.Spec.Desired
+	}
+	for _, instance := range compParam.Spec.Instances {
+		if instance.Name == name {
+			return instance.Desired
+		}
+	}
+	return nil
+}
+
 func (r *ParameterViewReconciler) patchComponentParameterDesired(ctx context.Context,
-	compParam *parametersv1alpha1.ComponentParameter, patchValues map[string]*string) error {
+	compParam *parametersv1alpha1.ComponentParameter, name string, patchValues map[string]*string) error {
 	if len(patchValues) == 0 {
 		return nil
 	}
 	patch := client.MergeFromWithOptions(compParam.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	compParam.Spec.Desired = parameters.MergeManagedParameterInputs(compParam.Spec.Desired, patchValues)
+	desired := parameters.MergeManagedParameterInputs(parameterViewDesiredInputs(compParam, name), patchValues)
+	if name == "" {
+		compParam.Spec.Desired = desired
+	} else {
+		i := slices.IndexFunc(compParam.Spec.Instances, func(instance parametersv1alpha1.InstanceTemplateParameters) bool { return instance.Name == name })
+		if i == -1 {
+			compParam.Spec.Instances = append(compParam.Spec.Instances, parametersv1alpha1.InstanceTemplateParameters{Name: name, Desired: desired})
+		} else {
+			compParam.Spec.Instances[i].Desired = desired
+		}
+	}
 	return r.Client.Patch(ctx, compParam, patch)
 }
 

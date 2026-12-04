@@ -940,6 +940,57 @@ func TestApplyChangesToClusterTemplateReconfigureWithNonExecAction(t *testing.T)
 	})
 }
 
+func TestConfigTargetStatusTracksItsConsumers(t *testing.T) {
+	const scope = "canary"
+	const name = "settings"
+	sharedHash, scopedHash := ptr.To("shared"), ptr.To("scoped")
+	its := &workloads.InstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Generation: 2},
+		Spec: workloads.InstanceSetSpec{
+			Configs: []workloads.ConfigTemplate{{Name: name, ConfigHash: sharedHash}},
+			Instances: []workloads.InstanceTemplate{
+				{Name: scope, Configs: []workloads.ConfigTemplate{{Name: name, ConfigHash: scopedHash}}},
+			},
+		},
+		Status: workloads.InstanceSetStatus{
+			Conditions: []metav1.Condition{{Type: string(workloads.InstanceReady), ObservedGeneration: 2}},
+			InstanceStatus: []workloads.InstanceStatus{
+				{
+					TemplateName: ptr.To(""),
+					DesiredState: workloads.InstanceDesiredStateActive,
+					CurrentState: workloads.InstanceCurrentStatePresent,
+					Configs:      []workloads.InstanceConfigStatus{{Name: name, ConfigHash: sharedHash}},
+				},
+				{
+					TemplateName: ptr.To(scope),
+					DesiredState: workloads.InstanceDesiredStateActive,
+					CurrentState: workloads.InstanceCurrentStatePresent,
+					Configs:      []workloads.InstanceConfigStatus{{Name: name, ConfigHash: scopedHash}},
+				},
+			},
+		},
+	}
+	ctx := Context{ITS: its, ConfigTemplate: appsv1.ComponentFileTemplate{Name: name}, ConfigHash: sharedHash}
+	if status := ConfigTargetStatus(ctx); status.Status != StatusNone || status.ExpectedCount != 1 {
+		t.Fatalf("shared config has one consumer: %+v", status)
+	}
+
+	ctx.InstanceTemplateName = scope
+	ctx.ConfigHash = scopedHash
+	ctx.ConfigMapName = "canary-settings"
+	if status := ConfigTargetStatus(ctx); status.Status != StatusRetry {
+		t.Fatalf("scoped config source has yet to be published: %+v", status)
+	}
+	its.Spec.Instances[0].Configs[0].Volume = &workloads.ConfigVolumeBinding{ConfigMapName: ctx.ConfigMapName}
+	if status := ConfigTargetStatus(ctx); status.Status != StatusRetry {
+		t.Fatalf("scoped config has yet to reach the Pod: %+v", status)
+	}
+	its.Status.InstanceStatus[1].UpToDate = true
+	if status := ConfigTargetStatus(ctx); status.Status != StatusNone || status.ExpectedCount != 1 {
+		t.Fatalf("scoped config has one updated consumer: %+v", status)
+	}
+}
+
 func TestSubmitConfigurationTarget(t *testing.T) {
 	for _, shard := range []bool{false, true} {
 		t.Run(fmt.Sprintf("shard=%t", shard), func(t *testing.T) {

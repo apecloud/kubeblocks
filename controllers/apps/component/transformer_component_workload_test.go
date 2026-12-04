@@ -55,7 +55,7 @@ import (
 	viper "github.com/apecloud/kubeblocks/pkg/viperx"
 )
 
-func instanceConfigFixture(t *testing.T) (*appsv1.Component, *component.SynthesizedComponent, *runtime.Scheme) {
+func componentConfigFixture(t *testing.T) (*appsv1.Component, *component.SynthesizedComponent, *runtime.Scheme) {
 	t.Helper()
 	model.AddScheme(appsv1.AddToScheme)
 	scheme := runtime.NewScheme()
@@ -74,7 +74,7 @@ func instanceConfigFixture(t *testing.T) (*appsv1.Component, *component.Synthesi
 	return comp, synthesizedComp, scheme
 }
 
-func managedSpecializedConfigMap(comp *appsv1.Component, name string) *corev1.ConfigMap {
+func newInstanceTemplateConfigMap(comp *appsv1.Component, name string) *corev1.ConfigMap {
 	labels := constant.GetCompLabels("db", "mysql")
 	labels[kubeBlockFileTemplateLabelKey] = "true"
 	labels[constant.KBAppInstanceTemplateLabelKey] = "canary"
@@ -82,7 +82,7 @@ func managedSpecializedConfigMap(comp *appsv1.Component, name string) *corev1.Co
 		OwnerReferences: []metav1.OwnerReference{{APIVersion: appsv1.GroupVersion.String(), Kind: "Component", Name: comp.Name, UID: comp.UID, Controller: ptr.To(true)}}}, Data: map[string]string{"config": "value"}}
 }
 
-func workloadConfigPlan(t *testing.T, cli client.Client, comp *appsv1.Component, synthesizedComp *component.SynthesizedComponent, running *workloads.InstanceSet, maps ...*corev1.ConfigMap) (*componentPlan, error) {
+func buildWorkloadConfigPlan(t *testing.T, cli client.Client, comp *appsv1.Component, synthesizedComp *component.SynthesizedComponent, running *workloads.InstanceSet, maps ...*corev1.ConfigMap) (*componentPlan, error) {
 	t.Helper()
 	graphCli := model.NewGraphClient(cli)
 	dag := graph.NewDAG()
@@ -131,7 +131,7 @@ func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {
 				operation = "update"
 			}
 			t.Run(operation+"/"+name, func(t *testing.T) {
-				comp, synthesizedComp, scheme := instanceConfigFixture(t)
+				comp, synthesizedComp, scheme := componentConfigFixture(t)
 				setTemplateNEnvVars(synthesizedComp, nil, nil)
 				synthesizedComp.Instances = []appsv1.InstanceTemplate{{Name: "canary", Replicas: ptr.To(int32(1))}}
 				synthesizedComp.InstanceConfigs = map[string][]workloads.ConfigTemplate{"canary": {{
@@ -139,7 +139,7 @@ func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {
 				}}}
 				maps := map[string]*corev1.ConfigMap{
 					"shared config":      {ObjectMeta: metav1.ObjectMeta{Name: "default-config", Namespace: comp.Namespace}},
-					"specialized config": managedSpecializedConfigMap(comp, "special"),
+					"specialized config": newInstanceTemplateConfigMap(comp, "special"),
 					"env": {ObjectMeta: metav1.ObjectMeta{
 						Namespace: comp.Namespace,
 						Name:      constant.GenerateClusterComponentEnvPattern(synthesizedComp.ClusterName, synthesizedComp.Name),
@@ -201,7 +201,7 @@ func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {
 						return aWorkload && !bWorkload
 					})
 				}
-				plan, err := workloadConfigPlan(t, cli, comp, synthesizedComp, running, cm)
+				plan, err := buildWorkloadConfigPlan(t, cli, comp, synthesizedComp, running, cm)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -213,7 +213,7 @@ func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {
 				}
 
 				failMap = false
-				plan, err = workloadConfigPlan(t, cli, comp, synthesizedComp, running, cm)
+				plan, err = buildWorkloadConfigPlan(t, cli, comp, synthesizedComp, running, cm)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -234,8 +234,8 @@ func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {
 	}
 }
 
-func TestInstanceConfigStopFreezesPublishedConfig(t *testing.T) {
-	comp, synthesizedComp, scheme := instanceConfigFixture(t)
+func TestStopPreservesPublishedComponentConfig(t *testing.T) {
+	comp, synthesizedComp, scheme := componentConfigFixture(t)
 	running, err := component.BuildInstanceSet(synthesizedComp, &appsv1.ComponentDefinition{})
 	if err != nil {
 		t.Fatal(err)
@@ -245,7 +245,7 @@ func TestInstanceConfigStopFreezesPublishedConfig(t *testing.T) {
 	synthesizedComp.Configs[0].ConfigHash = ptr.To("deferred-hash")
 	synthesizedComp.PodSpec.Volumes[0].ConfigMap.Name = "deferred-map"
 	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(running).Build()
-	plan, err := workloadConfigPlan(t, cli, comp, synthesizedComp, running)
+	plan, err := buildWorkloadConfigPlan(t, cli, comp, synthesizedComp, running)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,12 +261,12 @@ func TestInstanceConfigStopFreezesPublishedConfig(t *testing.T) {
 	}
 }
 
-func TestStartRestoresSharedAndSpecializedConfigMounts(t *testing.T) {
+func TestStartRestoresComponentAndInstanceTemplateConfigMounts(t *testing.T) {
 	model.AddScheme(workloads.AddToScheme)
 	for _, viaInstance := range []bool{false, true} {
 		t.Run(map[bool]string{false: "direct Pod", true: "Instance"}[viaInstance], func(t *testing.T) {
 			ctx := context.Background()
-			comp, synthesizedComp, scheme := instanceConfigFixture(t)
+			comp, synthesizedComp, scheme := componentConfigFixture(t)
 			if err := clientgoscheme.AddToScheme(scheme); err != nil {
 				t.Fatal(err)
 			}
@@ -276,7 +276,7 @@ func TestStartRestoresSharedAndSpecializedConfigMounts(t *testing.T) {
 			synthesizedComp.Replicas = 2
 			synthesizedComp.Instances = []appsv1.InstanceTemplate{{Name: "canary", Replicas: ptr.To(int32(1))}}
 			shared := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "default-config", Namespace: comp.Namespace}, Data: map[string]string{"config": "shared"}}
-			specialized := managedSpecializedConfigMap(comp, "specialized-config")
+			specialized := newInstanceTemplateConfigMap(comp, "specialized-config")
 			specialized.Data["config"] = "canary"
 			synthesizedComp.InstanceConfigs = map[string][]workloads.ConfigTemplate{"canary": {{
 				Name: "main", ConfigHash: ptr.To("specialized-hash"), Volume: &workloads.ConfigVolumeBinding{ConfigMapName: specialized.Name},
@@ -290,7 +290,7 @@ func TestStartRestoresSharedAndSpecializedConfigMounts(t *testing.T) {
 			cli := fake.NewClientBuilder().WithScheme(scheme).
 				WithStatusSubresource(&workloads.InstanceSet{}, &workloads.Instance{}, &corev1.Pod{}).
 				WithObjects(running, shared, specialized).Build()
-			plan, err := workloadConfigPlan(t, cli, comp, synthesizedComp, running, shared, specialized)
+			plan, err := buildWorkloadConfigPlan(t, cli, comp, synthesizedComp, running, shared, specialized)
 			if err != nil {
 				t.Fatal(err)
 			}

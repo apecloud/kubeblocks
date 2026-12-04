@@ -199,7 +199,7 @@ func boundConfigMapNames(its *workloads.InstanceSet) sets.Set[string] {
 			names.Insert(volume.ConfigMap.Name)
 		}
 	}
-	retainInstanceTemplateConfigMaps(names, its.Spec.Instances)
+	addInstanceTemplateConfigMapNames(names, its.Spec.Instances)
 	return names
 }
 

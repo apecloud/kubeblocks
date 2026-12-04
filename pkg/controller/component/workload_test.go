@@ -40,7 +40,7 @@ import (
 	viper "github.com/apecloud/kubeblocks/pkg/viperx"
 )
 
-func TestGetInstanceTemplatesConfigs(t *testing.T) {
+func TestGetInstanceTemplatesPreservesConfigOverrides(t *testing.T) {
 	g := NewWithT(t)
 	configs := []workloads.ConfigTemplate{{Name: "server"}}
 	templates := getInstanceTemplates(&SynthesizedComponent{

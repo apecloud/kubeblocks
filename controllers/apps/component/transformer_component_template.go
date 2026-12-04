@@ -140,13 +140,13 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	synthesizedComp := transCtx.SynthesizeComponent
 	retained := sets.New[string]()
-	retainPodConfigMaps(retained, synthesizedComp.PodSpec)
+	addPodConfigMapNames(retained, synthesizedComp.PodSpec)
 	for _, configs := range synthesizedComp.InstanceConfigs {
-		retainConfigMapBindings(retained, configs)
+		addConfigMapNamesFromBindings(retained, configs)
 	}
 	its := transCtx.RunningWorkload
 	published := sets.New[string]()
-	retainInstanceSetConfigMaps(published, its)
+	addInstanceSetConfigMapNames(published, its)
 	pending := false
 	for name := range toDelete {
 		cm := running[name]
@@ -156,7 +156,7 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 			graphCli.Delete(dag, cm)
 		case retained.Has(name) || !model.IsOwnerOf(transCtx.Component, cm):
 			continue
-		case published.Has(name) || configMapSwitchPending(its, templateName):
+		case published.Has(name) || instanceTemplateConfigMapSwitchPending(its, templateName):
 			pending = true
 		default:
 			graphCli.Delete(dag, cm)
@@ -168,7 +168,7 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 	return nil
 }
 
-func configMapSwitchPending(its *workloads.InstanceSet, templateName string) bool {
+func instanceTemplateConfigMapSwitchPending(its *workloads.InstanceSet, templateName string) bool {
 	if its == nil {
 		return false
 	}
@@ -190,12 +190,12 @@ func configMapSwitchPending(its *workloads.InstanceSet, templateName string) boo
 	return false
 }
 
-func retainInstanceSetConfigMaps(retained sets.Set[string], its *workloads.InstanceSet) {
+func addInstanceSetConfigMapNames(retained sets.Set[string], its *workloads.InstanceSet) {
 	if its == nil {
 		return
 	}
-	retainPodConfigMaps(retained, &its.Spec.Template.Spec)
-	retainInstanceTemplateConfigMaps(retained, its.Spec.Instances)
+	addPodConfigMapNames(retained, &its.Spec.Template.Spec)
+	addInstanceTemplateConfigMapNames(retained, its.Spec.Instances)
 	for _, ref := range its.Spec.InstanceAssistantObjects {
 		if ref.Kind == "ConfigMap" && ref.Namespace == its.Namespace {
 			retained.Insert(ref.Name)
@@ -203,13 +203,13 @@ func retainInstanceSetConfigMaps(retained sets.Set[string], its *workloads.Insta
 	}
 }
 
-func retainInstanceTemplateConfigMaps(retained sets.Set[string], instances []workloads.InstanceTemplate) {
+func addInstanceTemplateConfigMapNames(retained sets.Set[string], instances []workloads.InstanceTemplate) {
 	for _, instance := range instances {
-		retainConfigMapBindings(retained, instance.Configs)
+		addConfigMapNamesFromBindings(retained, instance.Configs)
 	}
 }
 
-func retainConfigMapBindings(retained sets.Set[string], configs []workloads.ConfigTemplate) {
+func addConfigMapNamesFromBindings(retained sets.Set[string], configs []workloads.ConfigTemplate) {
 	for _, config := range configs {
 		if config.Volume != nil {
 			retained.Insert(config.Volume.ConfigMapName)
@@ -217,7 +217,7 @@ func retainConfigMapBindings(retained sets.Set[string], configs []workloads.Conf
 	}
 }
 
-func retainPodConfigMaps(retained sets.Set[string], spec *corev1.PodSpec) {
+func addPodConfigMapNames(retained sets.Set[string], spec *corev1.PodSpec) {
 	for _, volume := range spec.Volumes {
 		if volume.ConfigMap != nil {
 			retained.Insert(volume.ConfigMap.Name)
@@ -278,7 +278,7 @@ func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *
 		return nil, nil, err
 	}
 
-	desired, err := t.buildFileTemplateObjects(transCtx)
+	desired, err := t.buildComponentFileTemplateObjects(transCtx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -307,20 +307,20 @@ func (t *componentFileTemplateTransformer) buildInstanceTemplateConfigs(transCtx
 	synthesizedComp.InstanceConfigs = make(map[string][]workloads.ConfigTemplate)
 	for i := range synthesizedComp.Instances {
 		instance := &synthesizedComp.Instances[i]
-		templates, err := component.InstanceFileTemplates(synthesizedComp, instance)
+		templates, err := component.BuildInstanceTemplateConfigOverrides(synthesizedComp, instance)
 		if err != nil {
 			return err
 		}
 		if ptr.Deref(instance.Replicas, int32(1)) == 0 || len(templates) == 0 {
 			continue
 		}
-		templateVars, err := instanceFileTemplateVars(transCtx, dag, instance)
+		templateVars, err := resolveInstanceTemplateVars(transCtx, dag, instance)
 		if err != nil {
 			return err
 		}
 		for _, tpl := range templates {
-			variables := fileTemplateVariables(templateVars, tpl.Variables)
-			current, configObj, err := t.prepareSpecializedConfigMap(transCtx, instance.Name, tpl, variables)
+			variables := mergeFileTemplateVariables(templateVars, tpl.Variables)
+			current, configObj, err := t.prepareInstanceTemplateConfigMap(transCtx, instance.Name, tpl, variables)
 			if err != nil {
 				return err
 			}
@@ -347,7 +347,7 @@ func (t *componentFileTemplateTransformer) buildInstanceTemplateConfigs(transCtx
 	return nil
 }
 
-func instanceFileTemplateVars(transCtx *componentTransformContext,
+func resolveInstanceTemplateVars(transCtx *componentTransformContext,
 	dag *graph.DAG, instance *kbappsv1.InstanceTemplate) (map[string]string, error) {
 	synthesizedComp := transCtx.SynthesizeComponent
 	resources := instance.Resources
@@ -371,7 +371,7 @@ func instanceFileTemplateVars(transCtx *componentTransformContext,
 	return templateVars, nil
 }
 
-func (t *componentFileTemplateTransformer) prepareSpecializedConfigMap(transCtx *componentTransformContext,
+func (t *componentFileTemplateTransformer) prepareInstanceTemplateConfigMap(transCtx *componentTransformContext,
 	instanceTemplateName string, tpl component.SynthesizedFileTemplate, variables map[string]any) (*corev1.ConfigMap, *corev1.ConfigMap, error) {
 	desired, err := t.buildFileTemplateObject(transCtx, tpl, variables, instanceTemplateName)
 	if err != nil {
@@ -415,7 +415,7 @@ func (t *componentFileTemplateTransformer) getFileTemplateObjects(transCtx *comp
 	return objs, nil
 }
 
-func (t *componentFileTemplateTransformer) buildFileTemplateObjects(transCtx *componentTransformContext) (map[string]*corev1.ConfigMap, error) {
+func (t *componentFileTemplateTransformer) buildComponentFileTemplateObjects(transCtx *componentTransformContext) (map[string]*corev1.ConfigMap, error) {
 	synthesizedComp := transCtx.SynthesizeComponent
 	objs := make(map[string]*corev1.ConfigMap)
 	for _, tpl := range synthesizedComp.FileTemplates {
@@ -424,7 +424,7 @@ func (t *componentFileTemplateTransformer) buildFileTemplateObjects(transCtx *co
 			continue
 		}
 
-		obj, err := t.buildFileTemplateObject(transCtx, tpl, fileTemplateVariables(synthesizedComp.TemplateVars, tpl.Variables), "")
+		obj, err := t.buildFileTemplateObject(transCtx, tpl, mergeFileTemplateVariables(synthesizedComp.TemplateVars, tpl.Variables), "")
 		if err != nil {
 			return nil, err
 		}
@@ -477,13 +477,13 @@ func (t *componentFileTemplateTransformer) buildFileTemplateObject(transCtx *com
 func (t *componentFileTemplateTransformer) buildFileTemplateData(transCtx *componentTransformContext,
 	tpl component.SynthesizedFileTemplate, variables map[string]any) (map[string]string, error) {
 	cm := &corev1.ConfigMap{}
-	if err := transCtx.Client.Get(transCtx.Context, fileTemplateSource(tpl), cm); err != nil {
+	if err := transCtx.Client.Get(transCtx.Context, fileTemplateSourceKey(tpl), cm); err != nil {
 		return nil, err
 	}
 	return renderFileTemplateData(tpl.Name, cm.Data, variables)
 }
 
-func fileTemplateSource(tpl component.SynthesizedFileTemplate) types.NamespacedName {
+func fileTemplateSourceKey(tpl component.SynthesizedFileTemplate) types.NamespacedName {
 	namespace := tpl.Namespace
 	if namespace == "" {
 		namespace = "default"
@@ -491,7 +491,7 @@ func fileTemplateSource(tpl component.SynthesizedFileTemplate) types.NamespacedN
 	return types.NamespacedName{Namespace: namespace, Name: tpl.Template}
 }
 
-func fileTemplateVariables(templateVars, configVars map[string]string) map[string]any {
+func mergeFileTemplateVariables(templateVars, configVars map[string]string) map[string]any {
 	variables := make(map[string]any)
 	for k, v := range templateVars {
 		variables[k] = v

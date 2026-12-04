@@ -533,8 +533,8 @@ func synthesizeFileTemplate(comp *appsv1.Component, tpl appsv1.ComponentFileTemp
 	return stpl // script
 }
 
-// InstanceFileTemplates derives file templates for the InstanceTemplate's config overrides.
-func InstanceFileTemplates(synthesizedComp *SynthesizedComponent, instance *appsv1.InstanceTemplate) ([]SynthesizedFileTemplate, error) {
+// BuildInstanceTemplateConfigOverrides derives file templates for the InstanceTemplate's config overrides.
+func BuildInstanceTemplateConfigOverrides(synthesizedComp *SynthesizedComponent, instance *appsv1.InstanceTemplate) ([]SynthesizedFileTemplate, error) {
 	if instance == nil || len(instance.Configs) == 0 {
 		return nil, nil
 	}

@@ -25,14 +25,12 @@ import (
 	"maps"
 	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -535,7 +533,7 @@ func synthesizeFileTemplate(comp *appsv1.Component, tpl appsv1.ComponentFileTemp
 
 // BuildInstanceTemplateConfigOverrides derives file templates for the InstanceTemplate's config overrides.
 func BuildInstanceTemplateConfigOverrides(synthesizedComp *SynthesizedComponent, instance *appsv1.InstanceTemplate) ([]SynthesizedFileTemplate, error) {
-	if instance == nil || len(instance.Configs) == 0 {
+	if len(instance.Configs) == 0 {
 		return nil, nil
 	}
 
@@ -570,9 +568,6 @@ func BuildInstanceTemplateConfigOverrides(synthesizedComp *SynthesizedComponent,
 		if source := config.ConfigMap; source != nil {
 			if source.Items != nil || source.DefaultMode != nil || source.Optional != nil {
 				return nil, fmt.Errorf("instance template %s: config template %s accepts only configMap.name", instance.Name, name)
-			}
-			if errs := validation.IsDNS1123Subdomain(source.Name); len(errs) > 0 {
-				return nil, fmt.Errorf("instance template %s: config template %s has invalid configMap.name %q: %s", instance.Name, name, source.Name, strings.Join(errs, "; "))
 			}
 			tpl.Template = source.Name
 			tpl.Namespace = synthesizedComp.Namespace

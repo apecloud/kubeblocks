@@ -119,10 +119,6 @@ func TestBuildInstanceTemplateConfigOverridesRejectsInvalidOverrides(t *testing.
 		{name: "reconfigure", modify: func(c *appsv1.ClusterComponentConfig) { c.Reconfigure = ptr.To(false) }, want: "accepts only"},
 		{name: "action", modify: func(c *appsv1.ClusterComponentConfig) { c.ReconfigureAction = &appsv1.Action{} }, want: "accepts only"},
 		{name: "args", modify: func(c *appsv1.ClusterComponentConfig) { c.ReconfigureArgs = [][]string{} }, want: "accepts only"},
-		{name: "empty source", modify: func(c *appsv1.ClusterComponentConfig) { c.ConfigMap = &corev1.ConfigMapVolumeSource{} }, want: "invalid configMap.name"},
-		{name: "invalid source", modify: func(c *appsv1.ClusterComponentConfig) {
-			c.ConfigMap = &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "Invalid/Source"}}
-		}, want: "invalid configMap.name"},
 		{name: "source items", modify: func(c *appsv1.ClusterComponentConfig) { c.ConfigMap.Items = []corev1.KeyToPath{} }, want: "accepts only configMap.name"},
 		{name: "source mode", modify: func(c *appsv1.ClusterComponentConfig) { c.ConfigMap.DefaultMode = ptr.To(int32(0444)) }, want: "accepts only configMap.name"},
 		{name: "source optional", modify: func(c *appsv1.ClusterComponentConfig) { c.ConfigMap.Optional = ptr.To(false) }, want: "accepts only configMap.name"},

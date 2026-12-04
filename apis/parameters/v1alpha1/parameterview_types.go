@@ -62,6 +62,15 @@ type ParameterViewSpec struct {
 	// +kubebuilder:validation:Required
 	ParameterRef corev1.LocalObjectReference `json:"parameterRef"`
 
+	// InstanceTemplateName selects an InstanceTemplate in the associated Component.spec.instances.
+	// An empty value selects the shared component inputs.
+	// A named view reads that template's effective configuration and writes only its named Desired overrides.
+	//
+	// +optional
+	// +kubebuilder:validation:MaxLength=54
+	// +kubebuilder:validation:Pattern:=`^$|^[a-z0-9]([a-z0-9\.\-]*[a-z0-9])?$`
+	InstanceTemplateName string `json:"instanceTemplateName,omitempty"`
+
 	// TemplateName identifies the config template inside the referenced ComponentParameter.
 	//
 	// +kubebuilder:validation:Required

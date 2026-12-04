@@ -151,6 +151,22 @@ ParameterInputs
 <p>To restore a parameter&rsquo;s initial setting or template default, remove its assignment and any updates for that parameter from Desired.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>instances</code><br/>
+<em>
+<a href="#parameters.kubeblocks.io/v1alpha1.InstanceTemplateParameters">
+[]InstanceTemplateParameters
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Instances overrides parameters for all replicas of named InstanceTemplates in Component.spec.instances.
+Unspecified inputs inherit the shared Initial and Desired inputs.
+Removing an override restores inheritance after reconciliation.</p>
+</td>
+</tr>
 </tbody>
 </table>
 </td>
@@ -468,6 +484,20 @@ Kubernetes core/v1.LocalObjectReference
 </td>
 <td>
 <p>ParameterRef identifies the ComponentParameter edited through this view.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>instanceTemplateName</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>InstanceTemplateName selects an InstanceTemplate in the associated Component.spec.instances.
+An empty value selects the shared component inputs.
+A named view reads that template&rsquo;s effective configuration and writes only its named Desired overrides.</p>
 </td>
 </tr>
 <tr>
@@ -1085,6 +1115,22 @@ ParameterInputs
 <p>To restore a parameter&rsquo;s initial setting or template default, remove its assignment and any updates for that parameter from Desired.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>instances</code><br/>
+<em>
+<a href="#parameters.kubeblocks.io/v1alpha1.InstanceTemplateParameters">
+[]InstanceTemplateParameters
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Instances overrides parameters for all replicas of named InstanceTemplates in Component.spec.instances.
+Unspecified inputs inherit the shared Initial and Desired inputs.
+Removing an override restores inheritance after reconciliation.</p>
+</td>
+</tr>
 </tbody>
 </table>
 <h3 id="parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus
@@ -1170,6 +1216,22 @@ updated by the API Server.</p>
 </td>
 <td>
 <p>Provides the status of each component undergoing reconfiguration.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>instances</code><br/>
+<em>
+<a href="#parameters.kubeblocks.io/v1alpha1.InstanceTemplateParameterStatus">
+[]InstanceTemplateParameterStatus
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Instances reports named parameter intent and pending withdrawal of prior overrides.
+Templates that only inherit shared inputs have no entry.
+Withdrawn entries remain until inheritance and release of prior scoped configurations converge.</p>
 </td>
 </tr>
 </tbody>
@@ -1452,7 +1514,7 @@ This allows users to override the default configuration according to their speci
 <h3 id="parameters.kubeblocks.io/v1alpha1.ConfigTemplateItemDetailStatus">ConfigTemplateItemDetailStatus
 </h3>
 <p>
-(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.ReconfiguringStatus">ReconfiguringStatus</a>)
+(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.InstanceTemplateParameterStatus">InstanceTemplateParameterStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.ReconfiguringStatus">ReconfiguringStatus</a>)
 </p>
 <div>
 </div>
@@ -1714,6 +1776,134 @@ string
 <p>InitialParameters describes the initialization overlays keyed by cluster sub-resource name,
 such as a component or sharding item name.</p>
 </div>
+<h3 id="parameters.kubeblocks.io/v1alpha1.InstanceTemplateParameterStatus">InstanceTemplateParameterStatus
+</h3>
+<p>
+(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus</a>)
+</p>
+<div>
+<p>InstanceTemplateParameterStatus reports parameter processing for one InstanceTemplate.</p>
+</div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>name</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Name identifies the InstanceTemplate whose parameter intent or withdrawal is being processed.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>phase</code><br/>
+<em>
+<a href="#parameters.kubeblocks.io/v1alpha1.ParameterPhase">
+ParameterPhase
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Phase summarizes configuration processing and pending withdrawal.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>message</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Message describes abnormal processing or validation results.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>conditions</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.25/#condition-v1-meta">
+[]Kubernetes meta/v1.Condition
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Conditions reports validation and processing status for this InstanceTemplate.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>configurationStatus</code><br/>
+<em>
+<a href="#parameters.kubeblocks.io/v1alpha1.ConfigTemplateItemDetailStatus">
+[]ConfigTemplateItemDetailStatus
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>ConfigurationItemStatus reports configs addressed by named inputs or still returning to inheritance.
+Each config&rsquo;s revisions and application counts refer only to this template&rsquo;s consumers.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<h3 id="parameters.kubeblocks.io/v1alpha1.InstanceTemplateParameters">InstanceTemplateParameters
+</h3>
+<p>
+(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterSpec">ComponentParameterSpec</a>)
+</p>
+<div>
+<p>InstanceTemplateParameters provides parameter overrides for one InstanceTemplate.</p>
+</div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>name</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Name identifies an InstanceTemplate in the associated Component.spec.instances.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>desired</code><br/>
+<em>
+<a href="#parameters.kubeblocks.io/v1alpha1.ParameterInputs">
+ParameterInputs
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Desired supplies parameter inputs for this InstanceTemplate.
+Explicit Remove updates delete inherited keys. Omitting an assignment or update restores inheritance.</p>
+</td>
+</tr>
+</tbody>
+</table>
 <h3 id="parameters.kubeblocks.io/v1alpha1.MergedPolicy">MergedPolicy
 (<code>string</code> alias)</h3>
 <p>
@@ -1945,7 +2135,7 @@ SET configuration_parameter TO DEFAULT;</p>
 <h3 id="parameters.kubeblocks.io/v1alpha1.ParameterInputs">ParameterInputs
 </h3>
 <p>
-(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterSpec">ComponentParameterSpec</a>)
+(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterSpec">ComponentParameterSpec</a>, <a href="#parameters.kubeblocks.io/v1alpha1.InstanceTemplateParameters">InstanceTemplateParameters</a>)
 </p>
 <div>
 <p>ParameterInputs describes user-provided parameter inputs and template overrides.</p>
@@ -2020,7 +2210,7 @@ map[string]github.com/apecloud/kubeblocks/apis/parameters/v1alpha1.ConfigTemplat
 <h3 id="parameters.kubeblocks.io/v1alpha1.ParameterPhase">ParameterPhase
 (<code>string</code> alias)</h3>
 <p>
-(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.ComponentReconfiguringStatus">ComponentReconfiguringStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.ConfigTemplateItemDetailStatus">ConfigTemplateItemDetailStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.ParameterStatus">ParameterStatus</a>)
+(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.ComponentReconfiguringStatus">ComponentReconfiguringStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.ConfigTemplateItemDetailStatus">ConfigTemplateItemDetailStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.InstanceTemplateParameterStatus">InstanceTemplateParameterStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.ParameterStatus">ParameterStatus</a>)
 </p>
 <div>
 <p>ParameterPhase defines the Configuration FSM phase</p>
@@ -2475,6 +2665,20 @@ Kubernetes core/v1.LocalObjectReference
 </td>
 <td>
 <p>ParameterRef identifies the ComponentParameter edited through this view.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>instanceTemplateName</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>InstanceTemplateName selects an InstanceTemplate in the associated Component.spec.instances.
+An empty value selects the shared component inputs.
+A named view reads that template&rsquo;s effective configuration and writes only its named Desired overrides.</p>
 </td>
 </tr>
 <tr>

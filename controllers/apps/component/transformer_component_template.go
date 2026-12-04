@@ -271,80 +271,63 @@ func (t *componentFileTemplateTransformer) newVolume(tpl component.SynthesizedFi
 	return vol
 }
 
+type fileTemplateSet struct {
+	instanceTemplateName string
+	templates            []component.SynthesizedFileTemplate
+	templateVars         map[string]string
+}
+
 func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *componentTransformContext,
 	dag *graph.DAG) (map[string]*corev1.ConfigMap, map[string]*corev1.ConfigMap, error) {
-	running, err := t.getFileTemplateObjects(transCtx)
+	templateSets, err := resolveFileTemplates(transCtx, dag)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	desired, err := t.buildComponentFileTemplateObjects(transCtx)
+	running, err := t.getFileTemplateObjects(transCtx, templateSets)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	synthesizedComp := transCtx.SynthesizeComponent
-	for _, tpl := range synthesizedComp.FileTemplates {
-		name := fileTemplateObjectName(synthesizedComp, tpl.Name, "")
-		if current := running[name]; current != nil && !model.IsOwnerOf(transCtx.Component, current) {
-			return nil, nil, fmt.Errorf("the CM object name for file template %s conflicts", tpl.Name)
-		}
+	desired, err := t.buildFileTemplateObjects(transCtx, templateSets, running)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	t.buildPodVolumes(transCtx)
 
-	t.buildComponentConfigs(transCtx, running, desired)
-
-	if err := t.buildInstanceTemplateConfigs(transCtx, dag, running, desired); err != nil {
+	if err := t.buildConfigTemplates(transCtx, templateSets, running, desired); err != nil {
 		return nil, nil, err
 	}
 	return running, desired, nil
 }
 
-func (t *componentFileTemplateTransformer) buildInstanceTemplateConfigs(transCtx *componentTransformContext,
-	dag *graph.DAG, running, desired map[string]*corev1.ConfigMap) error {
+func resolveFileTemplates(transCtx *componentTransformContext, dag *graph.DAG) ([]fileTemplateSet, error) {
 	synthesizedComp := transCtx.SynthesizeComponent
-	synthesizedComp.InstanceConfigs = make(map[string][]workloads.ConfigTemplate)
+	templateSets := []fileTemplateSet{{
+		templates:    synthesizedComp.FileTemplates,
+		templateVars: synthesizedComp.TemplateVars,
+	}}
 	for i := range synthesizedComp.Instances {
 		instance := &synthesizedComp.Instances[i]
 		templates, err := component.BuildInstanceTemplateConfigOverrides(synthesizedComp, instance)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if ptr.Deref(instance.Replicas, int32(1)) == 0 || len(templates) == 0 {
 			continue
 		}
 		templateVars, err := resolveInstanceTemplateVars(transCtx, dag, instance)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		for _, tpl := range templates {
-			variables := mergeFileTemplateVariables(templateVars, tpl.Variables)
-			current, configObj, err := t.prepareInstanceTemplateConfigMap(transCtx, instance.Name, tpl, variables)
-			if err != nil {
-				return err
-			}
-			if _, exists := desired[configObj.Name]; exists {
-				return fmt.Errorf("instance template %s config %s: ConfigMap name %q is already used by another file template", instance.Name, tpl.Name, configObj.Name)
-			}
-			desired[configObj.Name] = configObj
-			if current == nil {
-				delete(running, configObj.Name)
-			} else {
-				running[configObj.Name] = current
-			}
-			config := t.buildConfigTemplate(transCtx, tpl, current, configObj)
-			if config.Volume == nil {
-				return fmt.Errorf("instance template %s config %s has no ConfigMap volume %s", instance.Name, tpl.Name, tpl.VolumeName)
-			}
-			config.Volume = &workloads.ConfigVolumeBinding{ConfigMapName: configObj.Name}
-			synthesizedComp.InstanceConfigs[instance.Name] = append(synthesizedComp.InstanceConfigs[instance.Name], config)
-		}
-		slices.SortFunc(synthesizedComp.InstanceConfigs[instance.Name], func(a, b workloads.ConfigTemplate) int {
-			return strings.Compare(a.Name, b.Name)
+		templateSets = append(templateSets, fileTemplateSet{
+			instanceTemplateName: instance.Name,
+			templates:            templates,
+			templateVars:         templateVars,
 		})
 	}
-	return nil
+	return templateSets, nil
 }
 
 func resolveInstanceTemplateVars(transCtx *componentTransformContext,
@@ -371,28 +354,8 @@ func resolveInstanceTemplateVars(transCtx *componentTransformContext,
 	return templateVars, nil
 }
 
-func (t *componentFileTemplateTransformer) prepareInstanceTemplateConfigMap(transCtx *componentTransformContext,
-	instanceTemplateName string, tpl component.SynthesizedFileTemplate, variables map[string]any) (*corev1.ConfigMap, *corev1.ConfigMap, error) {
-	desired, err := t.buildFileTemplateObject(transCtx, tpl, variables, instanceTemplateName)
-	if err != nil {
-		return nil, nil, fmt.Errorf("build instance template %s config %s: %w", instanceTemplateName, tpl.Name, err)
-	}
-	current := &corev1.ConfigMap{}
-	if err := transCtx.Client.Get(transCtx.Context, client.ObjectKeyFromObject(desired), current); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return nil, nil, err
-		}
-		current = nil
-	} else if !model.IsOwnerOf(transCtx.Component, current) {
-		return nil, nil, fmt.Errorf("instance template %s config %s: ConfigMap name %q conflicts with an existing ConfigMap", instanceTemplateName, tpl.Name, desired.Name)
-	}
-	if current != nil {
-		desired.ResourceVersion = current.ResourceVersion
-	}
-	return current, desired, nil
-}
-
-func (t *componentFileTemplateTransformer) getFileTemplateObjects(transCtx *componentTransformContext) (map[string]*corev1.ConfigMap, error) {
+func (t *componentFileTemplateTransformer) getFileTemplateObjects(transCtx *componentTransformContext,
+	templateSets []fileTemplateSet) (map[string]*corev1.ConfigMap, error) {
 	var (
 		synthesizedComp = transCtx.SynthesizeComponent
 	)
@@ -412,34 +375,64 @@ func (t *componentFileTemplateTransformer) getFileTemplateObjects(transCtx *comp
 	for i, obj := range cmList.Items {
 		objs[obj.Name] = &cmList.Items[i]
 	}
+	for _, templateSet := range templateSets {
+		for _, tpl := range templateSet.templates {
+			name := fileTemplateObjectName(synthesizedComp, tpl.Name, templateSet.instanceTemplateName)
+			if templateSet.instanceTemplateName != "" {
+				// Check the expected name even if the ConfigMap is absent from the labeled list.
+				obj := &corev1.ConfigMap{}
+				key := client.ObjectKey{Namespace: synthesizedComp.Namespace, Name: name}
+				if err := transCtx.Client.Get(transCtx.Context, key, obj); err != nil {
+					if !apierrors.IsNotFound(err) {
+						return nil, err
+					}
+					delete(objs, name)
+				} else {
+					objs[name] = obj
+				}
+			}
+			if current := objs[name]; current != nil && !model.IsOwnerOf(transCtx.Component, current) {
+				return nil, fmt.Errorf("the ConfigMap %q for file template %s conflicts with an existing object", name, tpl.Name)
+			}
+		}
+	}
 	return objs, nil
 }
 
-func (t *componentFileTemplateTransformer) buildComponentFileTemplateObjects(transCtx *componentTransformContext) (map[string]*corev1.ConfigMap, error) {
-	synthesizedComp := transCtx.SynthesizeComponent
+func (t *componentFileTemplateTransformer) buildFileTemplateObjects(transCtx *componentTransformContext,
+	templateSets []fileTemplateSet, running map[string]*corev1.ConfigMap) (map[string]*corev1.ConfigMap, error) {
 	objs := make(map[string]*corev1.ConfigMap)
-	for _, tpl := range synthesizedComp.FileTemplates {
-		// If the file template is managed by external, the CM object has been rendered and created by the external manager.
-		if isExternalManaged(tpl) {
-			continue
+	for _, templateSet := range templateSets {
+		instanceTemplateName := templateSet.instanceTemplateName
+		for _, tpl := range templateSet.templates {
+			// If the file template is managed by external, the CM object has been rendered and created by the external manager.
+			if isExternalManaged(tpl) {
+				continue
+			}
+			obj, err := t.buildFileTemplateObject(transCtx, tpl, templateSet.templateVars, instanceTemplateName)
+			if err != nil {
+				return nil, fmt.Errorf("build ConfigMap for file template %s: %w", tpl.Name, err)
+			}
+			if _, exists := objs[obj.Name]; exists && instanceTemplateName != "" {
+				return nil, fmt.Errorf("instance template %s config %s: ConfigMap name %q is already used by another file template", instanceTemplateName, tpl.Name, obj.Name)
+			}
+			if current := running[obj.Name]; instanceTemplateName != "" && current != nil {
+				obj.ResourceVersion = current.ResourceVersion
+			}
+			objs[obj.Name] = obj
 		}
-
-		obj, err := t.buildFileTemplateObject(transCtx, tpl, mergeFileTemplateVariables(synthesizedComp.TemplateVars, tpl.Variables), "")
-		if err != nil {
-			return nil, err
-		}
-		objs[obj.Name] = obj
 	}
 	return objs, nil
 }
 
 func (t *componentFileTemplateTransformer) buildFileTemplateObject(transCtx *componentTransformContext,
-	tpl component.SynthesizedFileTemplate, variables map[string]any, instanceTemplateName string) (*corev1.ConfigMap, error) {
+	tpl component.SynthesizedFileTemplate, templateVars map[string]string, instanceTemplateName string) (*corev1.ConfigMap, error) {
 	var (
 		compDef         = transCtx.CompDef
 		synthesizedComp = transCtx.SynthesizeComponent
 	)
 
+	variables := mergeFileTemplateVariables(templateVars, tpl.Variables)
 	data, err := t.buildFileTemplateData(transCtx, tpl, variables)
 	if err != nil {
 		return nil, err
@@ -534,17 +527,40 @@ func isExternalManaged(tpl component.SynthesizedFileTemplate) bool {
 	return ptr.Deref(tpl.ExternalManaged, false)
 }
 
-func (t *componentFileTemplateTransformer) buildComponentConfigs(transCtx *componentTransformContext, running, desired map[string]*corev1.ConfigMap) {
+func (t *componentFileTemplateTransformer) buildConfigTemplates(transCtx *componentTransformContext,
+	templateSets []fileTemplateSet, running, desired map[string]*corev1.ConfigMap) error {
 	synthesizedComp := transCtx.SynthesizeComponent
-	for _, tpl := range synthesizedComp.FileTemplates {
-		if tpl.Config {
-			name := fileTemplateObjectName(synthesizedComp, tpl.Name, "")
-			synthesizedComp.Configs = append(synthesizedComp.Configs, t.buildConfigTemplate(transCtx, tpl, running[name], desired[name]))
+	synthesizedComp.InstanceConfigs = make(map[string][]workloads.ConfigTemplate)
+	for _, templateSet := range templateSets {
+		instanceTemplateName := templateSet.instanceTemplateName
+		configs := synthesizedComp.InstanceConfigs[instanceTemplateName]
+		if instanceTemplateName == "" {
+			configs = synthesizedComp.Configs
+		}
+		for _, tpl := range templateSet.templates {
+			if !tpl.Config {
+				continue
+			}
+			name := fileTemplateObjectName(synthesizedComp, tpl.Name, instanceTemplateName)
+			config := t.buildConfigTemplate(transCtx, tpl, running[name], desired[name])
+			if instanceTemplateName != "" {
+				if config.Volume == nil {
+					return fmt.Errorf("instance template %s config %s has no ConfigMap volume %s", instanceTemplateName, tpl.Name, tpl.VolumeName)
+				}
+				config.Volume = &workloads.ConfigVolumeBinding{ConfigMapName: name}
+			}
+			configs = append(configs, config)
+		}
+		slices.SortFunc(configs, func(a, b workloads.ConfigTemplate) int {
+			return strings.Compare(a.Name, b.Name)
+		})
+		if instanceTemplateName == "" {
+			synthesizedComp.Configs = configs
+		} else {
+			synthesizedComp.InstanceConfigs[instanceTemplateName] = configs
 		}
 	}
-	slices.SortFunc(synthesizedComp.Configs, func(a, b workloads.ConfigTemplate) int {
-		return strings.Compare(a.Name, b.Name)
-	})
+	return nil
 }
 
 func (t *componentFileTemplateTransformer) buildConfigTemplate(transCtx *componentTransformContext,

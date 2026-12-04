@@ -89,7 +89,7 @@ func buildWorkloadConfigPlan(t *testing.T, cli client.Client, comp *appsv1.Compo
 	graphCli.Root(dag, comp, comp, model.ActionStatusPtr())
 	transCtx := &componentTransformContext{Context: context.Background(), Client: graphCli, Component: comp, ComponentOrig: comp.DeepCopy(), CompDef: &appsv1.ComponentDefinition{}, SynthesizeComponent: synthesizedComp, RunningWorkload: running}
 	transformer := &componentFileTemplateTransformer{}
-	runningConfigMaps, err := transformer.getFileTemplateObjects(transCtx)
+	runningConfigMaps, err := transformer.getFileTemplateObjects(transCtx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

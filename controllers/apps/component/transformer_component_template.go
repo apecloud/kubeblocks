@@ -114,10 +114,8 @@ func (t *componentFileTemplateTransformer) precheck(transCtx *componentTransform
 
 func (t *componentFileTemplateTransformer) handleTemplateObjectChanges(transCtx *componentTransformContext,
 	dag *graph.DAG, running, desired map[string]*corev1.ConfigMap) error {
-	var (
-		graphCli, _                  = transCtx.Client.(model.GraphClient)
-		toCreate, obsolete, toUpdate = mapDiff(running, desired)
-	)
+	graphCli, _ := transCtx.Client.(model.GraphClient)
+	toCreate, obsolete, toUpdate := mapDiff(running, desired)
 
 	for name := range toCreate {
 		graphCli.Create(dag, desired[name])
@@ -139,10 +137,8 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 		return nil
 	}
 
-	var (
-		graphCli, _   = transCtx.Client.(model.GraphClient)
-		retained, err = fileTemplateObjectsToKeep(transCtx, running, obsolete)
-	)
+	graphCli, _ := transCtx.Client.(model.GraphClient)
+	retained, err := fileTemplateObjectsToKeep(transCtx, running, obsolete)
 
 	for name := range obsolete.Difference(retained) {
 		graphCli.Delete(dag, running[name])
@@ -150,8 +146,8 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 	return err
 }
 
-func fileTemplateObjectsToKeep(transCtx *componentTransformContext, running map[string]*corev1.ConfigMap,
-	obsolete sets.Set[string]) (sets.Set[string], error) {
+func fileTemplateObjectsToKeep(transCtx *componentTransformContext,
+	running map[string]*corev1.ConfigMap, obsolete sets.Set[string]) (sets.Set[string], error) {
 	var (
 		its            = transCtx.RunningWorkload
 		published      sets.Set[string]
@@ -169,8 +165,6 @@ func fileTemplateObjectsToKeep(transCtx *componentTransformContext, running map[
 		switch {
 		case templateName == "":
 			continue
-		case !model.IsOwnerOf(transCtx.Component, obj):
-			retained.Insert(name)
 		case published.Has(name) || instancesMayStillUseConfig(its, templateName):
 			retained.Insert(name)
 			waitForRelease = true
@@ -505,7 +499,7 @@ func (t *componentFileTemplateTransformer) buildConfigTemplates(transCtx *compon
 	synthesizedComp := transCtx.SynthesizeComponent
 	synthesizedComp.InstanceConfigs = make(map[string][]workloads.ConfigTemplate)
 	for instanceTemplateName, templates := range fileTemplates {
-		configs := synthesizedComp.InstanceConfigs[instanceTemplateName]
+		var configs []workloads.ConfigTemplate
 		if instanceTemplateName == "" {
 			configs = synthesizedComp.Configs
 		}

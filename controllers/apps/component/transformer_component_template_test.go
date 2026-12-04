@@ -622,8 +622,9 @@ var _ = Describe("file templates transformer test", func() {
 			transCtx.SynthesizeComponent.FileTemplates[0].Config = true
 			transCtx.SynthesizeComponent.FileTemplates[0].Reconfigure = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}}
 			transCtx.SynthesizeComponent.FileTemplates[0].Variables = map[string]string{"PORT": "1000"}
+			transCtx.SynthesizeComponent.TemplateVars = map[string]string{"MODE": "standard"}
 			transCtx.SynthesizeComponent.PodSpec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "logConf", MountPath: "/etc/server"}}
-			logConfCM.Data["server.conf"] = "port={{.PORT}}"
+			logConfCM.Data["server.conf"] = "port={{.PORT}}\nmode={{.MODE}}"
 			logConfCM.Data["old.conf"] = "old"
 			transCtx.SynthesizeComponent.Instances = []appsv1.InstanceTemplate{{
 				Name: "large",
@@ -643,8 +644,10 @@ var _ = Describe("file templates transformer test", func() {
 
 			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
 			config := transCtx.SynthesizeComponent.InstanceConfigs["large"][0]
+			Expect(instanceTemplateConfigMaps()).To(ConsistOf(HaveField("Data", HaveKeyWithValue("server.conf", "port=3000\nmode=standard"))))
 			Expect(config.Volume.ConfigMapName).To(Equal(running.Name))
 			Expect(config.Parameters).To(HaveKeyWithValue("PORT", "3000"))
+			Expect(config.Parameters).NotTo(HaveKey("MODE"))
 			Expect(config.Parameters).To(HaveKeyWithValue("KB_CONFIG_FILES_CREATED", "new.conf"))
 			Expect(config.Parameters).To(HaveKeyWithValue("KB_CONFIG_FILES_REMOVED", "old.conf"))
 			Expect(config.Parameters).To(HaveKeyWithValue("KB_CONFIG_FILES_UPDATED", HavePrefix("/etc/server/server.conf:")))

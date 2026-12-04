@@ -123,7 +123,7 @@ func buildWorkloadConfigPlan(t *testing.T, cli client.Client, comp *appsv1.Compo
 	return plan, configErr
 }
 
-func TestConfigMapPublicationPrecedesWorkload(t *testing.T) {
+func TestConfigPublicationPrecedesWorkload(t *testing.T) {
 	for _, update := range []bool{false, true} {
 		for _, name := range []string{"shared config", "specialized config", "env"} {
 			operation := "create"

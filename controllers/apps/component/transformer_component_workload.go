@@ -90,27 +90,27 @@ func (t *componentWorkloadTransformer) Transform(ctx graph.TransformContext, dag
 		}
 	}
 	if protoITS != nil {
-		setWorkloadConfigMapDependencies(graphCli, dag, synthesizeComp, protoITS)
+		setWorkloadConfigDependencies(graphCli, dag, synthesizeComp, protoITS)
 	}
 	return nil
 }
 
-func setWorkloadConfigMapDependencies(cli model.GraphClient, dag *graph.DAG, synthesizedComp *component.SynthesizedComponent, its *workloads.InstanceSet) {
-	names := boundConfigMapNames(its)
+func setWorkloadConfigDependencies(cli model.GraphClient, dag *graph.DAG, synthesizedComp *component.SynthesizedComponent, its *workloads.InstanceSet) {
+	names := boundConfigReferences(its)
 	names.Insert(constant.GenerateClusterComponentEnvPattern(synthesizedComp.ClusterName, synthesizedComp.Name))
-	configMaps := make([]client.Object, 0, len(names))
+	dependencies := make([]client.Object, 0, len(names))
 	for name := range names {
-		configMaps = append(configMaps, &corev1.ConfigMap{
+		dependencies = append(dependencies, &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: its.Namespace,
 				Name:      name,
 			},
 		})
 	}
-	cli.DependOn(dag, its, configMaps...)
+	cli.DependOn(dag, its, dependencies...)
 }
 
-func boundConfigMapNames(its *workloads.InstanceSet) sets.Set[string] {
+func boundConfigReferences(its *workloads.InstanceSet) sets.Set[string] {
 	names := sets.New[string]()
 	volumes := sets.New[string]()
 	for _, config := range its.Spec.Configs {
@@ -123,7 +123,7 @@ func boundConfigMapNames(its *workloads.InstanceSet) sets.Set[string] {
 			names.Insert(volume.ConfigMap.Name)
 		}
 	}
-	addInstanceTemplateConfigMapNames(names, its.Spec.Instances)
+	addInstanceTemplateConfigReferences(names, its.Spec.Instances)
 	return names
 }
 

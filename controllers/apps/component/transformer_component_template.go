@@ -139,14 +139,14 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	synthesizedComp := transCtx.SynthesizeComponent
 	retained := sets.New[string]()
-	addPodConfigMapNames(retained, synthesizedComp.PodSpec)
+	addPodConfigReferences(retained, synthesizedComp.PodSpec)
 	for _, configs := range synthesizedComp.InstanceConfigs {
-		addConfigMapNamesFromBindings(retained, configs)
+		addBoundConfigReferences(retained, configs)
 	}
 	its := transCtx.RunningWorkload
 	published := sets.New[string]()
-	addInstanceSetConfigMapNames(published, its)
-	pending := false
+	addInstanceSetConfigReferences(published, its)
+	waitForRelease := false
 	for name := range toDelete {
 		cm := running[name]
 		templateName := cm.Labels[constant.KBAppInstanceTemplateLabelKey]
@@ -155,19 +155,19 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 			graphCli.Delete(dag, cm)
 		case retained.Has(name) || !model.IsOwnerOf(transCtx.Component, cm):
 			continue
-		case published.Has(name) || instanceTemplateConfigMapSwitchPending(its, templateName):
-			pending = true
+		case published.Has(name) || instancesMayStillUseConfig(its, templateName):
+			waitForRelease = true
 		default:
 			graphCli.Delete(dag, cm)
 		}
 	}
-	if pending {
+	if waitForRelease {
 		return intctrlutil.NewDelayedRequeueError(time.Second, "waiting for workload config changes before deleting ConfigMaps")
 	}
 	return nil
 }
 
-func instanceTemplateConfigMapSwitchPending(its *workloads.InstanceSet, templateName string) bool {
+func instancesMayStillUseConfig(its *workloads.InstanceSet, templateName string) bool {
 	if its == nil {
 		return false
 	}
@@ -189,12 +189,12 @@ func instanceTemplateConfigMapSwitchPending(its *workloads.InstanceSet, template
 	return false
 }
 
-func addInstanceSetConfigMapNames(retained sets.Set[string], its *workloads.InstanceSet) {
+func addInstanceSetConfigReferences(retained sets.Set[string], its *workloads.InstanceSet) {
 	if its == nil {
 		return
 	}
-	addPodConfigMapNames(retained, &its.Spec.Template.Spec)
-	addInstanceTemplateConfigMapNames(retained, its.Spec.Instances)
+	addPodConfigReferences(retained, &its.Spec.Template.Spec)
+	addInstanceTemplateConfigReferences(retained, its.Spec.Instances)
 	for _, ref := range its.Spec.InstanceAssistantObjects {
 		if ref.Kind == "ConfigMap" && ref.Namespace == its.Namespace {
 			retained.Insert(ref.Name)
@@ -202,13 +202,13 @@ func addInstanceSetConfigMapNames(retained sets.Set[string], its *workloads.Inst
 	}
 }
 
-func addInstanceTemplateConfigMapNames(retained sets.Set[string], instances []workloads.InstanceTemplate) {
+func addInstanceTemplateConfigReferences(retained sets.Set[string], instances []workloads.InstanceTemplate) {
 	for _, instance := range instances {
-		addConfigMapNamesFromBindings(retained, instance.Configs)
+		addBoundConfigReferences(retained, instance.Configs)
 	}
 }
 
-func addConfigMapNamesFromBindings(retained sets.Set[string], configs []workloads.ConfigTemplate) {
+func addBoundConfigReferences(retained sets.Set[string], configs []workloads.ConfigTemplate) {
 	for _, config := range configs {
 		if config.Volume != nil {
 			retained.Insert(config.Volume.ConfigMapName)
@@ -216,7 +216,7 @@ func addConfigMapNamesFromBindings(retained sets.Set[string], configs []workload
 	}
 }
 
-func addPodConfigMapNames(retained sets.Set[string], spec *corev1.PodSpec) {
+func addPodConfigReferences(retained sets.Set[string], spec *corev1.PodSpec) {
 	for _, volume := range spec.Volumes {
 		if volume.ConfigMap != nil {
 			retained.Insert(volume.ConfigMap.Name)

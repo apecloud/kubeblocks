@@ -45,7 +45,7 @@ import (
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
-func TestInstanceTemplateConfigMapDeletionWaitsForReferences(t *testing.T) {
+func TestInstanceTemplateConfigDeletionWaitsForReferences(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		keep bool
@@ -136,7 +136,7 @@ func TestInstanceTemplateConfigMapDeletionWaitsForReferences(t *testing.T) {
 	}
 }
 
-func TestInstanceTemplateConfigMapDeletionWaitDoesNotBlockPublication(t *testing.T) {
+func TestInstanceTemplateConfigDeletionWaitDoesNotBlockPublication(t *testing.T) {
 	comp, synthesizedComp, scheme := componentConfigFixture(t)
 	cm := newInstanceTemplateConfigMap(comp, "retired")
 	removedShared := newInstanceTemplateConfigMap(comp, "removed-shared")

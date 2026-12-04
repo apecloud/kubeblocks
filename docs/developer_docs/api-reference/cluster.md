@@ -9326,9 +9326,8 @@ Add new or override existing envs.</p>
 <em>(Optional)</em>
 <p>Configs overrides file configurations for all instances of this template.
 Each entry must name a distinct configuration declared in the ComponentDefinition.
-A Component-managed override accepts only name, variables, and configMap.name,
-with the ConfigMap used as a rendering template.
-With externalManaged set to true, configMap.name selects the rendered ConfigMap to mount.
+For Component-managed configs, configMap.name selects the template to render.
+For externally managed configs, configMap.name selects the rendered ConfigMap to mount.
 Configurations without an override are inherited from the Component.</p>
 </td>
 </tr>

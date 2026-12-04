@@ -106,7 +106,7 @@ func (t *componentFileTemplateTransformer) addFileTemplateAssistantObjects(trans
 			continue
 		}
 		for _, config := range instance.Configs {
-			if ptr.Deref(config.ExternalManaged, false) && config.ConfigMap != nil {
+			if config.ConfigMap != nil && isInstanceConfigExternalManaged(synthesizedComp, config) {
 				component.AddInstanceAssistantObject(synthesizedComp, &corev1.ConfigMap{
 					ObjectMeta: metav1.ObjectMeta{Namespace: synthesizedComp.Namespace, Name: config.ConfigMap.Name},
 				})
@@ -299,9 +299,6 @@ func resolveSynthesizedFileTemplates(transCtx *componentTransformContext) (map[s
 			continue
 		}
 		for j := range templates {
-			if !isExternalManaged(templates[j]) {
-				continue
-			}
 			for _, declared := range transCtx.CompDef.Spec.Configs {
 				if declared.Name == templates[j].Name && ptr.Deref(declared.RestartOnFileChange, false) {
 					templates[j].RestartOnFileChange = declared.RestartOnFileChange
@@ -429,7 +426,7 @@ func (t *componentFileTemplateTransformer) buildFileTemplateObject(transCtx *com
 	}
 
 	configHash := tpl.ConfigHash
-	if configHash == nil || instanceTemplateName != "" {
+	if configHash == nil {
 		hash, err := intctrlutil.ComputeHash(data)
 		if err != nil {
 			return nil, err
@@ -514,6 +511,15 @@ func fileTemplateObjectName(synthesizedComp *component.SynthesizedComponent, tpl
 
 func isExternalManaged(tpl component.SynthesizedFileTemplate) bool {
 	return ptr.Deref(tpl.ExternalManaged, false)
+}
+
+func isInstanceConfigExternalManaged(synthesizedComp *component.SynthesizedComponent, config kbappsv1.ClusterComponentConfig) bool {
+	if config.ExternalManaged != nil {
+		return *config.ExternalManaged
+	}
+	return slices.ContainsFunc(synthesizedComp.FileTemplates, func(tpl component.SynthesizedFileTemplate) bool {
+		return tpl.Config && ptr.Deref(config.Name, "") == tpl.Name && isExternalManaged(tpl)
+	})
 }
 
 func (t *componentFileTemplateTransformer) buildConfigTemplates(transCtx *componentTransformContext,

@@ -1838,13 +1838,18 @@ func TestInstanceTemplateExternalConfigPublication(t *testing.T) {
 				comp.Spec.Configs[0].Restart = ptr.To(true)
 			}
 			hot := externalManagedConfig("main", "rendered")
-			hot.ExternalManaged, hot.ConfigHash = ptr.To(true), ptr.To("hot-1")
+			hot.ConfigHash = ptr.To("hot-1")
+			if !sharedExternal {
+				hot.ExternalManaged = ptr.To(true)
+			}
 			hot.Restart, hot.Reconfigure = ptr.To(false), ptr.To(true)
 			hot.ReconfigureArgs = [][]string{{"hot"}}
 			hot.Variables = map[string]string{"scope": "hot"}
 			comp.Spec.Instances = []appsv1.InstanceTemplate{{Name: "hot", Configs: []appsv1.ClusterComponentConfig{hot}}, {Name: "cold"}}
 			if !sharedExternal {
-				comp.Spec.Instances[1].Configs = []appsv1.ClusterComponentConfig{{Name: ptr.To("main"), Variables: map[string]string{"scope": "cold"}}}
+				comp.Spec.Instances[1].Configs = []appsv1.ClusterComponentConfig{{
+					Name: ptr.To("main"), Variables: map[string]string{"scope": "cold"}, ConfigHash: ptr.To("cold-1"), Restart: ptr.To(false),
+				}}
 			}
 			declaredAction := &appsv1.Action{Exec: &appsv1.ExecAction{Container: "db", Command: []string{"reload"}}}
 			definition := &appsv1.ComponentDefinition{Spec: appsv1.ComponentDefinitionSpec{
@@ -1952,6 +1957,10 @@ func TestInstanceTemplateExternalConfigPublication(t *testing.T) {
 				cold := &corev1.ConfigMap{}
 				if err := cli.Get(ctx, client.ObjectKey{Namespace: comp.Namespace, Name: comp.Name + "-cold-main"}, cold); err != nil || cold.Data["config"] != "cold" {
 					t.Fatalf("managed sibling was not rendered: %v, %#v", err, cold.Data)
+				}
+				config := templates[comp.Name+"-cold-0"].Configs[0]
+				if ptr.Deref(config.ConfigHash, "") != "cold-1" || ptr.Deref(config.Restart, true) {
+					t.Fatalf("managed config did not use its own revision and restart policy: %#v", config)
 				}
 			}
 			for _, revision := range []string{"hot-2", "hot-3"} {

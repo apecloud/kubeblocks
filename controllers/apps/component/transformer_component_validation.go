@@ -156,7 +156,7 @@ func validateInstanceExternalManagedConfigSources(transCtx *componentTransformCo
 			continue
 		}
 		for _, config := range instance.Configs {
-			if !ptr.Deref(config.ExternalManaged, false) || config.ConfigMap == nil || config.ConfigMap.Name == "" {
+			if config.ConfigMap == nil || config.ConfigMap.Name == "" || !isInstanceConfigExternalManaged(comp, config) {
 				continue
 			}
 			if isExistingInstanceConfigSource(transCtx.RunningWorkload, instance.Name, config) {

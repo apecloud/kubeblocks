@@ -308,7 +308,7 @@ var _ = Describe("file templates transformer test", func() {
 		}
 
 		for _, tpl := range tpls {
-			objName := fileTemplateObjectName(transCtx.SynthesizeComponent, tpl)
+			objName := fileTemplateObjectName(transCtx.SynthesizeComponent, tpl, "")
 			if !checkConfigTemplateExtension(tpl) {
 				Expect(mobjs).Should(HaveKey(objName))
 			}
@@ -324,7 +324,7 @@ var _ = Describe("file templates transformer test", func() {
 			mobjs[obj.GetName()] = objs[i]
 		}
 
-		objName := fileTemplateObjectName(transCtx.SynthesizeComponent, tplName)
+		objName := fileTemplateObjectName(transCtx.SynthesizeComponent, tplName, "")
 		Expect(mobjs).Should(HaveKey(objName))
 		if f != nil {
 			f(mobjs[objName].(*corev1.ConfigMap))
@@ -337,7 +337,7 @@ var _ = Describe("file templates transformer test", func() {
 			VolumeSource: corev1.VolumeSource{
 				ConfigMap: &corev1.ConfigMapVolumeSource{
 					LocalObjectReference: corev1.LocalObjectReference{
-						Name: fileTemplateObjectName(transCtx.SynthesizeComponent, tplName),
+						Name: fileTemplateObjectName(transCtx.SynthesizeComponent, tplName, ""),
 					},
 					DefaultMode: ptr.To[int32](0444),
 				},
@@ -494,7 +494,7 @@ var _ = Describe("file templates transformer test", func() {
 			}}
 
 			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
-			baseName := fileTemplateObjectName(transCtx.SynthesizeComponent, "logConf")
+			baseName := fileTemplateObjectName(transCtx.SynthesizeComponent, "logConf", "")
 			Expect(specializedConfigMaps()).To(HaveLen(1))
 			specialized := specializedConfigMaps()[0]
 			Expect(specialized.Name).To(Equal(transCtx.SynthesizeComponent.FullCompName + "-canary-logConf"))

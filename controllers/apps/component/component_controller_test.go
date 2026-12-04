@@ -1487,7 +1487,7 @@ var _ = Describe("Component Controller", func() {
 		itsKey := compKey
 		fileTemplateCMKey := types.NamespacedName{
 			Namespace: testCtx.DefaultNamespace,
-			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate),
+			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate, ""),
 		}
 		Eventually(testapps.CheckObj(&testCtx, itsKey, func(g Gomega, its *workloads.InstanceSet) {
 			expectVolume := corev1.Volume{
@@ -1576,7 +1576,7 @@ var _ = Describe("Component Controller", func() {
 		By("check the file template object")
 		fileTemplateCMKey := types.NamespacedName{
 			Namespace: testCtx.DefaultNamespace,
-			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate),
+			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate, ""),
 		}
 		Eventually(testapps.CheckObj(&testCtx, fileTemplateCMKey, func(g Gomega, cm *corev1.ConfigMap) {
 			g.Expect(cm.Data).Should(HaveKeyWithValue("level", "info"))
@@ -1631,7 +1631,7 @@ var _ = Describe("Component Controller", func() {
 		By("check the file template object")
 		fileTemplateCMKey := types.NamespacedName{
 			Namespace: testCtx.DefaultNamespace,
-			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate),
+			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate, ""),
 		}
 		Eventually(testapps.CheckObj(&testCtx, fileTemplateCMKey, func(g Gomega, cm *corev1.ConfigMap) {
 			g.Expect(cm.Data).Should(HaveKeyWithValue("level", "debug"))
@@ -1693,7 +1693,7 @@ var _ = Describe("Component Controller", func() {
 		By("check new file template object")
 		newFileTemplateCMKey := types.NamespacedName{
 			Namespace: testCtx.DefaultNamespace,
-			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, "server-conf"),
+			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, "server-conf", ""),
 		}
 		Eventually(testapps.CheckObjExists(&testCtx, newFileTemplateCMKey, &corev1.ConfigMap{}, true)).Should(Succeed())
 
@@ -1720,7 +1720,7 @@ var _ = Describe("Component Controller", func() {
 		By("check the file template object")
 		fileTemplateCMKey := types.NamespacedName{
 			Namespace: testCtx.DefaultNamespace,
-			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate),
+			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate, ""),
 		}
 		Eventually(testapps.CheckObj(&testCtx, fileTemplateCMKey, func(g Gomega, cm *corev1.ConfigMap) {
 			g.Expect(cm.Data).Should(HaveKeyWithValue("level", "info"))
@@ -1765,7 +1765,7 @@ var _ = Describe("Component Controller", func() {
 		By("check the file template object")
 		fileTemplateCMKey := types.NamespacedName{
 			Namespace: testCtx.DefaultNamespace,
-			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate),
+			Name:      fileTemplateObjectName(&component.SynthesizedComponent{FullCompName: compKey.Name}, fileTemplate, ""),
 		}
 		Eventually(testapps.CheckObj(&testCtx, fileTemplateCMKey, func(g Gomega, cm *corev1.ConfigMap) {
 			g.Expect(cm.Data).Should(HaveKeyWithValue("level", "info"))

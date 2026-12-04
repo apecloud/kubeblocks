@@ -240,7 +240,7 @@ func (t *componentFileTemplateTransformer) buildPodVolumes(transCtx *componentTr
 		synthesizedComp.PodSpec.Volumes = []corev1.Volume{}
 	}
 	for _, tpl := range synthesizedComp.FileTemplates {
-		objName := fileTemplateObjectName(transCtx.SynthesizeComponent, tpl.Name)
+		objName := fileTemplateObjectName(transCtx.SynthesizeComponent, tpl.Name, "")
 		// If the file template is managed by external, the volume mount object should be the external object.
 		if isExternalManaged(tpl) {
 			objName = tpl.Template
@@ -285,7 +285,7 @@ func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *
 
 	synthesizedComp := transCtx.SynthesizeComponent
 	for _, tpl := range synthesizedComp.FileTemplates {
-		name := fileTemplateObjectName(synthesizedComp, tpl.Name)
+		name := fileTemplateObjectName(synthesizedComp, tpl.Name, "")
 		if current := running[name]; current != nil && !model.IsOwnerOf(transCtx.Component, current) {
 			return nil, nil, fmt.Errorf("the CM object name for file template %s conflicts", tpl.Name)
 		}
@@ -454,10 +454,7 @@ func (t *componentFileTemplateTransformer) buildFileTemplateObject(transCtx *com
 		configHash = &hash
 	}
 
-	name := fileTemplateObjectName(synthesizedComp, tpl.Name)
-	if instanceTemplateName != "" {
-		name = fmt.Sprintf("%s-%s-%s", synthesizedComp.FullCompName, instanceTemplateName, tpl.Name)
-	}
+	name := fileTemplateObjectName(synthesizedComp, tpl.Name, instanceTemplateName)
 	obj := builder.NewConfigMapBuilder(synthesizedComp.Namespace, name).
 		AddLabelsInMap(synthesizedComp.StaticLabels).
 		AddLabelsInMap(constant.GetCompLabelsWithDef(synthesizedComp.ClusterName, synthesizedComp.Name, compDef.Name)).
@@ -526,7 +523,10 @@ func renderFileTemplateData(name string, data map[string]string, variables map[s
 	return rendered, nil
 }
 
-func fileTemplateObjectName(synthesizedComp *component.SynthesizedComponent, tplName string) string {
+func fileTemplateObjectName(synthesizedComp *component.SynthesizedComponent, tplName, instanceTemplateName string) string {
+	if instanceTemplateName != "" {
+		return fmt.Sprintf("%s-%s-%s", synthesizedComp.FullCompName, instanceTemplateName, tplName)
+	}
 	return fmt.Sprintf("%s-%s", synthesizedComp.FullCompName, tplName)
 }
 
@@ -538,7 +538,7 @@ func (t *componentFileTemplateTransformer) buildComponentConfigs(transCtx *compo
 	synthesizedComp := transCtx.SynthesizeComponent
 	for _, tpl := range synthesizedComp.FileTemplates {
 		if tpl.Config {
-			name := fileTemplateObjectName(synthesizedComp, tpl.Name)
+			name := fileTemplateObjectName(synthesizedComp, tpl.Name, "")
 			synthesizedComp.Configs = append(synthesizedComp.Configs, t.buildConfigTemplate(transCtx, tpl, running[name], desired[name]))
 		}
 	}

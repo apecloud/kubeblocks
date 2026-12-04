@@ -114,8 +114,11 @@ func (t *componentFileTemplateTransformer) precheck(transCtx *componentTransform
 
 func (t *componentFileTemplateTransformer) handleTemplateObjectChanges(transCtx *componentTransformContext,
 	dag *graph.DAG, running, desired map[string]*corev1.ConfigMap) error {
-	graphCli, _ := transCtx.Client.(model.GraphClient)
-	toCreate, toDelete, toUpdate := mapDiff(running, desired)
+	var (
+		graphCli, _                  = transCtx.Client.(model.GraphClient)
+		toCreate, obsolete, toUpdate = mapDiff(running, desired)
+	)
+
 	for name := range toCreate {
 		graphCli.Create(dag, desired[name])
 	}
@@ -127,40 +130,57 @@ func (t *componentFileTemplateTransformer) handleTemplateObjectChanges(transCtx 
 			graphCli.Update(dag, current, next)
 		}
 	}
-	return t.deleteFileTemplateObjects(transCtx, dag, running, toDelete)
+	return t.deleteFileTemplateObjects(transCtx, dag, running, obsolete)
 }
 
 func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *componentTransformContext,
-	dag *graph.DAG, running map[string]*corev1.ConfigMap, toDelete sets.Set[string]) error {
-	if len(toDelete) == 0 {
+	dag *graph.DAG, running map[string]*corev1.ConfigMap, obsolete sets.Set[string]) error {
+	if len(obsolete) == 0 {
 		return nil
 	}
 
-	graphCli, _ := transCtx.Client.(model.GraphClient)
-	retained := sets.New[string]()
-	addVolumeConfigReferences(retained, transCtx.SynthesizeComponent.PodSpec.Volumes)
-	its := transCtx.RunningWorkload
-	published := sets.New[string]()
-	addInstanceSetConfigReferences(published, its)
-	waitForRelease := false
-	for name := range toDelete {
-		cm := running[name]
-		templateName := cm.Labels[constant.KBAppInstanceTemplateLabelKey]
+	var (
+		graphCli, _   = transCtx.Client.(model.GraphClient)
+		retained, err = fileTemplateObjectsToKeep(transCtx, running, obsolete)
+	)
+
+	for name := range obsolete.Difference(retained) {
+		graphCli.Delete(dag, running[name])
+	}
+	return err
+}
+
+func fileTemplateObjectsToKeep(transCtx *componentTransformContext, running map[string]*corev1.ConfigMap,
+	obsolete sets.Set[string]) (sets.Set[string], error) {
+	var (
+		its            = transCtx.RunningWorkload
+		published      sets.Set[string]
+		retained       = sets.New[string]()
+		waitForRelease bool
+	)
+
+	if its != nil {
+		published = instanceTemplateConfigReferences(its.Spec.Instances)
+	}
+
+	for name := range obsolete {
+		obj := running[name]
+		templateName := obj.Labels[constant.KBAppInstanceTemplateLabelKey]
 		switch {
 		case templateName == "":
-			graphCli.Delete(dag, cm)
-		case retained.Has(name) || !model.IsOwnerOf(transCtx.Component, cm):
 			continue
+		case !model.IsOwnerOf(transCtx.Component, obj):
+			retained.Insert(name)
 		case published.Has(name) || instancesMayStillUseConfig(its, templateName):
+			retained.Insert(name)
 			waitForRelease = true
-		default:
-			graphCli.Delete(dag, cm)
 		}
 	}
+
 	if waitForRelease {
-		return intctrlutil.NewDelayedRequeueError(time.Second, "waiting for workload config changes before deleting ConfigMaps")
+		return retained, intctrlutil.NewDelayedRequeueError(time.Second, "waiting for workload config changes before deleting ConfigMaps")
 	}
-	return nil
+	return retained, nil
 }
 
 func instancesMayStillUseConfig(its *workloads.InstanceSet, templateName string) bool {
@@ -185,42 +205,16 @@ func instancesMayStillUseConfig(its *workloads.InstanceSet, templateName string)
 	return false
 }
 
-func addInstanceSetConfigReferences(retained sets.Set[string], its *workloads.InstanceSet) {
-	if its == nil {
-		return
-	}
-	addVolumeConfigReferences(retained, its.Spec.Template.Spec.Volumes)
-	addInstanceTemplateConfigReferences(retained, its.Spec.Instances)
-	for _, ref := range its.Spec.InstanceAssistantObjects {
-		if ref.Kind == "ConfigMap" && ref.Namespace == its.Namespace {
-			retained.Insert(ref.Name)
-		}
-	}
-}
-
-func addInstanceTemplateConfigReferences(retained sets.Set[string], instances []workloads.InstanceTemplate) {
+func instanceTemplateConfigReferences(instances []workloads.InstanceTemplate) sets.Set[string] {
+	names := sets.New[string]()
 	for _, instance := range instances {
 		for _, config := range instance.Configs {
 			if config.Volume != nil {
-				retained.Insert(config.Volume.ConfigMapName)
+				names.Insert(config.Volume.ConfigMapName)
 			}
 		}
 	}
-}
-
-func addVolumeConfigReferences(retained sets.Set[string], volumes []corev1.Volume) {
-	for _, volume := range volumes {
-		if volume.ConfigMap != nil {
-			retained.Insert(volume.ConfigMap.Name)
-		}
-		if volume.Projected != nil {
-			for _, source := range volume.Projected.Sources {
-				if source.ConfigMap != nil {
-					retained.Insert(source.ConfigMap.Name)
-				}
-			}
-		}
-	}
+	return names
 }
 
 func (t *componentFileTemplateTransformer) buildPodVolumes(transCtx *componentTransformContext) {
@@ -264,7 +258,7 @@ func (t *componentFileTemplateTransformer) newVolume(tpl component.SynthesizedFi
 
 func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *componentTransformContext,
 	dag *graph.DAG) (map[string]*corev1.ConfigMap, map[string]*corev1.ConfigMap, error) {
-	fileTemplates, err := resolveFileTemplates(transCtx.SynthesizeComponent)
+	fileTemplates, err := resolveSynthesizedFileTemplates(transCtx.SynthesizeComponent)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -285,7 +279,7 @@ func (t *componentFileTemplateTransformer) prepareFileTemplateObjects(transCtx *
 	return running, desired, nil
 }
 
-func resolveFileTemplates(synthesizedComp *component.SynthesizedComponent) (map[string][]component.SynthesizedFileTemplate, error) {
+func resolveSynthesizedFileTemplates(synthesizedComp *component.SynthesizedComponent) (map[string][]component.SynthesizedFileTemplate, error) {
 	fileTemplates := map[string][]component.SynthesizedFileTemplate{
 		"": synthesizedComp.FileTemplates,
 	}

@@ -51,9 +51,7 @@ func TestInstanceTemplateConfigDeletionWaitsForReferences(t *testing.T) {
 		keep bool
 		wait bool
 	}{
-		{name: "desired volume reference", keep: true},
-		{name: "published workload", keep: true, wait: true},
-		{name: "published assistant object", keep: true, wait: true},
+		{name: "published config while stopped", keep: true, wait: true},
 		{name: "active instance switching", keep: true, wait: true},
 		{name: "active instance switched"},
 		{name: "active instance switched with another update pending"},
@@ -72,10 +70,6 @@ func TestInstanceTemplateConfigDeletionWaitsForReferences(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.name == "desired volume reference" {
-				synthesizedComp.PodSpec = synthesizedComp.PodSpec.DeepCopy()
-				synthesizedComp.PodSpec.Volumes[0].ConfigMap.Name = cm.Name
-			}
 			running.Generation = 2
 			running.Status.ObservedGeneration = 2
 			running.Status.Conditions = []metav1.Condition{{Type: string(workloads.InstanceReady), ObservedGeneration: 2}}
@@ -85,10 +79,19 @@ func TestInstanceTemplateConfigDeletionWaitsForReferences(t *testing.T) {
 				CurrentRevision: "old", UpdateRevision: "new",
 			}
 			switch tc.name {
-			case "published workload":
-				running.Spec.Instances = []workloads.InstanceTemplate{{Name: "removed", Replicas: ptr.To(int32(0)), Configs: []workloads.ConfigTemplate{{Name: "main", Volume: &workloads.ConfigVolumeBinding{VolumeName: "old", ConfigMapName: cm.Name}}}}}
-			case "published assistant object":
-				running.Spec.InstanceAssistantObjects = []corev1.ObjectReference{{Kind: "ConfigMap", Namespace: cm.Namespace, Name: cm.Name}}
+			case "published config while stopped":
+				synthesizedComp.Stop = ptr.To(true)
+				running.Spec.Stop = ptr.To(true)
+				running.Spec.Instances = []workloads.InstanceTemplate{{
+					Name: "canary",
+					Configs: []workloads.ConfigTemplate{{
+						Name: "main", Volume: &workloads.ConfigVolumeBinding{ConfigMapName: cm.Name},
+					}},
+				}}
+				running.Status.InstanceStatus = []workloads.InstanceStatus{{
+					PodName: status.PodName, TemplateName: status.TemplateName,
+					DesiredState: workloads.InstanceDesiredStateOffline, CurrentState: workloads.InstanceCurrentStateAbsent,
+				}}
 			case "active instance switching":
 				running.Status.InstanceStatus = []workloads.InstanceStatus{status}
 			case "active instance switched", "active instance switched with another update pending":

@@ -111,7 +111,7 @@ func setWorkloadConfigDependencies(cli model.GraphClient, dag *graph.DAG, synthe
 }
 
 func boundConfigReferences(its *workloads.InstanceSet) sets.Set[string] {
-	names := sets.New[string]()
+	names := instanceTemplateConfigReferences(its.Spec.Instances)
 	volumes := sets.New[string]()
 	for _, config := range its.Spec.Configs {
 		if config.Volume != nil {
@@ -123,7 +123,6 @@ func boundConfigReferences(its *workloads.InstanceSet) sets.Set[string] {
 			names.Insert(volume.ConfigMap.Name)
 		}
 	}
-	addInstanceTemplateConfigReferences(names, its.Spec.Instances)
 	return names
 }
 

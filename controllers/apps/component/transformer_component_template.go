@@ -149,10 +149,9 @@ func (t *componentFileTemplateTransformer) deleteFileTemplateObjects(transCtx *c
 func fileTemplateObjectsToKeep(transCtx *componentTransformContext,
 	running map[string]*corev1.ConfigMap, obsolete sets.Set[string]) (sets.Set[string], error) {
 	var (
-		its            = transCtx.RunningWorkload
-		published      sets.Set[string]
-		retained       = sets.New[string]()
-		waitForRelease bool
+		its       = transCtx.RunningWorkload
+		published sets.Set[string]
+		retained  = sets.New[string]()
 	)
 
 	if its != nil {
@@ -168,11 +167,10 @@ func fileTemplateObjectsToKeep(transCtx *componentTransformContext,
 			continue
 		case published.Has(name) || instancesMayStillUseConfig(its, templateName):
 			retained.Insert(name)
-			waitForRelease = true
 		}
 	}
 
-	if waitForRelease {
+	if len(retained) > 0 {
 		return retained, intctrlutil.NewDelayedRequeueError(time.Second, "waiting for workload config changes before deleting ConfigMaps")
 	}
 	return retained, nil

@@ -531,11 +531,14 @@ func resolveSubmissionResult(compParam *parametersv1alpha1.ComponentParameter, t
 		if instance := parameterInstanceStatus(compParam, source.instanceTemplateName); instance != nil {
 			valid := meta.FindStatusCondition(instance.Conditions, "Valid")
 			if valid != nil && valid.ObservedGeneration == compParam.Generation {
-				items, phase, message = instance.ConfigurationItemStatus, instance.Phase, instance.Message
+				switch valid.Status {
+				case metav1.ConditionFalse:
+					return parametersv1alpha1.ParameterViewSubmissionFailedPhase, parameterViewSubmissionReasonMergeFailed, valid.Message
+				case metav1.ConditionTrue:
+					items = instance.ConfigurationItemStatus
+				}
 			}
 		}
-	} else if len(compParam.Status.Instances) > 0 && message == "" {
-		phase = parametersv1alpha1.CRunningPhase
 	}
 	if itemStatus := findConfigItemStatus(items, templateName); itemStatus != nil {
 		switch itemStatus.Phase {
@@ -556,9 +559,7 @@ func resolveSubmissionResult(compParam *parametersv1alpha1.ComponentParameter, t
 	case parametersv1alpha1.CFailedPhase, parametersv1alpha1.CFailedAndPausePhase:
 		return parametersv1alpha1.ParameterViewSubmissionFailedPhase, parameterViewSubmissionReasonReconfigureFailed, firstNonEmpty(message, "component parameter reconfigure failed")
 	case parametersv1alpha1.CFinishedPhase:
-		if source.instanceTemplateName == "" {
-			return parametersv1alpha1.ParameterViewSubmissionSucceededPhase, parameterViewSubmissionReasonSucceeded, "submission has been applied successfully"
-		}
+		return parametersv1alpha1.ParameterViewSubmissionSucceededPhase, parameterViewSubmissionReasonSucceeded, "submission has been applied successfully"
 	}
 	return parametersv1alpha1.ParameterViewSubmissionProcessingPhase, parameterViewSubmissionReasonProcessing, "submission is being processed by ComponentParameter"
 }

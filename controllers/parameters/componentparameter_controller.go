@@ -257,17 +257,6 @@ func (r *ComponentParameterReconciler) updateCompParamStatus(status *parametersv
 	status.ObservedGeneration = generation
 	status.Message = ""
 	status.Phase = aggregatePhase(status.ConfigurationItemStatus)
-	if !parameters.IsFailedPhase(status.Phase) {
-		for _, instance := range status.Instances {
-			if parameters.IsFailedPhase(instance.Phase) {
-				status.Phase = instance.Phase
-				break
-			}
-			if !parameters.IsParameterFinished(instance.Phase) {
-				status.Phase = parametersv1alpha1.CRunningPhase
-			}
-		}
-	}
 	if len(errs) > 0 {
 		status.Message = utilerrors.NewAggregate(errs).Error()
 	}

@@ -66,7 +66,7 @@ func (r *ComponentParameterReconciler) reconcileInstanceParameters(taskCtx *task
 	for _, instance := range compParam.Spec.Instances {
 		if parameterInstanceStatus(compParam, instance.Name) == nil {
 			compParam.Status.Instances = append(compParam.Status.Instances, parametersv1alpha1.InstanceTemplateParameterStatus{
-				Name: instance.Name, Phase: parametersv1alpha1.CPendingPhase,
+				Name: instance.Name,
 			})
 		}
 	}
@@ -107,13 +107,13 @@ func (r *ComponentParameterReconciler) reconcileInstanceParameters(taskCtx *task
 		requested.Insert(override.Name)
 		status := parameterInstanceStatus(compParam, override.Name)
 		if componentSpec == nil {
-			setInstanceParameterStatus(status, compParam.Generation, parametersv1alpha1.CMergeFailedPhase, "InvalidTarget",
+			setInstanceParameterValidity(status, compParam.Generation, metav1.ConditionFalse, "InvalidTarget",
 				"instance template parameters require a component declared in spec.componentSpecs")
 			continue
 		}
 		index := slices.IndexFunc(componentSpec.Instances, func(instance appsv1.InstanceTemplate) bool { return instance.Name == override.Name })
 		if index == -1 {
-			setInstanceParameterStatus(status, compParam.Generation, parametersv1alpha1.CMergeFailedPhase, "InvalidTarget",
+			setInstanceParameterValidity(status, compParam.Generation, metav1.ConditionFalse, "InvalidTarget",
 				fmt.Sprintf("instance template %q is not defined for this component", override.Name))
 			continue
 		}
@@ -121,10 +121,10 @@ func (r *ComponentParameterReconciler) reconcileInstanceParameters(taskCtx *task
 		items, scopedCtx, err := instanceParameterItems(taskCtx, resource, instance, override.Desired)
 		if err != nil {
 			if apierrors.IsNotFound(err) || apierrors.IsTimeout(err) {
-				setInstanceParameterStatus(status, compParam.Generation, parametersv1alpha1.CRunningPhase, "DependencyNotReady", err.Error())
+				setInstanceParameterValidity(status, compParam.Generation, metav1.ConditionUnknown, "DependencyNotReady", err.Error())
 				wait = true
 			} else {
-				setInstanceParameterStatus(status, compParam.Generation, parametersv1alpha1.CMergeFailedPhase, "InvalidInput", err.Error())
+				setInstanceParameterValidity(status, compParam.Generation, metav1.ConditionFalse, "InvalidInput", err.Error())
 			}
 			for name, cm := range owned {
 				if cm.Labels[constant.KBAppInstanceTemplateLabelKey] == override.Name {
@@ -134,18 +134,13 @@ func (r *ComponentParameterReconciler) reconcileInstanceParameters(taskCtx *task
 			continue
 		}
 
-		setInstanceParameterStatus(status, compParam.Generation, parametersv1alpha1.CFinishedPhase, "ValidInputs", "")
+		setInstanceParameterValidity(status, compParam.Generation, metav1.ConditionTrue, "ValidInputs", "")
 		for _, item := range items {
 			retained.Insert(instanceParameterConfigMapName(compParam, instance.Name, item.Name))
 			itemStatus := reconcileInstanceParameterConfig(scopedCtx, resource, its, instance, item, owned, status.ConfigurationItemStatus)
 			upsertInstanceParameterConfigStatus(status, itemStatus)
-			if parameters.IsFailedPhase(itemStatus.Phase) {
-				status.Phase = itemStatus.Phase
-			} else if !parameters.IsParameterFinished(itemStatus.Phase) {
+			if !parameters.IsFailedPhase(itemStatus.Phase) && !parameters.IsParameterFinished(itemStatus.Phase) {
 				wait = true
-				if !parameters.IsFailedPhase(status.Phase) {
-					status.Phase = parametersv1alpha1.CRunningPhase
-				}
 			}
 		}
 	}
@@ -171,10 +166,19 @@ func (r *ComponentParameterReconciler) reconcileInstanceParameters(taskCtx *task
 		targetExists := slices.ContainsFunc(instances, func(instance appsv1.InstanceTemplate) bool { return instance.Name == scope })
 		if componentReferencesParameterConfig(instances, scope, name) || instanceConfigInUse(its, scope, name, targetExists) {
 			wait = true
-			requested.Insert(scope)
-			if status := parameterInstanceStatus(compParam, scope); status != nil && !parameters.IsFailedPhase(status.Phase) {
-				status.Phase = parametersv1alpha1.CRunningPhase
+			if status := parameterInstanceStatus(compParam, scope); status != nil {
+				if !requested.Has(scope) {
+					meta.RemoveStatusCondition(&status.Conditions, "Valid")
+				}
+				if item := findConfigItemStatus(status.ConfigurationItemStatus, config); item != nil {
+					item.Phase, item.Message, item.ReconcileDetail = parametersv1alpha1.CRunningPhase, nil, nil
+				} else {
+					status.ConfigurationItemStatus = append(status.ConfigurationItemStatus, parametersv1alpha1.ConfigTemplateItemDetailStatus{
+						Name: config, Phase: parametersv1alpha1.CRunningPhase,
+					})
+				}
 			}
+			requested.Insert(scope)
 			retained.Insert(name)
 			continue
 		}
@@ -348,15 +352,8 @@ func reconcileInstanceParameterConfig(taskCtx *taskContext, resource *Task, its 
 	return result
 }
 
-func setInstanceParameterStatus(status *parametersv1alpha1.InstanceTemplateParameterStatus, generation int64,
-	phase parametersv1alpha1.ParameterPhase, reason, message string) {
-	status.Phase, status.Message = phase, message
-	valid := metav1.ConditionTrue
-	if parameters.IsFailedPhase(phase) {
-		valid = metav1.ConditionFalse
-	} else if reason == "DependencyNotReady" {
-		valid = metav1.ConditionUnknown
-	}
+func setInstanceParameterValidity(status *parametersv1alpha1.InstanceTemplateParameterStatus, generation int64,
+	valid metav1.ConditionStatus, reason, message string) {
 	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 		Type: "Valid", Status: valid, ObservedGeneration: generation, Reason: reason, Message: message,
 	})

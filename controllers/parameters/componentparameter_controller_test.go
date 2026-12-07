@@ -31,6 +31,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apiunstructured "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -189,13 +190,33 @@ var _ = Describe("ComponentParameter Controller", func() {
 				})()).Should(Succeed())
 				observeMount(target.ConfigHash, true, false)
 				Consistently(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ComponentParameter) {
-					g.Expect(parameterInstanceStatus(obj, scope).Phase).ShouldNot(Equal(parametersv1alpha1.CFinishedPhase))
+					status := findConfigItemStatus(parameterInstanceStatus(obj, scope).ConfigurationItemStatus, configSpecName)
+					if status != nil {
+						g.Expect(status.Phase).ShouldNot(Equal(parametersv1alpha1.CFinishedPhase))
+					}
 				})).Should(Succeed())
 				observeMount(target.ConfigHash, true, true)
 				Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ComponentParameter) {
-					g.Expect(parameterInstanceStatus(obj, scope).Phase).Should(Equal(parametersv1alpha1.CFinishedPhase))
+					status := findConfigItemStatus(parameterInstanceStatus(obj, scope).ConfigurationItemStatus, configSpecName)
+					g.Expect(status).ShouldNot(BeNil())
+					g.Expect(status.Phase).Should(Equal(parametersv1alpha1.CFinishedPhase))
 				})).Should(Succeed())
 			}
+
+			Expect(testapps.GetAndChangeObj(&testCtx, key, func(obj *parametersv1alpha1.ComponentParameter) {
+				obj.Spec.Instances[0].Desired.Assignments["unknown_parameter"] = cfgutil.ToPointer("1")
+			})()).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ComponentParameter) {
+				status := parameterInstanceStatus(obj, scope)
+				g.Expect(status).ShouldNot(BeNil())
+				valid := meta.FindStatusCondition(status.Conditions, "Valid")
+				g.Expect(valid).ShouldNot(BeNil())
+				g.Expect(valid.ObservedGeneration).Should(Equal(obj.Generation))
+				g.Expect(valid.Status).Should(Equal(metav1.ConditionFalse))
+				g.Expect(valid.Message).Should(ContainSubstring("unknown_parameter"))
+				g.Expect(obj.Status.ObservedGeneration).Should(Equal(obj.Generation))
+				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.CFinishedPhase))
+			})).Should(Succeed())
 
 			Expect(testapps.GetAndChangeObj(&testCtx, key, func(obj *parametersv1alpha1.ComponentParameter) {
 				obj.Spec.Instances = nil
@@ -207,6 +228,13 @@ var _ = Describe("ComponentParameter Controller", func() {
 				obj.Spec.Instances[0].Configs = nil
 			})()).Should(Succeed())
 			observeMount(nil, false, false)
+			Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ComponentParameter) {
+				scopeStatus := parameterInstanceStatus(obj, scope)
+				g.Expect(scopeStatus).ShouldNot(BeNil())
+				status := findConfigItemStatus(scopeStatus.ConfigurationItemStatus, configSpecName)
+				g.Expect(status).ShouldNot(BeNil())
+				g.Expect(status.Phase).Should(Equal(parametersv1alpha1.CRunningPhase))
+			})).Should(Succeed())
 			Consistently(testapps.CheckObjExists(&testCtx, cmKey, &corev1.ConfigMap{}, true)).Should(Succeed())
 			observeMount(nil, false, true)
 			Eventually(testapps.CheckObjExists(&testCtx, cmKey, &corev1.ConfigMap{}, false)).Should(Succeed())

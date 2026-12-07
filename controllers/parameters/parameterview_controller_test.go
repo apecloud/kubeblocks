@@ -766,6 +766,23 @@ func TestParameterViewUpdatesOnlyTheSelectedInstanceTemplate(t *testing.T) {
 	if phase, _, _ := resolveSubmissionResult(cp, "server", source); phase != parametersv1alpha1.ParameterViewSubmissionProcessingPhase {
 		t.Fatal("shared success completed the named submission")
 	}
+	cp.Generation = 2
+	cp.Status.Instances = []parametersv1alpha1.InstanceTemplateParameterStatus{{
+		Name: "canary",
+		Conditions: []metav1.Condition{{
+			Type: "Valid", Status: metav1.ConditionFalse, ObservedGeneration: cp.Generation, Message: "unknown parameter",
+		}},
+		ConfigurationItemStatus: []parametersv1alpha1.ConfigTemplateItemDetailStatus{{
+			Name: "server", Phase: parametersv1alpha1.CFinishedPhase, LastDoneRevision: source.revision,
+		}},
+	}}
+	if phase, _, message := resolveSubmissionResult(cp, "server", source); phase != parametersv1alpha1.ParameterViewSubmissionFailedPhase || message != "unknown parameter" {
+		t.Fatalf("expected the current validation failure, got %s with message %q", phase, message)
+	}
+	source.instanceTemplateName = ""
+	if phase, _, _ := resolveSubmissionResult(cp, "server", source); phase != parametersv1alpha1.ParameterViewSubmissionSucceededPhase {
+		t.Fatal("named validation failure changed the shared submission result")
+	}
 }
 
 func TestDesiredParametersContainEffectiveUpdates(t *testing.T) {

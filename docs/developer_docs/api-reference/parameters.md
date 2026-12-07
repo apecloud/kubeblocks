@@ -162,9 +162,10 @@ ParameterInputs
 </td>
 <td>
 <em>(Optional)</em>
-<p>Instances overrides parameters for all replicas of named InstanceTemplates in Component.spec.instances.
-Unspecified inputs inherit the shared Initial and Desired inputs.
-Removing an override restores inheritance after reconciliation.</p>
+<p>Instances overrides parameters for all replicas of each named InstanceTemplate.
+Use overrides with mounted configs managed by Parameters on non-sharded Components.
+Each override takes precedence over the corresponding Component setting.
+Removing an override restores the Component setting.</p>
 </td>
 </tr>
 </tbody>
@@ -495,9 +496,10 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>InstanceTemplateName selects an InstanceTemplate in the associated Component.spec.instances.
-An empty value selects the shared component inputs.
-A named view reads that template&rsquo;s effective configuration and writes only its named Desired overrides.</p>
+<p>InstanceTemplateName selects an InstanceTemplate in the associated Component.
+Omit this field or leave it empty to view and edit the shared Component parameters.
+A named view shows the template&rsquo;s effective config. Edits in ReadWrite mode apply only to that template.
+Create a separate view to select another InstanceTemplate.</p>
 </td>
 </tr>
 <tr>
@@ -1126,9 +1128,10 @@ ParameterInputs
 </td>
 <td>
 <em>(Optional)</em>
-<p>Instances overrides parameters for all replicas of named InstanceTemplates in Component.spec.instances.
-Unspecified inputs inherit the shared Initial and Desired inputs.
-Removing an override restores inheritance after reconciliation.</p>
+<p>Instances overrides parameters for all replicas of each named InstanceTemplate.
+Use overrides with mounted configs managed by Parameters on non-sharded Components.
+Each override takes precedence over the corresponding Component setting.
+Removing an override restores the Component setting.</p>
 </td>
 </tr>
 </tbody>
@@ -1229,9 +1232,8 @@ updated by the API Server.</p>
 </td>
 <td>
 <em>(Optional)</em>
-<p>Instances reports named parameter intent and pending withdrawal of prior overrides.
-Templates that only inherit shared inputs have no entry.
-Withdrawn entries remain until inheritance and release of prior scoped configurations converge.</p>
+<p>Instances reports the status of parameter changes for each InstanceTemplate with overrides.
+After you remove overrides, the status tracks progress until the affected instances use the shared settings.</p>
 </td>
 </tr>
 </tbody>
@@ -1782,7 +1784,7 @@ such as a component or sharding item name.</p>
 (<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus</a>)
 </p>
 <div>
-<p>InstanceTemplateParameterStatus reports parameter processing for one InstanceTemplate.</p>
+<p>InstanceTemplateParameterStatus reports parameter update status for one InstanceTemplate.</p>
 </div>
 <table>
 <thead>
@@ -1800,7 +1802,7 @@ string
 </em>
 </td>
 <td>
-<p>Name identifies the InstanceTemplate whose parameter intent or withdrawal is being processed.</p>
+<p>Name is the name of the InstanceTemplate.</p>
 </td>
 </tr>
 <tr>
@@ -1814,7 +1816,7 @@ ParameterPhase
 </td>
 <td>
 <em>(Optional)</em>
-<p>Phase summarizes configuration processing and pending withdrawal.</p>
+<p>Phase summarizes the progress or result of parameter changes for this InstanceTemplate.</p>
 </td>
 </tr>
 <tr>
@@ -1826,7 +1828,7 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Message describes abnormal processing or validation results.</p>
+<p>Message explains a failure or delay, when details are available.</p>
 </td>
 </tr>
 <tr>
@@ -1840,7 +1842,7 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Conditions reports validation and processing status for this InstanceTemplate.</p>
+<p>Conditions reports whether the parameter overrides for this InstanceTemplate pass validation.</p>
 </td>
 </tr>
 <tr>
@@ -1854,8 +1856,8 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>ConfigurationItemStatus reports configs addressed by named inputs or still returning to inheritance.
-Each config&rsquo;s revisions and application counts refer only to this template&rsquo;s consumers.</p>
+<p>ConfigurationItemStatus reports the update status of each affected config.
+Application counts cover the instances of this InstanceTemplate that use the config.</p>
 </td>
 </tr>
 </tbody>
@@ -1884,7 +1886,7 @@ string
 </em>
 </td>
 <td>
-<p>Name identifies an InstanceTemplate in the associated Component.spec.instances.</p>
+<p>Name is the name of an InstanceTemplate in the associated Component.</p>
 </td>
 </tr>
 <tr>
@@ -1898,8 +1900,9 @@ ParameterInputs
 </td>
 <td>
 <em>(Optional)</em>
-<p>Desired supplies parameter inputs for this InstanceTemplate.
-Explicit Remove updates delete inherited keys. Omitting an assignment or update restores inheritance.</p>
+<p>Desired sets or removes parameters for this InstanceTemplate.
+A Remove update deletes the parameter from the effective config.
+Parameters without an override use the Component settings.</p>
 </td>
 </tr>
 </tbody>
@@ -2676,9 +2679,10 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>InstanceTemplateName selects an InstanceTemplate in the associated Component.spec.instances.
-An empty value selects the shared component inputs.
-A named view reads that template&rsquo;s effective configuration and writes only its named Desired overrides.</p>
+<p>InstanceTemplateName selects an InstanceTemplate in the associated Component.
+Omit this field or leave it empty to view and edit the shared Component parameters.
+A named view shows the template&rsquo;s effective config. Edits in ReadWrite mode apply only to that template.
+Create a separate view to select another InstanceTemplate.</p>
 </td>
 </tr>
 <tr>

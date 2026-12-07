@@ -1004,17 +1004,19 @@ spec:
                 type: object
               instances:
                 description: |-
-                  Instances overrides parameters for all replicas of named InstanceTemplates in Component.spec.instances.
-                  Unspecified inputs inherit the shared Initial and Desired inputs.
-                  Removing an override restores inheritance after reconciliation.
+                  Instances overrides parameters for all replicas of each named InstanceTemplate.
+                  Use overrides with mounted configs managed by Parameters on non-sharded Components.
+                  Each override takes precedence over the corresponding Component setting.
+                  Removing an override restores the Component setting.
                 items:
                   description: InstanceTemplateParameters provides parameter overrides
                     for one InstanceTemplate.
                   properties:
                     desired:
                       description: |-
-                        Desired supplies parameter inputs for this InstanceTemplate.
-                        Explicit Remove updates delete inherited keys. Omitting an assignment or update restores inheritance.
+                        Desired sets or removes parameters for this InstanceTemplate.
+                        A Remove update deletes the parameter from the effective config.
+                        Parameters without an override use the Component settings.
                       properties:
                         assignments:
                           additionalProperties:
@@ -1139,8 +1141,8 @@ spec:
                           type: object
                       type: object
                     name:
-                      description: Name identifies an InstanceTemplate in the associated
-                        Component.spec.instances.
+                      description: Name is the name of an InstanceTemplate in the
+                        associated Component.
                       maxLength: 54
                       pattern: ^[a-z0-9]([a-z0-9\.\-]*[a-z0-9])?$
                       type: string
@@ -1304,16 +1306,15 @@ spec:
                 x-kubernetes-list-type: map
               instances:
                 description: |-
-                  Instances reports named parameter intent and pending withdrawal of prior overrides.
-                  Templates that only inherit shared inputs have no entry.
-                  Withdrawn entries remain until inheritance and release of prior scoped configurations converge.
+                  Instances reports the status of parameter changes for each InstanceTemplate with overrides.
+                  After you remove overrides, the status tracks progress until the affected instances use the shared settings.
                 items:
-                  description: InstanceTemplateParameterStatus reports parameter processing
-                    for one InstanceTemplate.
+                  description: InstanceTemplateParameterStatus reports parameter update
+                    status for one InstanceTemplate.
                   properties:
                     conditions:
-                      description: Conditions reports validation and processing status
-                        for this InstanceTemplate.
+                      description: Conditions reports whether the parameter overrides
+                        for this InstanceTemplate pass validation.
                       items:
                         description: Condition contains details for one aspect of
                           the current state of this API Resource.
@@ -1375,8 +1376,8 @@ spec:
                       x-kubernetes-list-type: map
                     configurationStatus:
                       description: |-
-                        ConfigurationItemStatus reports configs addressed by named inputs or still returning to inheritance.
-                        Each config's revisions and application counts refer only to this template's consumers.
+                        ConfigurationItemStatus reports the update status of each affected config.
+                        Application counts cover the instances of this InstanceTemplate that use the config.
                       items:
                         properties:
                           lastDoneRevision:
@@ -1458,18 +1459,17 @@ spec:
                       - name
                       x-kubernetes-list-type: map
                     message:
-                      description: Message describes abnormal processing or validation
-                        results.
+                      description: Message explains a failure or delay, when details
+                        are available.
                       type: string
                     name:
-                      description: Name identifies the InstanceTemplate whose parameter
-                        intent or withdrawal is being processed.
+                      description: Name is the name of the InstanceTemplate.
                       maxLength: 54
                       pattern: ^[a-z0-9]([a-z0-9\.\-]*[a-z0-9])?$
                       type: string
                     phase:
-                      description: Phase summarizes configuration processing and pending
-                        withdrawal.
+                      description: Phase summarizes the progress or result of parameter
+                        changes for this InstanceTemplate.
                       enum:
                       - Creating
                       - Init

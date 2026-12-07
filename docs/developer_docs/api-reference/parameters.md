@@ -151,6 +151,23 @@ ParameterInputs
 <p>To restore a parameter&rsquo;s initial setting or template default, remove its assignment and any updates for that parameter from Desired.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>instances</code><br/>
+<em>
+<a href="#parameters.kubeblocks.io/v1alpha1.InstanceTemplateParameters">
+[]InstanceTemplateParameters
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Instances overrides parameters for all replicas of each named InstanceTemplate.
+Use overrides with mounted configs managed by Parameters on non-sharded Components.
+Each override takes precedence over the corresponding Component setting.
+Removing an override restores the Component setting.</p>
+</td>
+</tr>
 </tbody>
 </table>
 </td>
@@ -468,6 +485,21 @@ Kubernetes core/v1.LocalObjectReference
 </td>
 <td>
 <p>ParameterRef identifies the ComponentParameter edited through this view.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>instanceTemplateName</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>InstanceTemplateName selects an InstanceTemplate in the associated Component.
+Omit this field or leave it empty to view and edit the shared Component parameters.
+A named view shows the template&rsquo;s effective config. Edits in ReadWrite mode apply only to that template.
+Create a separate view to select another InstanceTemplate.</p>
 </td>
 </tr>
 <tr>
@@ -1085,6 +1117,23 @@ ParameterInputs
 <p>To restore a parameter&rsquo;s initial setting or template default, remove its assignment and any updates for that parameter from Desired.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>instances</code><br/>
+<em>
+<a href="#parameters.kubeblocks.io/v1alpha1.InstanceTemplateParameters">
+[]InstanceTemplateParameters
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Instances overrides parameters for all replicas of each named InstanceTemplate.
+Use overrides with mounted configs managed by Parameters on non-sharded Components.
+Each override takes precedence over the corresponding Component setting.
+Removing an override restores the Component setting.</p>
+</td>
+</tr>
 </tbody>
 </table>
 <h3 id="parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus
@@ -1105,14 +1154,14 @@ ParameterInputs
 <tbody>
 <tr>
 <td>
-<code>message</code><br/>
+<code>observedGeneration</code><br/>
 <em>
-string
+int64
 </em>
 </td>
 <td>
 <em>(Optional)</em>
-<p>Provides a description of any abnormal status.</p>
+<p>ObservedGeneration is the most recent ComponentParameter generation observed by the controller.</p>
 </td>
 </tr>
 <tr>
@@ -1126,23 +1175,21 @@ ParameterPhase
 </td>
 <td>
 <em>(Optional)</em>
-<p>Indicates the current status of the configuration item.</p>
+<p>Phase summarizes parameter updates for the Component.</p>
 <p>Possible values include &ldquo;Creating&rdquo;, &ldquo;Init&rdquo;, &ldquo;Running&rdquo;, &ldquo;Pending&rdquo;, &ldquo;Merged&rdquo;, &ldquo;MergeFailed&rdquo;, &ldquo;FailedAndPause&rdquo;,
 &ldquo;Upgrading&rdquo;, &ldquo;Deleting&rdquo;, &ldquo;FailedAndRetry&rdquo;, &ldquo;Finished&rdquo;.</p>
 </td>
 </tr>
 <tr>
 <td>
-<code>observedGeneration</code><br/>
+<code>message</code><br/>
 <em>
-int64
+string
 </em>
 </td>
 <td>
 <em>(Optional)</em>
-<p>Represents the latest generation observed for this
-ClusterDefinition. It corresponds to the ConfigConstraint&rsquo;s generation, which is
-updated by the API Server.</p>
+<p>Provides a description of any abnormal status.</p>
 </td>
 </tr>
 <tr>
@@ -1156,7 +1203,7 @@ updated by the API Server.</p>
 </td>
 <td>
 <em>(Optional)</em>
-<p>Provides detailed status information for opsRequest.</p>
+<p>Conditions describes the observed state of the Component&rsquo;s parameter configuration.</p>
 </td>
 </tr>
 <tr>
@@ -1169,7 +1216,22 @@ updated by the API Server.</p>
 </em>
 </td>
 <td>
-<p>Provides the status of each component undergoing reconfiguration.</p>
+<p>ConfigurationItemStatus reports updates to each shared Component config.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>instances</code><br/>
+<em>
+<a href="#parameters.kubeblocks.io/v1alpha1.InstanceTemplateParameterStatus">
+[]InstanceTemplateParameterStatus
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Instances reports the status of parameter changes for each InstanceTemplate with overrides.
+After you remove overrides, the status tracks progress until the affected instances use the shared settings.</p>
 </td>
 </tr>
 </tbody>
@@ -1452,7 +1514,7 @@ This allows users to override the default configuration according to their speci
 <h3 id="parameters.kubeblocks.io/v1alpha1.ConfigTemplateItemDetailStatus">ConfigTemplateItemDetailStatus
 </h3>
 <p>
-(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.ReconfiguringStatus">ReconfiguringStatus</a>)
+(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.InstanceTemplateParameterStatus">InstanceTemplateParameterStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.ReconfiguringStatus">ReconfiguringStatus</a>)
 </p>
 <div>
 </div>
@@ -1714,6 +1776,110 @@ string
 <p>InitialParameters describes the initialization overlays keyed by cluster sub-resource name,
 such as a component or sharding item name.</p>
 </div>
+<h3 id="parameters.kubeblocks.io/v1alpha1.InstanceTemplateParameterStatus">InstanceTemplateParameterStatus
+</h3>
+<p>
+(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus</a>)
+</p>
+<div>
+<p>InstanceTemplateParameterStatus reports parameter update status for one InstanceTemplate.</p>
+</div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>name</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Name is the name of the InstanceTemplate.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>conditions</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.25/#condition-v1-meta">
+[]Kubernetes meta/v1.Condition
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Conditions includes Valid, which reports whether the template and its parameter overrides are valid.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>configurationStatus</code><br/>
+<em>
+<a href="#parameters.kubeblocks.io/v1alpha1.ConfigTemplateItemDetailStatus">
+[]ConfigTemplateItemDetailStatus
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>ConfigurationItemStatus reports the update status of each affected config.
+Application counts cover the instances of this InstanceTemplate that use the config.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<h3 id="parameters.kubeblocks.io/v1alpha1.InstanceTemplateParameters">InstanceTemplateParameters
+</h3>
+<p>
+(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterSpec">ComponentParameterSpec</a>)
+</p>
+<div>
+<p>InstanceTemplateParameters provides parameter overrides for one InstanceTemplate.</p>
+</div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>name</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Name is the name of an InstanceTemplate in the associated Component.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>desired</code><br/>
+<em>
+<a href="#parameters.kubeblocks.io/v1alpha1.ParameterInputs">
+ParameterInputs
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Desired sets or removes parameters for this InstanceTemplate.
+To inherit a Component setting, omit the assignment and any updates for that parameter.
+A null assignment has the same effect as an omitted assignment.
+A Remove update deletes the parameter from the effective config.</p>
+</td>
+</tr>
+</tbody>
+</table>
 <h3 id="parameters.kubeblocks.io/v1alpha1.MergedPolicy">MergedPolicy
 (<code>string</code> alias)</h3>
 <p>
@@ -1945,7 +2111,7 @@ SET configuration_parameter TO DEFAULT;</p>
 <h3 id="parameters.kubeblocks.io/v1alpha1.ParameterInputs">ParameterInputs
 </h3>
 <p>
-(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterSpec">ComponentParameterSpec</a>)
+(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterSpec">ComponentParameterSpec</a>, <a href="#parameters.kubeblocks.io/v1alpha1.InstanceTemplateParameters">InstanceTemplateParameters</a>)
 </p>
 <div>
 <p>ParameterInputs describes user-provided parameter inputs and template overrides.</p>
@@ -2475,6 +2641,21 @@ Kubernetes core/v1.LocalObjectReference
 </td>
 <td>
 <p>ParameterRef identifies the ComponentParameter edited through this view.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>instanceTemplateName</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>InstanceTemplateName selects an InstanceTemplate in the associated Component.
+Omit this field or leave it empty to view and edit the shared Component parameters.
+A named view shows the template&rsquo;s effective config. Edits in ReadWrite mode apply only to that template.
+Create a separate view to select another InstanceTemplate.</p>
 </td>
 </tr>
 <tr>

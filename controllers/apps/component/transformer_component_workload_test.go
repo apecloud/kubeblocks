@@ -1812,14 +1812,17 @@ var _ = Describe("Component Workload Operations Test", func() {
 func TestInstanceTemplateExternalConfigPublication(t *testing.T) {
 	model.AddScheme(workloads.AddToScheme)
 	for _, scenario := range []struct {
-		name           string
-		sharedExternal bool
-		viaInstance    bool
+		name                    string
+		sharedExternal          bool
+		externalManagedRequired bool
+		viaInstance             bool
 	}{
 		{name: "managed shared/direct Pod"},
 		{name: "managed shared/Instance", viaInstance: true},
 		{name: "external shared/direct Pod", sharedExternal: true},
 		{name: "external shared/Instance", sharedExternal: true, viaInstance: true},
+		{name: "definition requires external/direct Pod", sharedExternal: true, externalManagedRequired: true},
+		{name: "definition requires external/Instance", sharedExternal: true, externalManagedRequired: true, viaInstance: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			sharedExternal := scenario.sharedExternal
@@ -1834,13 +1837,16 @@ func TestInstanceTemplateExternalConfigPublication(t *testing.T) {
 			comp.Spec.Configs = []appsv1.ClusterComponentConfig{{Name: ptr.To("main"), Restart: ptr.To(true)}}
 			if sharedExternal {
 				comp.Spec.Configs[0] = externalManagedConfig("main", "shared-source")
-				comp.Spec.Configs[0].ExternalManaged = ptr.To(true)
+				comp.Spec.Configs[0].ExternalManaged = ptr.To(!scenario.externalManagedRequired)
 				comp.Spec.Configs[0].Restart = ptr.To(true)
 			}
 			hot := externalManagedConfig("main", "rendered")
 			hot.ConfigHash = ptr.To("hot-1")
 			if !sharedExternal {
 				hot.ExternalManaged = ptr.To(true)
+			}
+			if scenario.externalManagedRequired {
+				hot.ExternalManaged = ptr.To(false)
 			}
 			hot.Restart, hot.Reconfigure = ptr.To(false), ptr.To(true)
 			hot.ReconfigureArgs = [][]string{{"hot"}}
@@ -1857,6 +1863,9 @@ func TestInstanceTemplateExternalConfigPublication(t *testing.T) {
 				Runtime:             corev1.PodSpec{Containers: []corev1.Container{{Name: "db", Image: "db:1", VolumeMounts: []corev1.VolumeMount{{Name: "config", MountPath: "/etc/db"}}}}},
 				Configs:             []appsv1.ComponentFileTemplate{{Name: "main", Template: "shared-source", Namespace: comp.Namespace, VolumeName: "config", Reconfigure: declaredAction}},
 			}}
+			if scenario.externalManagedRequired {
+				definition.Spec.Configs[0].ExternalManaged = ptr.To(true)
+			}
 			if scenario.viaInstance {
 				definition.Spec.Configs[0].Reconfigure = nil
 				definition.Spec.LifecycleActions = &appsv1.ComponentLifecycleActions{Reconfigure: declaredAction}

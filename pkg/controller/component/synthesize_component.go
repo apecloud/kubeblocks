@@ -494,13 +494,17 @@ func synthesizeFileTemplate(comp *appsv1.Component, tpl appsv1.ComponentFileTemp
 			stpl.RestartOnFileChange = utpl.Restart
 		}
 
+		// if externalManaged is not specified as required, use the user specified value
+		if !ptr.Deref(stpl.ExternalManaged, false) {
+			stpl.ExternalManaged = utpl.ExternalManaged
+		}
+
 		if utpl.Reconfigure != nil {
 			stpl.ReconfigureRequired = utpl.Reconfigure
-			sharedExternal := ptr.Deref(tpl.ExternalManaged, false) || ptr.Deref(utpl.ExternalManaged, false)
 			if !*utpl.Reconfigure && !slices.ContainsFunc(comp.Spec.Instances, func(instance appsv1.InstanceTemplate) bool {
 				return ptr.Deref(instance.Replicas, int32(1)) > 0 && slices.ContainsFunc(instance.Configs, func(config appsv1.ClusterComponentConfig) bool {
 					return ptr.Deref(config.Name, "") == tpl.Name &&
-						(ptr.Deref(config.ExternalManaged, sharedExternal) || config.Reconfigure != nil)
+						(ptr.Deref(stpl.ExternalManagedWithOverride(config.ExternalManaged), false) || config.Reconfigure != nil)
 				})
 			}) {
 				stpl.Reconfigure = nil
@@ -508,10 +512,6 @@ func synthesizeFileTemplate(comp *appsv1.Component, tpl appsv1.ComponentFileTemp
 		}
 		stpl.ReconfigureAction = utpl.ReconfigureAction
 
-		// if externalManaged is not specified as required, use the user specified value
-		if !ptr.Deref(stpl.ExternalManaged, false) {
-			stpl.ExternalManaged = utpl.ExternalManaged
-		}
 		if ptr.Deref(stpl.ExternalManaged, false) {
 			if utpl.ConfigMap == nil {
 				// reset the template and wait the external system to provision it.
@@ -523,8 +523,9 @@ func synthesizeFileTemplate(comp *appsv1.Component, tpl appsv1.ComponentFileTemp
 	}
 
 	stpl := SynthesizedFileTemplate{
-		ComponentFileTemplate: tpl,
-		Config:                config,
+		ComponentFileTemplate:   tpl,
+		Config:                  config,
+		externalManagedRequired: ptr.Deref(tpl.ExternalManaged, false),
 	}
 	if config {
 		i := slices.IndexFunc(comp.Spec.Configs, func(c appsv1.ClusterComponentConfig) bool {
@@ -536,6 +537,14 @@ func synthesizeFileTemplate(comp *appsv1.Component, tpl appsv1.ComponentFileTemp
 		return merge(stpl, appsv1.ClusterComponentConfig{})
 	}
 	return stpl // script
+}
+
+// ExternalManagedWithOverride preserves external management required by the ComponentDefinition.
+func (tpl SynthesizedFileTemplate) ExternalManagedWithOverride(override *bool) *bool {
+	if tpl.externalManagedRequired {
+		return tpl.ExternalManaged
+	}
+	return cmp.Or(override, tpl.ExternalManaged)
 }
 
 // BuildInstanceTemplateConfigs derives file templates for the InstanceTemplate's config overrides.
@@ -568,7 +577,7 @@ func BuildInstanceTemplateConfigs(synthesizedComp *SynthesizedComponent, instanc
 		if config.ReconfigureAction != nil {
 			return nil, fmt.Errorf("instance template %s: config template %s uses the declared reconfigure action", instance.Name, name)
 		}
-		tpl.ExternalManaged = cmp.Or(config.ExternalManaged, tpl.ExternalManaged)
+		tpl.ExternalManaged = tpl.ExternalManagedWithOverride(config.ExternalManaged)
 		if ptr.Deref(tpl.ExternalManaged, false) {
 			if config.ConfigMap == nil || config.ConfigMap.Name == "" {
 				return nil, fmt.Errorf("instance template %s: external-managed config template %s requires configMap.name", instance.Name, name)

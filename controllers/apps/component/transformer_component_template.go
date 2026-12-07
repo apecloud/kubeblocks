@@ -514,12 +514,12 @@ func isExternalManaged(tpl component.SynthesizedFileTemplate) bool {
 }
 
 func isInstanceConfigExternalManaged(synthesizedComp *component.SynthesizedComponent, config kbappsv1.ClusterComponentConfig) bool {
-	if config.ExternalManaged != nil {
-		return *config.ExternalManaged
+	for _, tpl := range synthesizedComp.FileTemplates {
+		if tpl.Config && ptr.Deref(config.Name, "") == tpl.Name {
+			return ptr.Deref(tpl.ExternalManagedWithOverride(config.ExternalManaged), false)
+		}
 	}
-	return slices.ContainsFunc(synthesizedComp.FileTemplates, func(tpl component.SynthesizedFileTemplate) bool {
-		return tpl.Config && ptr.Deref(config.Name, "") == tpl.Name && isExternalManaged(tpl)
-	})
+	return ptr.Deref(config.ExternalManaged, false)
 }
 
 func (t *componentFileTemplateTransformer) buildConfigTemplates(transCtx *componentTransformContext,

@@ -1484,7 +1484,7 @@ spec:
                 type: integer
               phase:
                 description: |-
-                  Phase summarizes updates to the shared Component configs.
+                  Phase summarizes parameter updates for the Component, including its InstanceTemplates.
 
                   Possible values include "Creating", "Init", "Running", "Pending", "Merged", "MergeFailed", "FailedAndPause",
                   "Upgrading", "Deleting", "FailedAndRetry", "Finished".

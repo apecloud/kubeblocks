@@ -282,11 +282,13 @@ type ComponentParameterStatus struct {
 	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
 
-	// Provides a description of any abnormal status.
+	// Represents the latest generation observed for this
+	// ClusterDefinition. It corresponds to the ConfigConstraint's generation, which is
+	// updated by the API Server.
 	// +optional
-	Message string `json:"message,omitempty"`
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
-	// Phase summarizes updates to the shared Component configs.
+	// Phase summarizes parameter updates for the Component, including its InstanceTemplates.
 	//
 	// Possible values include "Creating", "Init", "Running", "Pending", "Merged", "MergeFailed", "FailedAndPause",
 	// "Upgrading", "Deleting", "FailedAndRetry", "Finished".
@@ -294,11 +296,9 @@ type ComponentParameterStatus struct {
 	// +optional
 	Phase ParameterPhase `json:"phase,omitempty"`
 
-	// Represents the latest generation observed for this
-	// ClusterDefinition. It corresponds to the ConfigConstraint's generation, which is
-	// updated by the API Server.
+	// Provides a description of any abnormal status.
 	// +optional
-	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	Message string `json:"message,omitempty"`
 
 	// Provides detailed status information for opsRequest.
 	// +optional

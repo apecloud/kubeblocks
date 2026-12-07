@@ -1175,7 +1175,7 @@ ParameterPhase
 </td>
 <td>
 <em>(Optional)</em>
-<p>Phase summarizes updates to the shared Component configs.</p>
+<p>Phase summarizes parameter updates for the Component, including its InstanceTemplates.</p>
 <p>Possible values include &ldquo;Creating&rdquo;, &ldquo;Init&rdquo;, &ldquo;Running&rdquo;, &ldquo;Pending&rdquo;, &ldquo;Merged&rdquo;, &ldquo;MergeFailed&rdquo;, &ldquo;FailedAndPause&rdquo;,
 &ldquo;Upgrading&rdquo;, &ldquo;Deleting&rdquo;, &ldquo;FailedAndRetry&rdquo;, &ldquo;Finished&rdquo;.</p>
 </td>

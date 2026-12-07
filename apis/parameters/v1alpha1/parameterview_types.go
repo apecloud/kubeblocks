@@ -56,6 +56,7 @@ func init() {
 }
 
 // ParameterViewSpec defines the desired state of ParameterView.
+//
 // +kubebuilder:validation:XValidation:rule="(has(self.instanceTemplateName) ? self.instanceTemplateName : \"\") == (has(oldSelf.instanceTemplateName) ? oldSelf.instanceTemplateName : \"\")",message="instanceTemplateName cannot be changed after creation"
 type ParameterViewSpec struct {
 	// ParameterRef identifies the ComponentParameter edited through this view.

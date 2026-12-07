@@ -26,6 +26,8 @@ import (
 
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
@@ -241,24 +243,33 @@ func (r *ComponentParameterReconciler) runTasks(taskCtx *taskContext, tasks []Ta
 }
 
 func (r *ComponentParameterReconciler) updateCompParamStatus(status *parametersv1alpha1.ComponentParameterStatus, errs []error, generation int64) {
-	aggregatePhase := func(ss []parametersv1alpha1.ConfigTemplateItemDetailStatus) parametersv1alpha1.ParameterPhase {
-		var phase = parametersv1alpha1.CFinishedPhase
-		for _, s := range ss {
-			switch {
-			case parameters.IsFailedPhase(s.Phase):
-				return s.Phase
-			case !parameters.IsParameterFinished(s.Phase):
-				phase = parametersv1alpha1.CRunningPhase
-			}
-		}
-		return phase
-	}
-
 	status.ObservedGeneration = generation
 	status.Message = ""
-	status.Phase = aggregatePhase(status.ConfigurationItemStatus)
+	status.Phase = parameters.AggregateConfigPhase(status.ConfigurationItemStatus)
 	if len(errs) > 0 {
 		status.Message = utilerrors.NewAggregate(errs).Error()
+	}
+	if parameters.IsFailedPhase(status.Phase) {
+		return
+	}
+	for _, instance := range status.Instances {
+		valid := meta.FindStatusCondition(instance.Conditions, "Valid")
+		if valid == nil || valid.ObservedGeneration != generation || valid.Status == metav1.ConditionUnknown {
+			status.Phase = parametersv1alpha1.CRunningPhase
+			continue
+		}
+		if valid.Status == metav1.ConditionFalse {
+			status.Phase = parametersv1alpha1.CMergeFailedPhase
+			return
+		}
+		phase := parameters.AggregateConfigPhase(instance.ConfigurationItemStatus)
+		if parameters.IsFailedPhase(phase) {
+			status.Phase = phase
+			return
+		}
+		if !parameters.IsParameterFinished(phase) {
+			status.Phase = parametersv1alpha1.CRunningPhase
+		}
 	}
 }
 

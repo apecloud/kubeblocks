@@ -767,6 +767,7 @@ func TestParameterViewUpdatesOnlyTheSelectedInstanceTemplate(t *testing.T) {
 		t.Fatal("shared success completed the named submission")
 	}
 	cp.Generation = 2
+	cp.Status.Phase = parametersv1alpha1.CMergeFailedPhase
 	cp.Status.Instances = []parametersv1alpha1.InstanceTemplateParameterStatus{{
 		Name: "canary",
 		Conditions: []metav1.Condition{{

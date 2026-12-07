@@ -139,10 +139,17 @@ parameter: {
 
 			Expect(testapps.GetAndChangeObjStatus(&testCtx, client.ObjectKeyFromObject(componentParameter), func(cp *parametersv1alpha1.ComponentParameter) {
 				cp.Status.ObservedGeneration = cp.Generation
-				cp.Status.Phase = parametersv1alpha1.CFinishedPhase
+				cp.Status.Phase = parametersv1alpha1.CMergeFailedPhase
 				cp.Status.ConfigurationItemStatus = []parametersv1alpha1.ConfigTemplateItemDetailStatus{{
 					Name:  cp.Spec.ConfigItemDetails[0].Name,
 					Phase: parametersv1alpha1.CFinishedPhase,
+				}}
+				cp.Status.Instances = []parametersv1alpha1.InstanceTemplateParameterStatus{{
+					Name: "canary",
+					Conditions: []metav1.Condition{{
+						Type: "Valid", Status: metav1.ConditionFalse, Reason: "InvalidInput",
+						ObservedGeneration: cp.Generation, LastTransitionTime: metav1.Now(), Message: "unknown template parameter",
+					}},
 				}}
 			})()).Should(Succeed())
 

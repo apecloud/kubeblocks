@@ -215,7 +215,8 @@ var _ = Describe("ComponentParameter Controller", func() {
 				g.Expect(valid.Status).Should(Equal(metav1.ConditionFalse))
 				g.Expect(valid.Message).Should(ContainSubstring("unknown_parameter"))
 				g.Expect(obj.Status.ObservedGeneration).Should(Equal(obj.Generation))
-				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.CFinishedPhase))
+				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.CMergeFailedPhase))
+				g.Expect(parameters.GetItemStatus(&obj.Status, configSpecName).Phase).Should(Equal(parametersv1alpha1.CFinishedPhase))
 			})).Should(Succeed())
 
 			Expect(testapps.GetAndChangeObj(&testCtx, key, func(obj *parametersv1alpha1.ComponentParameter) {
@@ -234,6 +235,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 				status := findConfigItemStatus(scopeStatus.ConfigurationItemStatus, configSpecName)
 				g.Expect(status).ShouldNot(BeNil())
 				g.Expect(status.Phase).Should(Equal(parametersv1alpha1.CRunningPhase))
+				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.CRunningPhase))
 			})).Should(Succeed())
 			Consistently(testapps.CheckObjExists(&testCtx, cmKey, &corev1.ConfigMap{}, true)).Should(Succeed())
 			observeMount(nil, false, true)

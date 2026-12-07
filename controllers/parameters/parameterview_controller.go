@@ -525,7 +525,9 @@ func syncSubmissionResultsStatus(status *parametersv1alpha1.ParameterViewStatus,
 
 func resolveSubmissionResult(compParam *parametersv1alpha1.ComponentParameter, templateName string,
 	source *parameterViewSource) (parametersv1alpha1.ParameterViewSubmissionPhase, string, string) {
-	items, phase, message := compParam.Status.ConfigurationItemStatus, compParam.Status.Phase, compParam.Status.Message
+	items := compParam.Status.ConfigurationItemStatus
+	phase := parameters.SharedConfigPhase(&compParam.Status)
+	message := compParam.Status.Message
 	if source.instanceTemplateName != "" {
 		items, phase, message = nil, parametersv1alpha1.CRunningPhase, ""
 		if instance := parameterInstanceStatus(compParam, source.instanceTemplateName); instance != nil {

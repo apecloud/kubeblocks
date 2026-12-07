@@ -1154,14 +1154,16 @@ Removing an override restores the Component setting.</p>
 <tbody>
 <tr>
 <td>
-<code>message</code><br/>
+<code>observedGeneration</code><br/>
 <em>
-string
+int64
 </em>
 </td>
 <td>
 <em>(Optional)</em>
-<p>Provides a description of any abnormal status.</p>
+<p>Represents the latest generation observed for this
+ClusterDefinition. It corresponds to the ConfigConstraint&rsquo;s generation, which is
+updated by the API Server.</p>
 </td>
 </tr>
 <tr>
@@ -1182,16 +1184,14 @@ ParameterPhase
 </tr>
 <tr>
 <td>
-<code>observedGeneration</code><br/>
+<code>message</code><br/>
 <em>
-int64
+string
 </em>
 </td>
 <td>
 <em>(Optional)</em>
-<p>Represents the latest generation observed for this
-ClusterDefinition. It corresponds to the ConfigConstraint&rsquo;s generation, which is
-updated by the API Server.</p>
+<p>Provides a description of any abnormal status.</p>
 </td>
 </tr>
 <tr>

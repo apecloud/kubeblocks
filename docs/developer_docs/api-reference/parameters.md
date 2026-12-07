@@ -1161,9 +1161,7 @@ int64
 </td>
 <td>
 <em>(Optional)</em>
-<p>Represents the latest generation observed for this
-ClusterDefinition. It corresponds to the ConfigConstraint&rsquo;s generation, which is
-updated by the API Server.</p>
+<p>ObservedGeneration is the most recent ComponentParameter generation observed by the controller.</p>
 </td>
 </tr>
 <tr>

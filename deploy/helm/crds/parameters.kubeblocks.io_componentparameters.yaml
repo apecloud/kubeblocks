@@ -1477,10 +1477,8 @@ spec:
                 description: Provides a description of any abnormal status.
                 type: string
               observedGeneration:
-                description: |-
-                  Represents the latest generation observed for this
-                  ClusterDefinition. It corresponds to the ConfigConstraint's generation, which is
-                  updated by the API Server.
+                description: ObservedGeneration is the most recent ComponentParameter
+                  generation observed by the controller.
                 format: int64
                 type: integer
               phase:

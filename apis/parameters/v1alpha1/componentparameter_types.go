@@ -100,9 +100,10 @@ type ComponentParameterSpec struct {
 	// +optional
 	Desired *ParameterInputs `json:"desired,omitempty"`
 
-	// Instances overrides parameters for all replicas of named InstanceTemplates in Component.spec.instances.
-	// Unspecified inputs inherit the shared Initial and Desired inputs.
-	// Removing an override restores inheritance after reconciliation.
+	// Instances overrides parameters for all replicas of each named InstanceTemplate.
+	// Use overrides with mounted configs managed by Parameters on non-sharded Components.
+	// Each override takes precedence over the corresponding Component setting.
+	// Removing an override restores the Component setting.
 	//
 	// +optional
 	// +patchMergeKey=name
@@ -114,15 +115,17 @@ type ComponentParameterSpec struct {
 
 // InstanceTemplateParameters provides parameter overrides for one InstanceTemplate.
 type InstanceTemplateParameters struct {
-	// Name identifies an InstanceTemplate in the associated Component.spec.instances.
+	// Name is the name of an InstanceTemplate in the associated Component.
 	//
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MaxLength=54
 	// +kubebuilder:validation:Pattern:=`^[a-z0-9]([a-z0-9\.\-]*[a-z0-9])?$`
 	Name string `json:"name"`
 
-	// Desired supplies parameter inputs for this InstanceTemplate.
-	// Explicit Remove updates delete inherited keys. Omitting an assignment or update restores inheritance.
+	// Desired sets or removes parameters for this InstanceTemplate.
+	// To inherit a Component setting, omit the assignment and any updates for that parameter.
+	// A null assignment has the same effect as an omitted assignment.
+	// A Remove update deletes the parameter from the effective config.
 	//
 	// +optional
 	Desired *ParameterInputs `json:"desired,omitempty"`
@@ -283,7 +286,7 @@ type ComponentParameterStatus struct {
 	// +optional
 	Message string `json:"message,omitempty"`
 
-	// Indicates the current status of the configuration item.
+	// Phase summarizes updates to the shared Component configs.
 	//
 	// Possible values include "Creating", "Init", "Running", "Pending", "Merged", "MergeFailed", "FailedAndPause",
 	// "Upgrading", "Deleting", "FailedAndRetry", "Finished".
@@ -305,16 +308,15 @@ type ComponentParameterStatus struct {
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
-	// Provides the status of each component undergoing reconfiguration.
+	// ConfigurationItemStatus reports updates to each shared Component config.
 	// +patchMergeKey=name
 	// +patchStrategy=merge,retainKeys
 	// +listType=map
 	// +listMapKey=name
 	ConfigurationItemStatus []ConfigTemplateItemDetailStatus `json:"configurationStatus"`
 
-	// Instances reports named parameter intent and pending withdrawal of prior overrides.
-	// Templates that only inherit shared inputs have no entry.
-	// Withdrawn entries remain until inheritance and release of prior scoped configurations converge.
+	// Instances reports the status of parameter changes for each InstanceTemplate with overrides.
+	// After you remove overrides, the status tracks progress until the affected instances use the shared settings.
 	//
 	// +optional
 	// +patchMergeKey=name
@@ -324,26 +326,16 @@ type ComponentParameterStatus struct {
 	Instances []InstanceTemplateParameterStatus `json:"instances,omitempty"`
 }
 
-// InstanceTemplateParameterStatus reports parameter processing for one InstanceTemplate.
+// InstanceTemplateParameterStatus reports parameter update status for one InstanceTemplate.
 type InstanceTemplateParameterStatus struct {
-	// Name identifies the InstanceTemplate whose parameter intent or withdrawal is being processed.
+	// Name is the name of the InstanceTemplate.
 	//
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MaxLength=54
 	// +kubebuilder:validation:Pattern:=`^[a-z0-9]([a-z0-9\.\-]*[a-z0-9])?$`
 	Name string `json:"name"`
 
-	// Phase summarizes configuration processing and pending withdrawal.
-	//
-	// +optional
-	Phase ParameterPhase `json:"phase,omitempty"`
-
-	// Message describes abnormal processing or validation results.
-	//
-	// +optional
-	Message string `json:"message,omitempty"`
-
-	// Conditions reports validation and processing status for this InstanceTemplate.
+	// Conditions includes Valid, which reports whether the template and its parameter overrides are valid.
 	//
 	// +optional
 	// +patchMergeKey=type
@@ -352,8 +344,8 @@ type InstanceTemplateParameterStatus struct {
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
-	// ConfigurationItemStatus reports configs addressed by named inputs or still returning to inheritance.
-	// Each config's revisions and application counts refer only to this template's consumers.
+	// ConfigurationItemStatus reports the update status of each affected config.
+	// Application counts cover the instances of this InstanceTemplate that use the config.
 	//
 	// +optional
 	// +patchMergeKey=name

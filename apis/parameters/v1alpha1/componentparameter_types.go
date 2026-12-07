@@ -279,12 +279,7 @@ type UnmanagedParameterSectionUpdate struct {
 
 // ComponentParameterStatus defines the observed state of ComponentConfiguration
 type ComponentParameterStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-
-	// Represents the latest generation observed for this
-	// ClusterDefinition. It corresponds to the ConfigConstraint's generation, which is
-	// updated by the API Server.
+	// ObservedGeneration is the most recent ComponentParameter generation observed by the controller.
 	//
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`

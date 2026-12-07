@@ -1015,8 +1015,9 @@ spec:
                     desired:
                       description: |-
                         Desired sets or removes parameters for this InstanceTemplate.
+                        To inherit a Component setting, omit the assignment and any updates for that parameter.
+                        A null assignment has the same effect as an omitted assignment.
                         A Remove update deletes the parameter from the effective config.
-                        Parameters without an override use the Component settings.
                       properties:
                         assignments:
                           additionalProperties:
@@ -1224,7 +1225,8 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               configurationStatus:
-                description: Provides the status of each component undergoing reconfiguration.
+                description: ConfigurationItemStatus reports updates to each shared
+                  Component config.
                 items:
                   properties:
                     lastDoneRevision:
@@ -1313,8 +1315,8 @@ spec:
                     status for one InstanceTemplate.
                   properties:
                     conditions:
-                      description: Conditions reports whether the parameter overrides
-                        for this InstanceTemplate pass validation.
+                      description: Conditions includes Valid, which reports whether
+                        the template and its parameter overrides are valid.
                       items:
                         description: Condition contains details for one aspect of
                           the current state of this API Resource.
@@ -1458,30 +1460,10 @@ spec:
                       x-kubernetes-list-map-keys:
                       - name
                       x-kubernetes-list-type: map
-                    message:
-                      description: Message explains a failure or delay, when details
-                        are available.
-                      type: string
                     name:
                       description: Name is the name of the InstanceTemplate.
                       maxLength: 54
                       pattern: ^[a-z0-9]([a-z0-9\.\-]*[a-z0-9])?$
-                      type: string
-                    phase:
-                      description: Phase summarizes the progress or result of parameter
-                        changes for this InstanceTemplate.
-                      enum:
-                      - Creating
-                      - Init
-                      - Running
-                      - Pending
-                      - Merged
-                      - MergeFailed
-                      - FailedAndPause
-                      - Upgrading
-                      - Deleting
-                      - FailedAndRetry
-                      - Finished
                       type: string
                   required:
                   - name
@@ -1502,7 +1484,7 @@ spec:
                 type: integer
               phase:
                 description: |-
-                  Indicates the current status of the configuration item.
+                  Phase summarizes updates to the shared Component configs.
 
                   Possible values include "Creating", "Init", "Running", "Pending", "Merged", "MergeFailed", "FailedAndPause",
                   "Upgrading", "Deleting", "FailedAndRetry", "Finished".

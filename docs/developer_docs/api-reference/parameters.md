@@ -1175,7 +1175,7 @@ ParameterPhase
 </td>
 <td>
 <em>(Optional)</em>
-<p>Indicates the current status of the configuration item.</p>
+<p>Phase summarizes updates to the shared Component configs.</p>
 <p>Possible values include &ldquo;Creating&rdquo;, &ldquo;Init&rdquo;, &ldquo;Running&rdquo;, &ldquo;Pending&rdquo;, &ldquo;Merged&rdquo;, &ldquo;MergeFailed&rdquo;, &ldquo;FailedAndPause&rdquo;,
 &ldquo;Upgrading&rdquo;, &ldquo;Deleting&rdquo;, &ldquo;FailedAndRetry&rdquo;, &ldquo;Finished&rdquo;.</p>
 </td>
@@ -1218,7 +1218,7 @@ updated by the API Server.</p>
 </em>
 </td>
 <td>
-<p>Provides the status of each component undergoing reconfiguration.</p>
+<p>ConfigurationItemStatus reports updates to each shared Component config.</p>
 </td>
 </tr>
 <tr>
@@ -1807,32 +1807,6 @@ string
 </tr>
 <tr>
 <td>
-<code>phase</code><br/>
-<em>
-<a href="#parameters.kubeblocks.io/v1alpha1.ParameterPhase">
-ParameterPhase
-</a>
-</em>
-</td>
-<td>
-<em>(Optional)</em>
-<p>Phase summarizes the progress or result of parameter changes for this InstanceTemplate.</p>
-</td>
-</tr>
-<tr>
-<td>
-<code>message</code><br/>
-<em>
-string
-</em>
-</td>
-<td>
-<em>(Optional)</em>
-<p>Message explains a failure or delay, when details are available.</p>
-</td>
-</tr>
-<tr>
-<td>
 <code>conditions</code><br/>
 <em>
 <a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.25/#condition-v1-meta">
@@ -1842,7 +1816,7 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Conditions reports whether the parameter overrides for this InstanceTemplate pass validation.</p>
+<p>Conditions includes Valid, which reports whether the template and its parameter overrides are valid.</p>
 </td>
 </tr>
 <tr>
@@ -1901,8 +1875,9 @@ ParameterInputs
 <td>
 <em>(Optional)</em>
 <p>Desired sets or removes parameters for this InstanceTemplate.
-A Remove update deletes the parameter from the effective config.
-Parameters without an override use the Component settings.</p>
+To inherit a Component setting, omit the assignment and any updates for that parameter.
+A null assignment has the same effect as an omitted assignment.
+A Remove update deletes the parameter from the effective config.</p>
 </td>
 </tr>
 </tbody>
@@ -2213,7 +2188,7 @@ map[string]github.com/apecloud/kubeblocks/apis/parameters/v1alpha1.ConfigTemplat
 <h3 id="parameters.kubeblocks.io/v1alpha1.ParameterPhase">ParameterPhase
 (<code>string</code> alias)</h3>
 <p>
-(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.ComponentReconfiguringStatus">ComponentReconfiguringStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.ConfigTemplateItemDetailStatus">ConfigTemplateItemDetailStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.InstanceTemplateParameterStatus">InstanceTemplateParameterStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.ParameterStatus">ParameterStatus</a>)
+(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.ComponentReconfiguringStatus">ComponentReconfiguringStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.ConfigTemplateItemDetailStatus">ConfigTemplateItemDetailStatus</a>, <a href="#parameters.kubeblocks.io/v1alpha1.ParameterStatus">ParameterStatus</a>)
 </p>
 <div>
 <p>ParameterPhase defines the Configuration FSM phase</p>

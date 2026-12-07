@@ -123,8 +123,9 @@ type InstanceTemplateParameters struct {
 	Name string `json:"name"`
 
 	// Desired sets or removes parameters for this InstanceTemplate.
+	// To inherit a Component setting, omit the assignment and any updates for that parameter.
+	// A null assignment has the same effect as an omitted assignment.
 	// A Remove update deletes the parameter from the effective config.
-	// Parameters without an override use the Component settings.
 	//
 	// +optional
 	Desired *ParameterInputs `json:"desired,omitempty"`
@@ -285,7 +286,7 @@ type ComponentParameterStatus struct {
 	// +optional
 	Message string `json:"message,omitempty"`
 
-	// Indicates the current status of the configuration item.
+	// Phase summarizes updates to the shared Component configs.
 	//
 	// Possible values include "Creating", "Init", "Running", "Pending", "Merged", "MergeFailed", "FailedAndPause",
 	// "Upgrading", "Deleting", "FailedAndRetry", "Finished".
@@ -307,7 +308,7 @@ type ComponentParameterStatus struct {
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
-	// Provides the status of each component undergoing reconfiguration.
+	// ConfigurationItemStatus reports updates to each shared Component config.
 	// +patchMergeKey=name
 	// +patchStrategy=merge,retainKeys
 	// +listType=map
@@ -334,17 +335,7 @@ type InstanceTemplateParameterStatus struct {
 	// +kubebuilder:validation:Pattern:=`^[a-z0-9]([a-z0-9\.\-]*[a-z0-9])?$`
 	Name string `json:"name"`
 
-	// Phase summarizes the progress or result of parameter changes for this InstanceTemplate.
-	//
-	// +optional
-	Phase ParameterPhase `json:"phase,omitempty"`
-
-	// Message explains a failure or delay, when details are available.
-	//
-	// +optional
-	Message string `json:"message,omitempty"`
-
-	// Conditions reports whether the parameter overrides for this InstanceTemplate pass validation.
+	// Conditions includes Valid, which reports whether the template and its parameter overrides are valid.
 	//
 	// +optional
 	// +patchMergeKey=type

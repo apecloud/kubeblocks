@@ -1165,7 +1165,8 @@ spec:
             description: ComponentParameterStatus defines the observed state of ComponentConfiguration
             properties:
               conditions:
-                description: Provides detailed status information for opsRequest.
+                description: Conditions describes the observed state of the Component's
+                  parameter configuration.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -1484,7 +1485,7 @@ spec:
                 type: integer
               phase:
                 description: |-
-                  Phase summarizes parameter updates for the Component, including its InstanceTemplates.
+                  Phase summarizes parameter updates for the Component.
 
                   Possible values include "Creating", "Init", "Running", "Pending", "Merged", "MergeFailed", "FailedAndPause",
                   "Upgrading", "Deleting", "FailedAndRetry", "Finished".

@@ -99,6 +99,36 @@ type ComponentParameterSpec struct {
 	//
 	// +optional
 	Desired *ParameterInputs `json:"desired,omitempty"`
+
+	// Instances overrides parameters for all replicas of each named InstanceTemplate.
+	// Use overrides with mounted configs managed by Parameters on non-sharded Components.
+	// Each override takes precedence over the corresponding Component setting.
+	// Removing an override restores the Component setting.
+	//
+	// +optional
+	// +patchMergeKey=name
+	// +patchStrategy=merge,retainKeys
+	// +listType=map
+	// +listMapKey=name
+	Instances []InstanceTemplateParameters `json:"instances,omitempty"`
+}
+
+// InstanceTemplateParameters provides parameter overrides for one InstanceTemplate.
+type InstanceTemplateParameters struct {
+	// Name is the name of an InstanceTemplate in the associated Component.
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=54
+	// +kubebuilder:validation:Pattern:=`^[a-z0-9]([a-z0-9\.\-]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// Desired sets or removes parameters for this InstanceTemplate.
+	// To inherit a Component setting, omit the assignment and any updates for that parameter.
+	// A null assignment has the same effect as an omitted assignment.
+	// A Remove update deletes the parameter from the effective config.
+	//
+	// +optional
+	Desired *ParameterInputs `json:"desired,omitempty"`
 }
 
 // Deprecated: It is retained for API compatibility with existing ComponentParameter objects.
@@ -249,14 +279,12 @@ type UnmanagedParameterSectionUpdate struct {
 
 // ComponentParameterStatus defines the observed state of ComponentConfiguration
 type ComponentParameterStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-
-	// Provides a description of any abnormal status.
+	// ObservedGeneration is the most recent ComponentParameter generation observed by the controller.
+	//
 	// +optional
-	Message string `json:"message,omitempty"`
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
-	// Indicates the current status of the configuration item.
+	// Phase summarizes parameter updates for the Component.
 	//
 	// Possible values include "Creating", "Init", "Running", "Pending", "Merged", "MergeFailed", "FailedAndPause",
 	// "Upgrading", "Deleting", "FailedAndRetry", "Finished".
@@ -264,13 +292,13 @@ type ComponentParameterStatus struct {
 	// +optional
 	Phase ParameterPhase `json:"phase,omitempty"`
 
-	// Represents the latest generation observed for this
-	// ClusterDefinition. It corresponds to the ConfigConstraint's generation, which is
-	// updated by the API Server.
+	// Provides a description of any abnormal status.
+	//
 	// +optional
-	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	Message string `json:"message,omitempty"`
 
-	// Provides detailed status information for opsRequest.
+	// Conditions describes the observed state of the Component's parameter configuration.
+	//
 	// +optional
 	// +patchMergeKey=type
 	// +patchStrategy=merge
@@ -278,12 +306,52 @@ type ComponentParameterStatus struct {
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
-	// Provides the status of each component undergoing reconfiguration.
+	// ConfigurationItemStatus reports updates to each shared Component config.
+	//
 	// +patchMergeKey=name
 	// +patchStrategy=merge,retainKeys
 	// +listType=map
 	// +listMapKey=name
 	ConfigurationItemStatus []ConfigTemplateItemDetailStatus `json:"configurationStatus"`
+
+	// Instances reports the status of parameter changes for each InstanceTemplate with overrides.
+	// After you remove overrides, the status tracks progress until the affected instances use the shared settings.
+	//
+	// +optional
+	// +patchMergeKey=name
+	// +patchStrategy=merge,retainKeys
+	// +listType=map
+	// +listMapKey=name
+	Instances []InstanceTemplateParameterStatus `json:"instances,omitempty"`
+}
+
+// InstanceTemplateParameterStatus reports parameter update status for one InstanceTemplate.
+type InstanceTemplateParameterStatus struct {
+	// Name is the name of the InstanceTemplate.
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=54
+	// +kubebuilder:validation:Pattern:=`^[a-z0-9]([a-z0-9\.\-]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// Conditions includes Valid, which reports whether the template and its parameter overrides are valid.
+	//
+	// +optional
+	// +patchMergeKey=type
+	// +patchStrategy=merge
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// ConfigurationItemStatus reports the update status of each affected config.
+	// Application counts cover the instances of this InstanceTemplate that use the config.
+	//
+	// +optional
+	// +patchMergeKey=name
+	// +patchStrategy=merge,retainKeys
+	// +listType=map
+	// +listMapKey=name
+	ConfigurationItemStatus []ConfigTemplateItemDetailStatus `json:"configurationStatus,omitempty"`
 }
 
 type ConfigTemplateItemDetailStatus struct {

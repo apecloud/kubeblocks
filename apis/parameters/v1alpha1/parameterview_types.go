@@ -56,11 +56,23 @@ func init() {
 }
 
 // ParameterViewSpec defines the desired state of ParameterView.
+//
+// +kubebuilder:validation:XValidation:rule="(has(self.instanceTemplateName) ? self.instanceTemplateName : \"\") == (has(oldSelf.instanceTemplateName) ? oldSelf.instanceTemplateName : \"\")",message="instanceTemplateName cannot be changed after creation"
 type ParameterViewSpec struct {
 	// ParameterRef identifies the ComponentParameter edited through this view.
 	//
 	// +kubebuilder:validation:Required
 	ParameterRef corev1.LocalObjectReference `json:"parameterRef"`
+
+	// InstanceTemplateName selects an InstanceTemplate in the associated Component.
+	// Omit this field or leave it empty to view and edit the shared Component parameters.
+	// A named view shows the template's effective config. Edits in ReadWrite mode apply only to that template.
+	// Create a separate view to select another InstanceTemplate.
+	//
+	// +optional
+	// +kubebuilder:validation:MaxLength=54
+	// +kubebuilder:validation:Pattern:=`^$|^[a-z0-9]([a-z0-9\.\-]*[a-z0-9])?$`
+	InstanceTemplateName string `json:"instanceTemplateName,omitempty"`
 
 	// TemplateName identifies the config template inside the referenced ComponentParameter.
 	//

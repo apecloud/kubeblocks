@@ -109,6 +109,15 @@ spec:
                   template.
                 minLength: 1
                 type: string
+              instanceTemplateName:
+                description: |-
+                  InstanceTemplateName selects an InstanceTemplate in the associated Component.
+                  Omit this field or leave it empty to view and edit the shared Component parameters.
+                  A named view shows the template's effective config. Edits in ReadWrite mode apply only to that template.
+                  Create a separate view to select another InstanceTemplate.
+                maxLength: 54
+                pattern: ^$|^[a-z0-9]([a-z0-9\.\-]*[a-z0-9])?$
+                type: string
               mode:
                 default: ReadWrite
                 description: Mode controls whether edits are allowed to be translated
@@ -149,6 +158,11 @@ spec:
             - parameterRef
             - templateName
             type: object
+            x-kubernetes-validations:
+            - message: instanceTemplateName cannot be changed after creation
+              rule: '(has(self.instanceTemplateName) ? self.instanceTemplateName :
+                "") == (has(oldSelf.instanceTemplateName) ? oldSelf.instanceTemplateName
+                : "")'
           status:
             description: ParameterViewStatus defines the observed state of ParameterView.
             properties:

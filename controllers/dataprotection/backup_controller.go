@@ -171,7 +171,8 @@ func (r *BackupReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&appsv1.StatefulSet{}).
 		Owns(&batchv1.Job{}).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.filterBackupPods)).
-		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(r.parseBackupJob))
+		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(r.parseBackupJob)).
+		Watches(&kbappsv1.Cluster{}, handler.EnqueueRequestsFromMapFunc(r.filterContinuousBackupsOfCluster))
 
 	if dputils.SupportsVolumeSnapshotV1() {
 		b.Owns(&vsv1.VolumeSnapshot{}, builder.Predicates{})
@@ -216,6 +217,41 @@ func (r *BackupReconciler) parseBackupJob(_ context.Context, object client.Objec
 				Namespace: backupNamespace,
 				Name:      backupName,
 			},
+		})
+	}
+	return requests
+}
+
+// filterContinuousBackupsOfCluster enqueues the continuous backups of the cluster
+// when the cluster is being deleted or has been stopped, so that the continuous
+// backups can be completed and their worker workloads can be cleaned up in time.
+// Otherwise, the worker workloads may keep holding the data PVCs of the cluster
+// and block the cluster deletion.
+func (r *BackupReconciler) filterContinuousBackupsOfCluster(ctx context.Context, object client.Object) []reconcile.Request {
+	cluster, ok := object.(*kbappsv1.Cluster)
+	if !ok {
+		return nil
+	}
+	if cluster.DeletionTimestamp.IsZero() && cluster.Status.Phase != kbappsv1.StoppedClusterPhase {
+		return nil
+	}
+
+	backupList := &dpv1alpha1.BackupList{}
+	if err := r.Client.List(ctx, backupList,
+		client.InNamespace(cluster.Namespace),
+		client.MatchingLabels{
+			constant.AppInstanceLabelKey: cluster.Name,
+			dptypes.BackupTypeLabelKey:   string(dpv1alpha1.BackupTypeContinuous),
+		}); err != nil {
+		log.FromContext(ctx).Error(err, "failed to list the continuous backups of the cluster",
+			"cluster", client.ObjectKeyFromObject(cluster))
+		return nil
+	}
+
+	requests := make([]reconcile.Request, 0, len(backupList.Items))
+	for i := range backupList.Items {
+		requests = append(requests, reconcile.Request{
+			NamespacedName: client.ObjectKeyFromObject(&backupList.Items[i]),
 		})
 	}
 	return requests

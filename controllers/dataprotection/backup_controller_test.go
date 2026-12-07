@@ -2384,6 +2384,80 @@ var _ = Describe("Backup Controller test", func() {
 					g.Expect(*sts.Spec.Replicas).Should(BeEquivalentTo(1))
 				})).Should(Succeed())
 			})
+
+			It("completes the continuous backup when the target cluster is deleted", func() {
+				By("create actionset and backupRepo for continuous backup")
+				actionSet := testdp.NewFakeActionSet(&testCtx, nil)
+				Eventually(testapps.GetAndChangeObj(&testCtx, client.ObjectKeyFromObject(actionSet), func(fetched *dpv1alpha1.ActionSet) {
+					fetched.Spec.BackupType = dpv1alpha1.BackupTypeContinuous
+				})).Should(Succeed())
+				_ = testdp.NewFakeStorageProvider(&testCtx, nil)
+				_, _ = testdp.NewFakeBackupRepo(&testCtx, nil)
+				backupPolicy = testdp.NewFakeBackupPolicy(&testCtx, nil)
+
+				By("create a backupSchedule and enable continuous backup")
+				backupSchedule := testdp.NewFakeBackupSchedule(&testCtx, func(schedule *dpv1alpha1.BackupSchedule) {
+					schedule.Spec.Schedules[0].Enabled = pointer.Bool(true)
+				})
+				backupName := dpbackup.GenerateCRNameByBackupSchedule(backupSchedule, testdp.BackupMethodName)
+				backupKey := client.ObjectKey{Name: backupName, Namespace: testCtx.DefaultNamespace}
+				backup := &dpv1alpha1.Backup{}
+				Eventually(testapps.CheckObj(&testCtx, backupKey, func(g Gomega, fetched *dpv1alpha1.Backup) {
+					g.Expect(fetched.Status.Phase).Should(Equal(dpv1alpha1.BackupPhaseRunning))
+					backup = fetched.DeepCopy()
+				})).Should(Succeed())
+				stsKey := client.ObjectKey{
+					Name:      dpbackup.GenerateBackupStatefulSetName(backup, "", dpbackup.BackupDataJobNamePrefix),
+					Namespace: testCtx.DefaultNamespace,
+				}
+				Eventually(testapps.CheckObjExists(&testCtx, stsKey, &appsv1.StatefulSet{}, true)).Should(Succeed())
+
+				cluster := &kbappsv1.Cluster{}
+				clusterKey := client.ObjectKeyFromObject(clusterInfo.Cluster)
+				Expect(k8sClient.Get(ctx, clusterKey, cluster)).Should(Succeed())
+				defer func() {
+					if err := k8sClient.Get(ctx, clusterKey, cluster); err == nil {
+						cluster.Finalizers = nil
+						_ = k8sClient.Update(ctx, cluster)
+						_ = k8sClient.Delete(ctx, cluster)
+					}
+					schedule := &dpv1alpha1.BackupSchedule{}
+					if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(backupSchedule), schedule); err == nil {
+						_ = k8sClient.Delete(ctx, schedule)
+					}
+				}()
+
+				By("mark the target cluster as deleting with a non-WipeOut termination policy")
+				// Use a non-WipeOut termination policy so that the backup is not deleted by
+				// the ClusterBackupReconciler, and the continuous backup has to be completed
+				// by the backup controller itself.
+				Expect(testapps.ChangeObj(&testCtx, cluster, func(c *kbappsv1.Cluster) {
+					c.Spec.TerminationPolicy = kbappsv1.Delete
+					c.Finalizers = append(c.Finalizers, "test/block-deletion")
+				})).Should(Succeed())
+
+				By("wait for the backup to be stable, so that no pending reconcile is in the queue")
+				Consistently(func(g Gomega) {
+					fetched := &dpv1alpha1.Backup{}
+					g.Expect(k8sClient.Get(ctx, backupKey, fetched)).Should(Succeed())
+					g.Expect(fetched.Status.Phase).Should(Equal(dpv1alpha1.BackupPhaseRunning))
+				}, 5*time.Second, 500*time.Millisecond).Should(Succeed())
+
+				By("delete the target cluster")
+				Expect(k8sClient.Delete(ctx, cluster)).Should(Succeed())
+				Eventually(testapps.CheckObj(&testCtx, clusterKey, func(g Gomega, fetched *kbappsv1.Cluster) {
+					g.Expect(fetched.DeletionTimestamp.IsZero()).Should(BeFalse())
+				})).Should(Succeed())
+
+				By("delete the business pod to simulate the cluster deleting the business pods")
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, clusterInfo.TargetPod))).Should(Succeed())
+
+				By("expect the continuous backup to be completed and its worker statefulSet deleted without a manual trigger")
+				Eventually(testapps.CheckObj(&testCtx, backupKey, func(g Gomega, fetched *dpv1alpha1.Backup) {
+					g.Expect(fetched.Status.Phase).Should(Equal(dpv1alpha1.BackupPhaseCompleted))
+				}), 30*time.Second, 200*time.Millisecond).Should(Succeed())
+				Eventually(testapps.CheckObjExists(&testCtx, stsKey, &appsv1.StatefulSet{}, false), 30*time.Second, 200*time.Millisecond).Should(Succeed())
+			})
 		})
 	})
 

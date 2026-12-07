@@ -285,10 +285,11 @@ type ComponentParameterStatus struct {
 	// Represents the latest generation observed for this
 	// ClusterDefinition. It corresponds to the ConfigConstraint's generation, which is
 	// updated by the API Server.
+	//
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
-	// Phase summarizes parameter updates for the Component, including its InstanceTemplates.
+	// Phase summarizes parameter updates for the Component.
 	//
 	// Possible values include "Creating", "Init", "Running", "Pending", "Merged", "MergeFailed", "FailedAndPause",
 	// "Upgrading", "Deleting", "FailedAndRetry", "Finished".
@@ -297,10 +298,12 @@ type ComponentParameterStatus struct {
 	Phase ParameterPhase `json:"phase,omitempty"`
 
 	// Provides a description of any abnormal status.
+	//
 	// +optional
 	Message string `json:"message,omitempty"`
 
-	// Provides detailed status information for opsRequest.
+	// Conditions describes the observed state of the Component's parameter configuration.
+	//
 	// +optional
 	// +patchMergeKey=type
 	// +patchStrategy=merge
@@ -309,6 +312,7 @@ type ComponentParameterStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
 	// ConfigurationItemStatus reports updates to each shared Component config.
+	//
 	// +patchMergeKey=name
 	// +patchStrategy=merge,retainKeys
 	// +listType=map

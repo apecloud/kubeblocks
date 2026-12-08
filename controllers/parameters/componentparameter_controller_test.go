@@ -558,6 +558,121 @@ var _ = Describe("ComponentParameter Controller", func() {
 			})).Should(Succeed())
 		})
 
+		It("keeps the pending result of a superseded named submission", func() {
+			_, cluster, comp, _, its := mockReconcileResource()
+			clusterKey := client.ObjectKeyFromObject(cluster)
+			compKey := client.ObjectKeyFromObject(comp)
+			itsKey := client.ObjectKeyFromObject(its)
+			const scope = "canary"
+			instances := []appsv1.InstanceTemplate{{Name: scope, Replicas: cfgutil.ToPointer(int32(1))}}
+			Expect(testapps.GetAndChangeObj(&testCtx, clusterKey, func(obj *appsv1.Cluster) {
+				obj.Spec.ComponentSpecs[0].Replicas = 2
+				obj.Spec.ComponentSpecs[0].Instances = instances
+			})()).Should(Succeed())
+			Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(obj *appsv1.Component) {
+				obj.Labels[constant.KBAppComponentLabelKey] = defaultCompName
+				obj.Spec.Replicas = 2
+				obj.Spec.Instances = instances
+			})()).Should(Succeed())
+			key := client.ObjectKey{Namespace: comp.Namespace, Name: core.GenerateComponentConfigurationName(clusterName, defaultCompName)}
+			cp := &parametersv1alpha1.ComponentParameter{}
+			Eventually(func() error { return testCtx.Cli.Get(testCtx.Ctx, key, cp) }).Should(Succeed())
+			cmName := instanceParameterConfigMapName(cp, scope, configSpecName)
+			cmKey := client.ObjectKey{Namespace: comp.Namespace, Name: cmName}
+			view := &parametersv1alpha1.ParameterView{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "canary-superseded-submission", Namespace: comp.Namespace,
+					Labels: map[string]string{testCtx.TestObjLabelKey: "true"},
+				},
+				Spec: parametersv1alpha1.ParameterViewSpec{
+					ParameterRef: corev1.LocalObjectReference{Name: key.Name},
+					TemplateName: configSpecName, FileName: testparameters.MysqlConfigFile,
+					InstanceTemplateName: scope, Mode: parametersv1alpha1.ParameterViewReadWriteMode,
+				},
+			}
+			Expect(k8sClient.Create(testCtx.Ctx, view)).Should(Succeed())
+			viewKey := client.ObjectKeyFromObject(view)
+			Eventually(testapps.CheckObj(&testCtx, viewKey, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
+				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewSyncedPhase), obj.Status.Message)
+				g.Expect(obj.Spec.Content.Text).ShouldNot(ContainSubstring("max_connections=1200"))
+			})).Should(Succeed())
+			publishConfig := func(value string) appsv1.ClusterComponentConfig {
+				var hash string
+				Eventually(testapps.CheckObj(&testCtx, cmKey, func(g Gomega, cm *corev1.ConfigMap) {
+					g.Expect(cm.Data[testparameters.MysqlConfigFile]).Should(ContainSubstring("max_connections=" + value))
+					hash = cm.Labels[constant.CMInsConfigurationHashLabelKey]
+					g.Expect(hash).ShouldNot(BeEmpty())
+				})).Should(Succeed())
+				var target appsv1.ClusterComponentConfig
+				Eventually(testapps.CheckObj(&testCtx, clusterKey, func(g Gomega, obj *appsv1.Cluster) {
+					configs := obj.Spec.ComponentSpecs[0].Instances[0].Configs
+					g.Expect(configs).Should(HaveLen(1))
+					target = configs[0]
+					g.Expect(target.ConfigHash).Should(Equal(cfgutil.ToPointer(hash)))
+				})).Should(Succeed())
+				Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(obj *appsv1.Component) {
+					obj.Spec.Instances[0].Configs = []appsv1.ClusterComponentConfig{target}
+				})()).Should(Succeed())
+				return target
+			}
+
+			By("submitting 1200 while the workload still uses the shared config")
+			Expect(testapps.GetAndChangeObj(&testCtx, viewKey, func(obj *parametersv1alpha1.ParameterView) {
+				obj.Spec.Content.Text = strings.Replace(obj.Spec.Content.Text, "gtid_mode=OFF", "gtid_mode=OFF\nmax_connections=1200", 1)
+			})()).Should(Succeed())
+			publishConfig("1200")
+
+			Eventually(testapps.CheckObj(&testCtx, viewKey, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
+				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewSyncedPhase), obj.Status.Message)
+				g.Expect(obj.Status.Submissions).Should(HaveLen(1))
+				g.Expect(obj.Status.Submissions[0].Result.Phase).Should(Equal(parametersv1alpha1.ParameterViewSubmissionProcessingPhase))
+				g.Expect(obj.Spec.Content.Text).Should(ContainSubstring("max_connections=1200"))
+			})).Should(Succeed())
+
+			By("replacing the pending 1200 with 1300 through ComponentParameter before applying either")
+			Eventually(testapps.GetAndChangeObj(&testCtx, key, func(obj *parametersv1alpha1.ComponentParameter) {
+				obj.Spec.Instances[0].Desired.Assignments = map[string]*string{"max_connections": cfgutil.ToPointer("1300")}
+			})).Should(Succeed())
+			target := publishConfig("1300")
+			Expect(testapps.GetAndChangeObj(&testCtx, itsKey, func(obj *workloads.InstanceSet) {
+				obj.Spec.Replicas = cfgutil.ToPointer(int32(2))
+				obj.Spec.Instances = []workloads.InstanceTemplate{{
+					Name: scope,
+					Configs: []workloads.ConfigTemplate{{
+						Name: configSpecName, ConfigHash: target.ConfigHash,
+						Volume: &workloads.ConfigVolumeBinding{ConfigMapName: cmName, VolumeName: configVolumeName},
+					}},
+				}}
+			})()).Should(Succeed())
+			Expect(testapps.GetAndChangeObjStatus(&testCtx, itsKey, func(obj *workloads.InstanceSet) {
+				obj.Status.Replicas = 2
+				obj.Status.Conditions = []metav1.Condition{{
+					Type: string(workloads.InstanceReady), Status: metav1.ConditionTrue, Reason: "Ready",
+					ObservedGeneration: obj.Generation, LastTransitionTime: metav1.Now(),
+				}}
+				obj.Status.InstanceStatus = []workloads.InstanceStatus{
+					{PodName: obj.Name + "-0", TemplateName: cfgutil.ToPointer(""), UpToDate: true},
+					{PodName: obj.Name + "-" + scope + "-0", TemplateName: cfgutil.ToPointer(scope), UpToDate: true,
+						Configs: []workloads.InstanceConfigStatus{{Name: configSpecName, ConfigHash: target.ConfigHash}}},
+				}
+			})()).Should(Succeed())
+
+			Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ComponentParameter) {
+				status := findConfigItemStatus(parameterInstanceStatus(obj, scope).ConfigurationItemStatus, configSpecName)
+				g.Expect(status).ShouldNot(BeNil())
+				g.Expect(status.Phase).Should(Equal(parametersv1alpha1.CFinishedPhase))
+				g.Expect(obj.Spec.Instances[0].Desired.Assignments["max_connections"]).Should(Equal(cfgutil.ToPointer("1300")))
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, viewKey, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
+				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewSyncedPhase), obj.Status.Message)
+				g.Expect(obj.Spec.Content.Text).Should(ContainSubstring("max_connections=1300"))
+			})).Should(Succeed())
+			Consistently(testapps.CheckObj(&testCtx, viewKey, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
+				g.Expect(obj.Status.Submissions).Should(HaveLen(1))
+				g.Expect(obj.Status.Submissions[0].Result.Phase).Should(Equal(parametersv1alpha1.ParameterViewSubmissionProcessingPhase))
+			}), "2s", "50ms").Should(Succeed())
+		})
+
 		It("should rerender config when the component changes", func() {
 			templateObj, clusterObj, compObj, _, _ := mockReconcileResource()
 

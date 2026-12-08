@@ -590,6 +590,16 @@ func resolveSubmissionResult(compParam *parametersv1alpha1.ComponentParameter, t
 
 func updateSubmissionResult(submission *parametersv1alpha1.ParameterViewSubmission,
 	compParam *parametersv1alpha1.ComponentParameter, templateName string, source *parameterViewSource) bool {
+	if source.instanceTemplateName != "" {
+		submitted, err := normalizeManagedParameterInputs(&parametersv1alpha1.ParameterInputs{
+			Assignments: submission.Assignments,
+			Updates:     submission.Updates,
+		})
+		// The named config's status describes the current desired inputs.
+		if err != nil || !desiredParametersContain(parameterViewDesiredInputs(compParam, source.instanceTemplateName), submitted) {
+			return false
+		}
+	}
 	phase, reason, message := resolveSubmissionResult(compParam, templateName, source)
 	changed := false
 	if submission.Result.Phase != phase {

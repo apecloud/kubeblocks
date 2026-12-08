@@ -290,7 +290,8 @@ func (r *ParameterViewReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
 				oldComp := e.ObjectOld.(*appsv1.Component)
 				newComp := e.ObjectNew.(*appsv1.Component)
-				return !reflect.DeepEqual(oldComp.Spec.Instances, newComp.Spec.Instances)
+				return !reflect.DeepEqual(oldComp.Spec.Instances, newComp.Spec.Instances) ||
+					!reflect.DeepEqual(oldComp.Spec.Configs, newComp.Spec.Configs)
 			}})).
 		Complete(r)
 }
@@ -812,6 +813,14 @@ func (r *ParameterViewReconciler) resolveConfigContext(ctx context.Context,
 			}
 			instanceConfigMapName = config.ConfigMap.Name
 			break
+		}
+		if instanceConfigMapName == "" {
+			expected := parameterscore.GetComponentCfgName(compParam.Spec.ClusterName, compParam.Spec.ComponentName, view.Spec.TemplateName)
+			for _, config := range fetchTask.ComponentObj.Spec.Configs {
+				if ptr.Deref(config.Name, "") == view.Spec.TemplateName && config.ConfigMap != nil && config.ConfigMap.Name != expected {
+					return nil, fmt.Errorf("config %q on instance template %q inherits a source outside Parameters", view.Spec.TemplateName, name)
+				}
+			}
 		}
 	}
 	configDescs, paramsDefs, err := parameters.ResolveCmpdParametersDefs(ctx, r.Client, fetchTask.ComponentDefObj)

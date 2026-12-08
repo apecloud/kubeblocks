@@ -2897,7 +2897,17 @@ var _ = Describe("ParameterView Controller", func() {
 			g.Expect(obj.Status.Base).Should(Equal(obj.Status.Latest))
 		})).Should(Succeed())
 
-		By("returning to the shared source while the old ConfigMap is retained for the workload")
+		By("falling back to an external shared source after withdrawing the override")
+		var sharedConfigs []appsv1.ClusterComponentConfig
+		Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(obj *appsv1.Component) {
+			sharedConfigs = obj.Spec.Configs
+			obj.Spec.Configs = []appsv1.ClusterComponentConfig{binding}
+		})()).Should(Succeed())
+		Consistently(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
+			g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewSyncedPhase), obj.Status.Message)
+			g.Expect(obj.Spec.Content.Text).Should(ContainSubstring("max_connections=1200"))
+		})).Should(Succeed())
+
 		Expect(testapps.GetAndChangeObj(&testCtx, client.ObjectKeyFromObject(its), func(obj *workloads.InstanceSet) {
 			obj.Spec.Instances = []workloads.InstanceTemplate{{
 				Name: "canary",
@@ -2915,6 +2925,15 @@ var _ = Describe("ParameterView Controller", func() {
 		})).Should(Succeed())
 		Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(obj *appsv1.Component) {
 			obj.Spec.Instances[0].Configs = nil
+		})()).Should(Succeed())
+		Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
+			g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewInvalidPhase))
+			g.Expect(obj.Status.Message).Should(ContainSubstring("inherits a source outside Parameters"))
+		})).Should(Succeed())
+
+		By("returning to the Parameters-managed shared source while the old ConfigMap is retained for the workload")
+		Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(obj *appsv1.Component) {
+			obj.Spec.Configs = sharedConfigs
 		})()).Should(Succeed())
 		Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
 			g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewSyncedPhase), obj.Status.Message)

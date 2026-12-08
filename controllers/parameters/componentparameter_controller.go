@@ -166,26 +166,31 @@ func (r *ComponentParameterReconciler) reconcile(reqCtx intctrlutil.RequestCtx, 
 	if err != nil {
 		return intctrlutil.RequeueWithError(err, reqCtx.Log, errors.Wrap(err, "failed to create task context").Error())
 	}
+	var sharedErr error
 	if !sharedInputsInvalid {
-		if err := r.runTasks(taskCtx, tasks, fetcherTask); err != nil {
-			return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log,
-				errors.Wrap(err, "failed to run parameters reconcile task").Error())
-		}
+		sharedErr = r.runTasks(taskCtx, tasks, fetcherTask)
 	}
 	if hasInstanceParameters {
-		// A rejected shared edit leaves the last valid config items available to the instance templates.
-		wait, err := r.reconcileInstanceParameters(taskCtx, fetcherTask, sharedInputsInvalid)
+		// Shared failures must not block independent instance updates or withdrawals.
+		wait, err := r.reconcileInstanceParameters(taskCtx, fetcherTask, sharedInputsInvalid || sharedErr != nil)
 		if err != nil {
+			if sharedErr != nil {
+				err = utilerrors.NewAggregate([]error{sharedErr, err})
+			}
 			return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "failed to reconcile instance template parameters")
 		}
-		if wait {
+		if wait && sharedErr == nil {
 			return intctrlutil.RequeueAfter(configReconcileInterval, reqCtx.Log, "waiting for instance template configuration")
 		}
+	}
+	if sharedErr != nil {
+		return intctrlutil.CheckedRequeueWithError(sharedErr, reqCtx.Log,
+			errors.Wrap(sharedErr, "failed to run parameters reconcile task").Error())
 	}
 	return intctrlutil.Reconciled()
 }
 
-func (r *ComponentParameterReconciler) reconcileInstanceParameters(taskCtx *taskContext, resource *Task, sharedInputsInvalid bool) (bool, error) {
+func (r *ComponentParameterReconciler) reconcileInstanceParameters(taskCtx *taskContext, resource *Task, sharedFailed bool) (bool, error) {
 	ctx := taskCtx.ctx
 	compParam := taskCtx.componentParameter
 	original := compParam.DeepCopy()
@@ -198,7 +203,7 @@ func (r *ComponentParameterReconciler) reconcileInstanceParameters(taskCtx *task
 	}
 	// A status entry survives withdrawal or interruption after publishing the scoped ConfigMap.
 	if len(compParam.Status.Instances) != len(original.Status.Instances) {
-		if !sharedInputsInvalid {
+		if !sharedFailed {
 			r.updateCompParamStatus(compParam, nil)
 		}
 		return true, r.Client.Status().Patch(ctx, compParam, client.MergeFrom(original))
@@ -301,7 +306,7 @@ func (r *ComponentParameterReconciler) reconcileInstanceParameters(taskCtx *task
 			return !retained.Has(instanceParameterConfigMapName(compParam, status.Name, config.Name))
 		})
 	}
-	if !sharedInputsInvalid {
+	if !sharedFailed {
 		r.updateCompParamStatus(compParam, nil)
 	}
 	if reflect.DeepEqual(compParam.Status, original.Status) {

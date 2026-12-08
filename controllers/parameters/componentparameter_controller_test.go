@@ -544,12 +544,33 @@ var _ = Describe("ComponentParameter Controller", func() {
 				g.Expect(obj.Status.Message).Should(ContainSubstring("unknown_shared"))
 			})).Should(Succeed())
 
+			By("continuing the withdrawal after a shared template passes validation but fails rendering")
+			badTemplate := testparameters.NewComponentTemplateFactory("bad-shared-template", comp.Namespace).
+				AddConfigFile(testparameters.MysqlConfigFile, "{{ undefinedSharedFunction }}").
+				Create(&testCtx).GetObject()
+			Expect(testapps.GetAndChangeObj(&testCtx, key, func(obj *parametersv1alpha1.ComponentParameter) {
+				obj.Spec.Desired = &parametersv1alpha1.ParameterInputs{
+					Templates: map[string]parametersv1alpha1.ConfigTemplateExtension{
+						configSpecName: {
+							TemplateRef: badTemplate.Name,
+							Namespace:   badTemplate.Namespace,
+							Policy:      parametersv1alpha1.ReplacePolicy,
+						},
+					},
+				}
+			})()).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ComponentParameter) {
+				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.CMergeFailedPhase))
+				g.Expect(obj.Status.Message).Should(ContainSubstring("undefinedSharedFunction"))
+			})).Should(Succeed())
+			Expect(k8sClient.Get(testCtx.Ctx, cmKey, &corev1.ConfigMap{})).Should(Succeed())
+
 			observeMount(nil, false, true)
 			Eventually(testapps.CheckObjExists(&testCtx, cmKey, &corev1.ConfigMap{}, false)).Should(Succeed())
 			Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ComponentParameter) {
 				g.Expect(obj.Status.Instances).Should(BeEmpty())
 				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.CMergeFailedPhase))
-				g.Expect(obj.Status.Message).Should(ContainSubstring("unknown_shared"))
+				g.Expect(obj.Status.Message).Should(ContainSubstring("undefinedSharedFunction"))
 			})).Should(Succeed())
 			Eventually(testapps.CheckObj(&testCtx, viewKey, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
 				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewSyncedPhase))

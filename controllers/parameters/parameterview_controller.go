@@ -197,7 +197,7 @@ func (r *ParameterViewReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	if view.Status.Base.Revision != "" && view.Status.Base.ContentHash != "" {
 		switch {
-		case currentContent == source.content:
+		case currentContent == source.content || hashContent(currentContent) == view.Status.Base.ContentHash:
 			if view.Spec.Content.Text != sourceViewContent {
 				view.Spec.Content.Text = sourceViewContent
 				specChanged = true
@@ -211,19 +211,6 @@ func (r *ParameterViewReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			}
 			return r.markInvalid(reqCtx, view, parameterViewReasonReadOnly, "content updates are not allowed in ReadOnly mode", composeStatusUpdates(updateLatestStatus(source), submissionResultUpdate))
 		case view.Status.Base.ContentHash != source.hash:
-			if hashContent(currentContent) == view.Status.Base.ContentHash {
-				if view.Spec.Content.Text != sourceViewContent {
-					view.Spec.Content.Text = sourceViewContent
-					specChanged = true
-				}
-				if syncBaseRevision(view, source) {
-					statusChanged = true
-				}
-				if err := r.patchView(reqCtx, view, specPatch, statusPatch, specChanged, statusChanged); err != nil {
-					return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "failed to update parameter view")
-				}
-				return r.markReady(reqCtx, view, composeStatusUpdates(updateBaseAndLatestStatus(source), submissionResultUpdate))
-			}
 			equivalent, err := r.equalConfigSemantics(reqCtx.Ctx, compParam, view, currentContent, source.content)
 			if err != nil {
 				return r.markInvalid(reqCtx, view, parameterViewReasonDiffFailed, err.Error(), nil)
@@ -699,16 +686,19 @@ func (r *ParameterViewReconciler) resolveSource(ctx context.Context,
 		return nil, fmt.Errorf("template not found in ComponentParameter: %s", view.Spec.TemplateName)
 	}
 
-	fileFormat, err := r.resolveFileFormat(ctx, compParam, view)
+	cfgCtx, err := r.resolveConfigContext(ctx, compParam, view)
 	if err != nil {
 		return nil, err
+	}
+	if cfgCtx.fileConfig.FileFormatConfig == nil {
+		return nil, fmt.Errorf("file format not found for %s/%s", view.Spec.TemplateName, view.Spec.FileName)
 	}
 
-	running, err := r.parameterViewConfigMap(ctx, compParam, item.Name, view.Spec.InstanceTemplateName)
+	running, err := r.parameterViewConfigMap(ctx, compParam, view, cfgCtx.instanceConfigMapName)
 	if err != nil {
 		return nil, err
 	}
-	content, err := r.resolveContent(ctx, compParam, item, view.Spec.FileName, running)
+	content, err := r.resolveContent(ctx, compParam, item, view.Spec.FileName, running, cfgCtx.instanceConfigMapName == "")
 	if err != nil {
 		return nil, err
 	}
@@ -717,32 +707,30 @@ func (r *ParameterViewReconciler) resolveSource(ctx context.Context,
 		instanceTemplateName: view.Spec.InstanceTemplateName,
 		content:              content,
 		hash:                 hashContent(content),
-		fileFormat:           fileFormat,
+		fileFormat:           cfgCtx.fileConfig.FileFormatConfig.Format,
 		revision:             parameterViewRevision(compParam, running),
 	}, nil
 }
 
 func (r *ParameterViewReconciler) parameterViewConfigMap(ctx context.Context,
-	compParam *parametersv1alpha1.ComponentParameter, config, instance string) (*corev1.ConfigMap, error) {
-	key := client.ObjectKey{Namespace: compParam.Namespace}
-	if instance != "" {
-		key.Name = instanceParameterConfigMapName(compParam, instance, config)
-		scoped := &corev1.ConfigMap{}
-		if err := r.Client.Get(ctx, key, scoped); err == nil {
-			if model.IsOwnerOf(compParam, scoped) && scoped.Labels[constant.KBAppInstanceTemplateLabelKey] == instance &&
-				scoped.Labels[constant.CMConfigurationSpecProviderLabelKey] == config {
-				return scoped, nil
-			}
-		} else if !errors.IsNotFound(err) {
-			return nil, err
+	compParam *parametersv1alpha1.ComponentParameter, view *parametersv1alpha1.ParameterView, instanceConfigMapName string) (*corev1.ConfigMap, error) {
+	name := instanceConfigMapName
+	if name == "" {
+		name = parameterscore.GetComponentCfgName(compParam.Spec.ClusterName, compParam.Spec.ComponentName, view.Spec.TemplateName)
+	}
+	cm := &corev1.ConfigMap{}
+	if err := r.Client.Get(ctx, client.ObjectKey{Namespace: compParam.Namespace, Name: name}, cm); err != nil {
+		if instanceConfigMapName == "" {
+			err = client.IgnoreNotFound(err)
 		}
+		return nil, err
 	}
-	key.Name = parameterscore.GetComponentCfgName(compParam.Spec.ClusterName, compParam.Spec.ComponentName, config)
-	shared := &corev1.ConfigMap{}
-	if err := r.Client.Get(ctx, key, shared); err != nil {
-		return nil, client.IgnoreNotFound(err)
+	if instanceConfigMapName != "" && (!model.IsOwnerOf(compParam, cm) ||
+		cm.Labels[constant.KBAppInstanceTemplateLabelKey] != view.Spec.InstanceTemplateName ||
+		cm.Labels[constant.CMConfigurationSpecProviderLabelKey] != view.Spec.TemplateName) {
+		return nil, fmt.Errorf("config %q on instance template %q uses a source outside Parameters", view.Spec.TemplateName, view.Spec.InstanceTemplateName)
 	}
-	return shared, nil
+	return cm, nil
 }
 
 func parameterViewRevision(compParam *parametersv1alpha1.ComponentParameter, cm *corev1.ConfigMap) string {
@@ -752,23 +740,14 @@ func parameterViewRevision(compParam *parametersv1alpha1.ComponentParameter, cm 
 	return strconv.FormatInt(compParam.Generation, 10)
 }
 
-func (r *ParameterViewReconciler) resolveFileFormat(ctx context.Context,
-	compParam *parametersv1alpha1.ComponentParameter, view *parametersv1alpha1.ParameterView) (parametersv1alpha1.CfgFileFormat, error) {
-	cfgCtx, err := r.resolveConfigContext(ctx, compParam, view)
-	if err != nil {
-		return "", err
-	}
-	if cfgCtx.fileConfig.FileFormatConfig == nil {
-		return "", fmt.Errorf("file format not found for %s/%s", view.Spec.TemplateName, view.Spec.FileName)
-	}
-	return cfgCtx.fileConfig.FileFormatConfig.Format, nil
-}
-
 func (r *ParameterViewReconciler) resolveContent(ctx context.Context, compParam *parametersv1alpha1.ComponentParameter,
-	item *parametersv1alpha1.ConfigTemplateItemDetail, fileName string, running *corev1.ConfigMap) (string, error) {
+	item *parametersv1alpha1.ConfigTemplateItemDetail, fileName string, running *corev1.ConfigMap, allowFallback bool) (string, error) {
 	if running != nil {
 		if content, ok := running.Data[fileName]; ok {
 			return content, nil
+		}
+		if !allowFallback {
+			return "", fmt.Errorf("file not found in ConfigMap %s: %s", running.Name, fileName)
 		}
 	}
 
@@ -811,6 +790,7 @@ func (r *ParameterViewReconciler) resolveConfigContext(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	var instanceConfigMapName string
 	if name := view.Spec.InstanceTemplateName; name != "" {
 		if fetchTask.ClusterObj.Spec.GetComponentByName(compParam.Spec.ComponentName) == nil {
 			return nil, fmt.Errorf("instance template parameters require a component declared in spec.componentSpecs")
@@ -824,10 +804,14 @@ func (r *ParameterViewReconciler) resolveConfigContext(ctx context.Context,
 		}
 		expected := instanceParameterConfigMapName(compParam, name, view.Spec.TemplateName)
 		for _, config := range instances[index].Configs {
-			if ptr.Deref(config.Name, "") == view.Spec.TemplateName &&
-				(config.ConfigMap == nil || config.ConfigMap.Name != expected) {
+			if ptr.Deref(config.Name, "") != view.Spec.TemplateName {
+				continue
+			}
+			if config.ConfigMap == nil || config.ConfigMap.Name != expected {
 				return nil, fmt.Errorf("config %q on instance template %q uses a source outside Parameters", view.Spec.TemplateName, name)
 			}
+			instanceConfigMapName = config.ConfigMap.Name
+			break
 		}
 	}
 	configDescs, paramsDefs, err := parameters.ResolveCmpdParametersDefs(ctx, r.Client, fetchTask.ComponentDefObj)
@@ -841,11 +825,12 @@ func (r *ParameterViewReconciler) resolveConfigContext(ctx context.Context,
 	for _, desc := range configDescs {
 		if desc.TemplateName == view.Spec.TemplateName && desc.Name == view.Spec.FileName {
 			return &parameterViewConfigContext{
-				componentDef: fetchTask.ComponentDefObj,
-				configDescs:  configDescs,
-				paramsDefs:   paramsDefs,
-				templates:    templates,
-				fileConfig:   desc,
+				componentDef:          fetchTask.ComponentDefObj,
+				configDescs:           configDescs,
+				paramsDefs:            paramsDefs,
+				templates:             templates,
+				fileConfig:            desc,
+				instanceConfigMapName: instanceConfigMapName,
 			}, nil
 		}
 	}
@@ -1058,6 +1043,8 @@ type parameterViewConfigContext struct {
 	paramsDefs   []*parametersv1alpha1.ParametersDefinition
 	templates    map[string]*corev1.ConfigMap
 	fileConfig   parametersv1alpha1.ComponentConfigDescription
+
+	instanceConfigMapName string
 }
 
 func (r *ParameterViewReconciler) markReady(reqCtx intctrlutil.RequestCtx, view *parametersv1alpha1.ParameterView,

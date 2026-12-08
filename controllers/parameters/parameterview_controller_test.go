@@ -48,6 +48,7 @@ import (
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	opsv1alpha1 "github.com/apecloud/kubeblocks/apis/operations/v1alpha1"
 	parametersv1alpha1 "github.com/apecloud/kubeblocks/apis/parameters/v1alpha1"
+	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	"github.com/apecloud/kubeblocks/pkg/operations"
@@ -2790,7 +2791,7 @@ var _ = Describe("ParameterView Controller", func() {
 	})
 
 	It("refreshes a named view when only its Component binding changes", func() {
-		_, cluster, comp, _, _ := mockReconcileResource()
+		_, cluster, comp, _, its := mockReconcileResource()
 		clusterKey, compKey := client.ObjectKeyFromObject(cluster), client.ObjectKeyFromObject(comp)
 		instances := []appsv1.InstanceTemplate{{Name: "canary"}}
 		Expect(testapps.GetAndChangeObj(&testCtx, clusterKey, func(obj *appsv1.Cluster) {
@@ -2864,6 +2865,64 @@ var _ = Describe("ParameterView Controller", func() {
 				g.Expect(obj.Spec.Content.Text).Should(ContainSubstring("gtid_mode"))
 			})).Should(Succeed())
 		}
+
+		By("keeping the current source until the rendered override is bound to the Component")
+		Expect(testapps.GetAndChangeObj(&testCtx, cpKey, func(cp *parametersv1alpha1.ComponentParameter) {
+			cp.Spec.Instances = []parametersv1alpha1.InstanceTemplateParameters{{
+				Name: "canary",
+				Desired: &parametersv1alpha1.ParameterInputs{
+					Assignments: map[string]*string{"max_connections": ptr.To("1200")},
+				},
+			}}
+		})()).Should(Succeed())
+		var scoped appsv1.ClusterComponentConfig
+		Eventually(testapps.CheckObj(&testCtx, clusterKey, func(g Gomega, obj *appsv1.Cluster) {
+			configs := obj.Spec.ComponentSpecs[0].Instances[0].Configs
+			g.Expect(configs).Should(HaveLen(1))
+			scoped = configs[0]
+			g.Expect(scoped.ConfigMap).ShouldNot(BeNil())
+		})).Should(Succeed())
+		Consistently(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
+			g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewSyncedPhase), obj.Status.Message)
+			g.Expect(obj.Spec.Content.Text).ShouldNot(ContainSubstring("max_connections=1200"))
+		})).Should(Succeed())
+
+		By("refreshing the unedited ReadOnly view when the Component binds the override")
+		Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(obj *appsv1.Component) {
+			obj.Spec.Instances[0].Configs = []appsv1.ClusterComponentConfig{scoped}
+		})()).Should(Succeed())
+		Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
+			g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewSyncedPhase), obj.Status.Message)
+			g.Expect(obj.Spec.Content.Text).Should(ContainSubstring("max_connections=1200"))
+			g.Expect(obj.Status.Base).Should(Equal(obj.Status.Latest))
+		})).Should(Succeed())
+
+		By("returning to the shared source while the old ConfigMap is retained for the workload")
+		Expect(testapps.GetAndChangeObj(&testCtx, client.ObjectKeyFromObject(its), func(obj *workloads.InstanceSet) {
+			obj.Spec.Instances = []workloads.InstanceTemplate{{
+				Name: "canary",
+				Configs: []workloads.ConfigTemplate{{
+					Name: configSpecName, ConfigHash: scoped.ConfigHash,
+					Volume: &workloads.ConfigVolumeBinding{ConfigMapName: scoped.ConfigMap.Name, VolumeName: configVolumeName},
+				}},
+			}}
+		})()).Should(Succeed())
+		Expect(testapps.GetAndChangeObj(&testCtx, cpKey, func(cp *parametersv1alpha1.ComponentParameter) {
+			cp.Spec.Instances = nil
+		})()).Should(Succeed())
+		Eventually(testapps.CheckObj(&testCtx, clusterKey, func(g Gomega, obj *appsv1.Cluster) {
+			g.Expect(obj.Spec.ComponentSpecs[0].Instances[0].Configs).Should(BeEmpty())
+		})).Should(Succeed())
+		Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(obj *appsv1.Component) {
+			obj.Spec.Instances[0].Configs = nil
+		})()).Should(Succeed())
+		Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
+			g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewSyncedPhase), obj.Status.Message)
+			g.Expect(obj.Spec.Content.Text).ShouldNot(ContainSubstring("max_connections=1200"))
+			g.Expect(obj.Status.Base).Should(Equal(obj.Status.Latest))
+		})).Should(Succeed())
+		cmKey := client.ObjectKey{Namespace: comp.Namespace, Name: scoped.ConfigMap.Name}
+		Expect(k8sClient.Get(testCtx.Ctx, cmKey, &corev1.ConfigMap{})).Should(Succeed())
 	})
 
 	It("refreshes to Synced when runtime config drifts without a draft", func() {

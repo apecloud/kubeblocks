@@ -380,6 +380,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 				obj.Spec.ComponentSpecs[0].Instances = instances
 			})()).Should(Succeed())
 			Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(obj *appsv1.Component) {
+				obj.Labels[constant.KBAppComponentLabelKey] = defaultCompName
 				obj.Spec.Replicas = 2
 				obj.Spec.Instances = instances
 			})()).Should(Succeed())
@@ -418,14 +419,40 @@ var _ = Describe("ComponentParameter Controller", func() {
 					}
 				})()).Should(Succeed())
 			}
+			viewKey := client.ObjectKey{Namespace: comp.Namespace, Name: "canary-submission"}
 			for _, value := range []string{"1000", "1200"} {
-				Expect(testapps.GetAndChangeObj(&testCtx, key, func(obj *parametersv1alpha1.ComponentParameter) {
-					obj.Spec.Instances = []parametersv1alpha1.InstanceTemplateParameters{{
-						Name: scope, Desired: &parametersv1alpha1.ParameterInputs{
-							Assignments: map[string]*string{"max_connections": cfgutil.ToPointer(value)},
+				if value == "1000" {
+					Expect(testapps.GetAndChangeObj(&testCtx, key, func(obj *parametersv1alpha1.ComponentParameter) {
+						obj.Spec.Instances = []parametersv1alpha1.InstanceTemplateParameters{{
+							Name: scope, Desired: &parametersv1alpha1.ParameterInputs{
+								Assignments: map[string]*string{"max_connections": cfgutil.ToPointer(value)},
+							},
+						}}
+					})()).Should(Succeed())
+				} else {
+					view := &parametersv1alpha1.ParameterView{
+						ObjectMeta: metav1.ObjectMeta{
+							Namespace: viewKey.Namespace,
+							Name:      viewKey.Name,
+							Labels:    map[string]string{testCtx.TestObjLabelKey: "true"},
 						},
-					}}
-				})()).Should(Succeed())
+						Spec: parametersv1alpha1.ParameterViewSpec{
+							ParameterRef:         corev1.LocalObjectReference{Name: key.Name},
+							InstanceTemplateName: scope,
+							TemplateName:         configSpecName,
+							FileName:             testparameters.MysqlConfigFile,
+							Mode:                 parametersv1alpha1.ParameterViewReadWriteMode,
+						},
+					}
+					Expect(k8sClient.Create(testCtx.Ctx, view)).Should(Succeed())
+					Eventually(testapps.CheckObj(&testCtx, viewKey, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
+						g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewSyncedPhase))
+						g.Expect(obj.Spec.Content.Text).Should(ContainSubstring("max_connections=1000"))
+					})).Should(Succeed())
+					Expect(testapps.GetAndChangeObj(&testCtx, viewKey, func(obj *parametersv1alpha1.ParameterView) {
+						obj.Spec.Content.Text = strings.Replace(obj.Spec.Content.Text, "max_connections=1000", "max_connections="+value, 1)
+					})()).Should(Succeed())
+				}
 				var target appsv1.ClusterComponentConfig
 				var hash string
 				Eventually(testapps.CheckObj(&testCtx, cmKey, func(g Gomega, cm *corev1.ConfigMap) {
@@ -461,6 +488,14 @@ var _ = Describe("ComponentParameter Controller", func() {
 					g.Expect(status.Phase).Should(Equal(parametersv1alpha1.CFinishedPhase))
 				})).Should(Succeed())
 			}
+
+			var applied parametersv1alpha1.ParameterViewSubmission
+			Eventually(testapps.CheckObj(&testCtx, viewKey, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
+				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewSyncedPhase))
+				g.Expect(obj.Status.Submissions).Should(HaveLen(1))
+				g.Expect(obj.Status.Submissions[0].Result.Phase).Should(Equal(parametersv1alpha1.ParameterViewSubmissionSucceededPhase))
+				applied = obj.Status.Submissions[0]
+			})).Should(Succeed())
 
 			Expect(testapps.GetAndChangeObj(&testCtx, key, func(obj *parametersv1alpha1.ComponentParameter) {
 				obj.Spec.Instances[0].Desired.Assignments["unknown_parameter"] = cfgutil.ToPointer("1")
@@ -515,6 +550,11 @@ var _ = Describe("ComponentParameter Controller", func() {
 				g.Expect(obj.Status.Instances).Should(BeEmpty())
 				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.CMergeFailedPhase))
 				g.Expect(obj.Status.Message).Should(ContainSubstring("unknown_shared"))
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, viewKey, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
+				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewSyncedPhase))
+				g.Expect(obj.Spec.Content.Text).Should(Equal(sharedData))
+				g.Expect(obj.Status.Submissions).Should(Equal([]parametersv1alpha1.ParameterViewSubmission{applied}))
 			})).Should(Succeed())
 		})
 

@@ -464,7 +464,7 @@ func updateSubmissionAndResultStatus(compParam *parametersv1alpha1.ComponentPara
 	source *parameterViewSource, content string, parameters map[string]*string) func(*parametersv1alpha1.ParameterViewStatus) {
 	return func(status *parametersv1alpha1.ParameterViewStatus) {
 		updateSubmissionStatus(source.revision, content, parameters)(status)
-		syncSubmissionResultsStatus(status, compParam, source, templateName)
+		updateSubmissionResult(&status.Submissions[0], compParam, templateName, source)
 	}
 }
 
@@ -538,8 +538,11 @@ func syncSubmissionResultsStatus(status *parametersv1alpha1.ParameterViewStatus,
 		return false
 	}
 	submission := &status.Submissions[0]
-	phase, reason, message := resolveSubmissionResult(compParam, templateName, source)
-	return updateSubmissionResult(submission, phase, reason, message)
+	// A successful named submission records an applied edit. A later reconcile may observe another config or no override.
+	if source.instanceTemplateName != "" && submission.Result.Phase == parametersv1alpha1.ParameterViewSubmissionSucceededPhase {
+		return false
+	}
+	return updateSubmissionResult(submission, compParam, templateName, source)
 }
 
 func resolveSubmissionResult(compParam *parametersv1alpha1.ComponentParameter, templateName string,
@@ -586,10 +589,8 @@ func resolveSubmissionResult(compParam *parametersv1alpha1.ComponentParameter, t
 }
 
 func updateSubmissionResult(submission *parametersv1alpha1.ParameterViewSubmission,
-	phase parametersv1alpha1.ParameterViewSubmissionPhase, reason, message string) bool {
-	if submission == nil {
-		return false
-	}
+	compParam *parametersv1alpha1.ComponentParameter, templateName string, source *parameterViewSource) bool {
+	phase, reason, message := resolveSubmissionResult(compParam, templateName, source)
 	changed := false
 	if submission.Result.Phase != phase {
 		submission.Result.Phase = phase

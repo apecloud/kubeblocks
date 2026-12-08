@@ -22,6 +22,7 @@ package parameters
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -35,11 +36,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apiunstructured "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	opsv1alpha1 "github.com/apecloud/kubeblocks/apis/operations/v1alpha1"
@@ -47,6 +50,7 @@ import (
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	opscontroller "github.com/apecloud/kubeblocks/controllers/operations"
 	"github.com/apecloud/kubeblocks/pkg/constant"
+	"github.com/apecloud/kubeblocks/pkg/controller/model"
 	"github.com/apecloud/kubeblocks/pkg/parameters"
 	"github.com/apecloud/kubeblocks/pkg/parameters/core"
 	"github.com/apecloud/kubeblocks/pkg/parameters/unstructured"
@@ -71,6 +75,189 @@ func TestComponentParameterPhaseIncludesNewInstanceTemplate(t *testing.T) {
 	(&ComponentParameterReconciler{}).updateCompParamStatus(compParam, nil)
 	if compParam.Status.Phase != parametersv1alpha1.CRunningPhase {
 		t.Fatalf("expected Running before canary config is applied, got %s", compParam.Status.Phase)
+	}
+}
+
+func TestInstanceParameterConfigWithdrawalWaitsForReferences(t *testing.T) {
+	model.AddScheme(parametersv1alpha1.AddToScheme)
+	for _, deleting := range []bool{false, true} {
+		t.Run(map[bool]string{false: "withdraw override", true: "delete ComponentParameter"}[deleting], func(t *testing.T) {
+			ctx := context.Background()
+			compParam := &parametersv1alpha1.ComponentParameter{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "db-mysql", UID: "parameter-uid", Finalizers: []string{constant.ConfigFinalizerName}},
+				Spec:       parametersv1alpha1.ComponentParameterSpec{ClusterName: "db", ComponentName: "mysql"},
+				Status: parametersv1alpha1.ComponentParameterStatus{
+					Instances: []parametersv1alpha1.InstanceTemplateParameterStatus{{Name: "canary"}},
+				},
+			}
+			if deleting {
+				compParam.Spec.Instances = []parametersv1alpha1.InstanceTemplateParameters{{Name: "canary"}}
+			}
+			cmName := instanceParameterConfigMapName(compParam, "canary", "settings")
+			binding := appsv1.ClusterComponentConfig{
+				Name: cfgutil.ToPointer("settings"),
+				ClusterComponentConfigSource: appsv1.ClusterComponentConfigSource{
+					ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: cmName}},
+				},
+			}
+			cluster := &appsv1.Cluster{
+				ObjectMeta: metav1.ObjectMeta{Namespace: compParam.Namespace, Name: compParam.Spec.ClusterName},
+				Spec: appsv1.ClusterSpec{ComponentSpecs: []appsv1.ClusterComponentSpec{{
+					Name:      compParam.Spec.ComponentName,
+					Instances: []appsv1.InstanceTemplate{{Name: "canary", Configs: []appsv1.ClusterComponentConfig{binding}}},
+				}}},
+			}
+			comp := &appsv1.Component{
+				ObjectMeta: metav1.ObjectMeta{Namespace: compParam.Namespace, Name: compParam.Name},
+				Spec:       appsv1.ComponentSpec{Instances: []appsv1.InstanceTemplate{{Name: "canary"}}},
+			}
+			its := &workloads.InstanceSet{ObjectMeta: metav1.ObjectMeta{Namespace: comp.Namespace, Name: comp.Name, Generation: 2}}
+			its.Spec.Instances = []workloads.InstanceTemplate{{Name: "canary"}}
+			its.Status.Conditions = []metav1.Condition{{Type: string(workloads.InstanceReady), ObservedGeneration: its.Generation}}
+			its.Status.InstanceStatus = []workloads.InstanceStatus{{
+				TemplateName: cfgutil.ToPointer("canary"), DesiredState: workloads.InstanceDesiredStateActive,
+				CurrentState: workloads.InstanceCurrentStatePresent, UpToDate: true,
+			}}
+			labels := constant.GetCompLabels(compParam.Spec.ClusterName, compParam.Spec.ComponentName)
+			labels[constant.KBAppInstanceTemplateLabelKey] = "canary"
+			labels[constant.CMConfigurationSpecProviderLabelKey] = "settings"
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+				Namespace: compParam.Namespace, Name: cmName,
+				Labels: labels,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: parametersv1alpha1.GroupVersion.String(), Kind: "ComponentParameter", Name: compParam.Name, UID: compParam.UID,
+				}},
+				Finalizers: []string{constant.ConfigFinalizerName},
+			}}
+			scheme := runtime.NewScheme()
+			for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, appsv1.AddToScheme, workloads.AddToScheme, parametersv1alpha1.AddToScheme} {
+				if err := add(scheme); err != nil {
+					t.Fatal(err)
+				}
+			}
+			conflict := true
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(compParam, its).
+				WithObjects(compParam, cluster, comp, its, cm).WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if _, updatingCluster := obj.(*appsv1.Cluster); updatingCluster && conflict {
+						conflict = false
+						return apierrors.NewConflict(schema.GroupResource{Group: appsv1.GroupVersion.Group, Resource: "clusters"}, obj.GetName(), fmt.Errorf("concurrent Cluster update"))
+					}
+					return cli.Update(ctx, obj, opts...)
+				},
+			}).Build()
+			if deleting {
+				if err := cli.Delete(ctx, compParam); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			r := &ComponentParameterReconciler{Client: cli}
+			var reconcile func() (bool, error)
+			if deleting {
+				reconcile = func() (bool, error) {
+					result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(compParam)})
+					return result.Requeue || result.RequeueAfter > 0, err
+				}
+			} else {
+				reconcile = func() (bool, error) {
+					for _, obj := range []client.Object{compParam, cluster, comp} {
+						if err := cli.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+							return false, err
+						}
+					}
+					resource := &Task{ResourceFetcher: parameters.ResourceFetcher[Task]{ClusterObj: cluster, ComponentObj: comp}}
+					return r.reconcileInstanceParameters(&taskContext{ctx: ctx, componentParameter: compParam}, resource, false)
+				}
+			}
+			checkRetained := func() {
+				t.Helper()
+				if err := cli.Get(ctx, client.ObjectKeyFromObject(cm), cm); err != nil {
+					t.Fatalf("scoped ConfigMap was released early: %v", err)
+				}
+				if len(cm.Finalizers) == 0 {
+					t.Fatal("ConfigMap finalizer was cleared before consumers released it")
+				}
+				if err := cli.Get(ctx, client.ObjectKeyFromObject(compParam), compParam); err != nil {
+					t.Fatalf("ComponentParameter was deleted before its configuration: %v", err)
+				}
+			}
+			waitForRelease := func() {
+				t.Helper()
+				if pending, err := reconcile(); !pending || err != nil {
+					t.Fatalf("expected cleanup to wait: pending=%t, err=%v", pending, err)
+				}
+				checkRetained()
+			}
+
+			if pending, err := reconcile(); conflict || (!pending && !apierrors.IsConflict(err)) {
+				t.Fatalf("expected retry after an injected Cluster conflict: pending=%t, err=%v", pending, err)
+			}
+			checkRetained()
+			if err := cli.Get(ctx, client.ObjectKeyFromObject(cluster), cluster); err != nil {
+				t.Fatal(err)
+			}
+			if len(cluster.Spec.ComponentSpecs[0].Instances[0].Configs) != 1 {
+				t.Fatal("a failed update changed the persisted Cluster binding")
+			}
+
+			// Apps can still consume the old binding while the Cluster update is pending.
+			comp.Spec.Instances[0].Configs = []appsv1.ClusterComponentConfig{binding}
+			if err := cli.Update(ctx, comp); err != nil {
+				t.Fatal(err)
+			}
+			waitForRelease()
+			if err := cli.Get(ctx, client.ObjectKeyFromObject(cluster), cluster); err != nil {
+				t.Fatal(err)
+			}
+			if len(cluster.Spec.ComponentSpecs[0].Instances[0].Configs) != 0 {
+				t.Fatal("the committed Cluster still references the withdrawn ConfigMap")
+			}
+			waitForRelease()
+
+			its.Spec.Instances[0].Configs = []workloads.ConfigTemplate{{Name: "settings", Volume: &workloads.ConfigVolumeBinding{ConfigMapName: cmName}}}
+			if err := cli.Update(ctx, its); err != nil {
+				t.Fatal(err)
+			}
+			comp.Spec.Instances[0].Configs = nil
+			if err := cli.Update(ctx, comp); err != nil {
+				t.Fatal(err)
+			}
+			waitForRelease()
+
+			its.Spec.Instances[0].Configs = nil
+			its.Generation++
+			if err := cli.Update(ctx, its); err != nil {
+				t.Fatal(err)
+			}
+			waitForRelease()
+
+			its.Status.Conditions[0].ObservedGeneration = its.Generation
+			its.Status.InstanceStatus[0].UpToDate = false
+			its.Status.InstanceStatus[0].CurrentRevision = "old"
+			its.Status.InstanceStatus[0].UpdateRevision = "new"
+			if err := cli.Status().Update(ctx, its); err != nil {
+				t.Fatal(err)
+			}
+			waitForRelease()
+
+			its.Status.InstanceStatus[0].UpToDate = true
+			its.Status.InstanceStatus[0].CurrentRevision = "new"
+			if err := cli.Status().Update(ctx, its); err != nil {
+				t.Fatal(err)
+			}
+			if pending, err := reconcile(); pending || err != nil {
+				t.Fatalf("expected cleanup to finish: pending=%t, err=%v", pending, err)
+			}
+			if err := cli.Get(ctx, client.ObjectKeyFromObject(cm), cm); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected scoped ConfigMap to be deleted after release, got %v", err)
+			}
+			if deleting {
+				if err := cli.Get(ctx, client.ObjectKeyFromObject(compParam), compParam); !apierrors.IsNotFound(err) {
+					t.Fatalf("expected ComponentParameter to be deleted after release, got %v", err)
+				}
+			}
+		})
 	}
 }
 

@@ -2789,6 +2789,83 @@ var _ = Describe("ParameterView Controller", func() {
 		})).Should(Succeed())
 	})
 
+	It("refreshes a named view when only its Component binding changes", func() {
+		_, cluster, comp, _, _ := mockReconcileResource()
+		clusterKey, compKey := client.ObjectKeyFromObject(cluster), client.ObjectKeyFromObject(comp)
+		instances := []appsv1.InstanceTemplate{{Name: "canary"}}
+		Expect(testapps.GetAndChangeObj(&testCtx, clusterKey, func(obj *appsv1.Cluster) {
+			obj.Spec.ComponentSpecs[0].Instances = instances
+		})()).Should(Succeed())
+		Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(obj *appsv1.Component) {
+			obj.Labels[constant.KBAppComponentLabelKey] = defaultCompName
+			obj.Spec.Instances = instances
+		})()).Should(Succeed())
+		cpKey := client.ObjectKey{Namespace: comp.Namespace, Name: parameterscore.GenerateComponentConfigurationName(clusterName, defaultCompName)}
+		Eventually(testapps.CheckObj(&testCtx, cpKey, func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
+			g.Expect(cp.Status.Phase).Should(Equal(parametersv1alpha1.CFinishedPhase))
+		})).Should(Succeed())
+		// Freeze the shared CM at its last valid data so the Component edit has no incidental CM event.
+		Expect(testapps.GetAndChangeObj(&testCtx, cpKey, func(cp *parametersv1alpha1.ComponentParameter) {
+			cp.Spec.Desired = &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{"unknown_shared": ptr.To("bad")}}
+		})()).Should(Succeed())
+		Eventually(testapps.CheckObj(&testCtx, cpKey, func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
+			g.Expect(cp.Status.Phase).Should(Equal(parametersv1alpha1.CMergeFailedPhase))
+		})).Should(Succeed())
+
+		labels := constant.GetCompLabels(clusterName, defaultCompName)
+		labels[testCtx.TestObjLabelKey] = "true"
+		external := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: comp.Namespace, Name: "already-exists", Labels: labels},
+			Data: map[string]string{testparameters.MysqlConfigFile: "max_connections=1200\n"}}
+		Expect(k8sClient.Create(testCtx.Ctx, external)).Should(Succeed())
+		view := &parametersv1alpha1.ParameterView{ObjectMeta: metav1.ObjectMeta{Name: "canary-source-switch", Namespace: comp.Namespace,
+			Labels: map[string]string{testCtx.TestObjLabelKey: "true"}},
+			Spec: parametersv1alpha1.ParameterViewSpec{ParameterRef: corev1.LocalObjectReference{Name: cpKey.Name},
+				TemplateName: configSpecName, InstanceTemplateName: "canary", FileName: testparameters.MysqlConfigFile, Mode: parametersv1alpha1.ParameterViewReadOnlyMode}}
+		Expect(k8sClient.Create(testCtx.Ctx, view)).Should(Succeed())
+		key := client.ObjectKeyFromObject(view)
+		Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
+			g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewSyncedPhase))
+		})).Should(Succeed())
+		binding := appsv1.ClusterComponentConfig{Name: ptr.To(configSpecName), ExternalManaged: ptr.To(true),
+			ClusterComponentConfigSource: appsv1.ClusterComponentConfigSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: external.Name}}}}
+		Expect(testapps.GetAndChangeObj(&testCtx, clusterKey, func(obj *appsv1.Cluster) {
+			obj.Spec.ComponentSpecs[0].Instances[0].Configs = []appsv1.ClusterComponentConfig{binding}
+		})()).Should(Succeed())
+		Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(obj *appsv1.Component) {
+			obj.Spec.Instances[0].Configs = []appsv1.ClusterComponentConfig{binding}
+		})()).Should(Succeed())
+		Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
+			g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewInvalidPhase))
+			g.Expect(obj.Status.Message).Should(ContainSubstring("source outside Parameters"))
+		})).Should(Succeed())
+		initiallyInvalid := &parametersv1alpha1.ParameterView{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "canary-external-source",
+				Namespace: comp.Namespace,
+				Labels:    map[string]string{testCtx.TestObjLabelKey: "true"},
+			},
+			Spec: view.Spec,
+		}
+		Expect(k8sClient.Create(testCtx.Ctx, initiallyInvalid)).Should(Succeed())
+		invalidKey := client.ObjectKeyFromObject(initiallyInvalid)
+		Eventually(testapps.CheckObj(&testCtx, invalidKey, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
+			g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewInvalidPhase))
+			g.Expect(obj.Status.Message).Should(ContainSubstring("source outside Parameters"))
+		})).Should(Succeed())
+		Expect(testapps.GetAndChangeObj(&testCtx, clusterKey, func(obj *appsv1.Cluster) {
+			obj.Spec.ComponentSpecs[0].Instances[0].Configs = nil
+		})()).Should(Succeed())
+		Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(obj *appsv1.Component) {
+			obj.Spec.Instances[0].Configs = nil
+		})()).Should(Succeed())
+		for _, viewKey := range []client.ObjectKey{key, invalidKey} {
+			Eventually(testapps.CheckObj(&testCtx, viewKey, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
+				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.ParameterViewSyncedPhase), obj.Status.Message)
+				g.Expect(obj.Spec.Content.Text).Should(ContainSubstring("gtid_mode"))
+			})).Should(Succeed())
+		}
+	})
+
 	It("refreshes to Synced when runtime config drifts without a draft", func() {
 		_, _, comp, _, _ := mockReconcileResource()
 

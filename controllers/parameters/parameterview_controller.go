@@ -35,9 +35,12 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
@@ -114,8 +117,15 @@ func (r *ParameterViewReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			fmt.Sprintf("referenced ComponentParameter not found: %s", view.Spec.ParameterRef.Name), nil)
 	}
 
+	specPatch := client.MergeFrom(view.DeepCopy())
 	source, err := r.resolveSource(reqCtx.Ctx, compParam, view)
 	if err != nil {
+		// A named view must be discoverable by the Component watch even when its source is unavailable.
+		if view.Spec.InstanceTemplateName != "" && setParameterViewLabels(view, compParam) {
+			if err := r.Patch(reqCtx.Ctx, view, specPatch); err != nil {
+				return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "failed to label parameter view")
+			}
+		}
 		return r.markInvalidForSourceError(reqCtx, view, err)
 	}
 
@@ -126,13 +136,9 @@ func (r *ParameterViewReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			fmt.Sprintf("content type %q is not supported", view.Spec.Content.Type), nil)
 	}
 
-	specChanged := false
-	specPatch := client.MergeFrom(view.DeepCopy())
+	specChanged := setParameterViewLabels(view, compParam)
 	statusPatch := client.MergeFrom(view.DeepCopy())
 	statusChanged := false
-	if setParameterViewLabels(view, compParam) {
-		specChanged = true
-	}
 	if view.Spec.Content.Type == "" {
 		view.Spec.Content.Type = parametersv1alpha1.PlainTextParameterViewContentType
 		specChanged = true
@@ -293,6 +299,12 @@ func (r *ParameterViewReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&parametersv1alpha1.ParameterView{}).
 		Watches(&parametersv1alpha1.ComponentParameter{}, handler.EnqueueRequestsFromMapFunc(r.enqueueByComponentParameter)).
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.enqueueByConfigMap)).
+		Watches(&appsv1.Component{}, handler.EnqueueRequestsFromMapFunc(r.enqueueByComponent),
+			builder.WithPredicates(predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+				oldComp := e.ObjectOld.(*appsv1.Component)
+				newComp := e.ObjectNew.(*appsv1.Component)
+				return !reflect.DeepEqual(oldComp.Spec.Instances, newComp.Spec.Instances)
+			}})).
 		Complete(r)
 }
 
@@ -301,7 +313,7 @@ func (r *ParameterViewReconciler) enqueueByComponentParameter(_ context.Context,
 	if !ok {
 		return nil
 	}
-	return r.listParameterViewRequests(context.Background(), compParam.Namespace, client.MatchingLabels(
+	return r.listParameterViewRequests(context.Background(), compParam.Namespace, false, client.MatchingLabels(
 		buildParameterViewLabels(compParam.Spec.ClusterName, compParam.Spec.ComponentName, compParam.Name, ""),
 	))
 }
@@ -317,12 +329,27 @@ func (r *ParameterViewReconciler) enqueueByConfigMap(ctx context.Context, object
 	if clusterName == "" || componentName == "" || templateName == "" {
 		return nil
 	}
-	return r.listParameterViewRequests(ctx, configMap.Namespace, client.MatchingLabels(
+	return r.listParameterViewRequests(ctx, configMap.Namespace, false, client.MatchingLabels(
 		buildParameterViewLabels(clusterName, componentName, "", templateName),
 	))
 }
 
-func (r *ParameterViewReconciler) listParameterViewRequests(ctx context.Context, namespace string, opts ...client.ListOption) []reconcile.Request {
+func (r *ParameterViewReconciler) enqueueByComponent(ctx context.Context, object client.Object) []reconcile.Request {
+	comp, ok := object.(*appsv1.Component)
+	if !ok {
+		return nil
+	}
+	clusterName := comp.Labels[constant.AppInstanceLabelKey]
+	componentName := comp.Labels[constant.KBAppComponentLabelKey]
+	if clusterName == "" || componentName == "" {
+		return nil
+	}
+	return r.listParameterViewRequests(ctx, comp.Namespace, true, client.MatchingLabels(
+		buildParameterViewLabels(clusterName, componentName, "", ""),
+	))
+}
+
+func (r *ParameterViewReconciler) listParameterViewRequests(ctx context.Context, namespace string, namedOnly bool, opts ...client.ListOption) []reconcile.Request {
 	viewList := &parametersv1alpha1.ParameterViewList{}
 	listOpts := append([]client.ListOption{client.InNamespace(namespace)}, opts...)
 	if err := r.Client.List(ctx, viewList, listOpts...); err != nil {
@@ -330,6 +357,9 @@ func (r *ParameterViewReconciler) listParameterViewRequests(ctx context.Context,
 	}
 	requests := make([]reconcile.Request, 0, len(viewList.Items))
 	for i := range viewList.Items {
+		if namedOnly && viewList.Items[i].Spec.InstanceTemplateName == "" {
+			continue
+		}
 		requests = append(requests, reconcile.Request{
 			NamespacedName: client.ObjectKeyFromObject(&viewList.Items[i]),
 		})

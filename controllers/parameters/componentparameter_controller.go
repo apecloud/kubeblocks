@@ -210,21 +210,10 @@ func (r *ComponentParameterReconciler) reconcileInstanceParameters(taskCtx *task
 		client.HasLabels{constant.KBAppInstanceTemplateLabelKey, constant.CMConfigurationSpecProviderLabelKey}); err != nil {
 		return false, err
 	}
-	owned := map[string]*corev1.ConfigMap{}
-	for i := range cms.Items {
-		cm := &cms.Items[i]
-		if model.IsOwnerOf(compParam, cm) {
-			owned[cm.Name] = cm
-		}
-	}
-
-	its := &workloads.InstanceSet{}
-	key := client.ObjectKey{Namespace: compParam.Namespace, Name: constant.GenerateWorkloadNamePattern(compParam.Spec.ClusterName, compParam.Spec.ComponentName)}
-	if err := r.Get(ctx, key, its); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return false, err
-		}
-		its = nil
+	owned := ownedInstanceParameterConfigMaps(compParam, cms.Items)
+	its, err := r.getParameterWorkload(ctx, compParam)
+	if err != nil {
+		return false, err
 	}
 
 	cluster := resource.ClusterObj.DeepCopy()
@@ -273,56 +262,36 @@ func (r *ComponentParameterReconciler) reconcileInstanceParameters(taskCtx *task
 		}
 	}
 
+	obsolete := make(map[string]*corev1.ConfigMap)
 	for name, cm := range owned {
-		if retained.Has(name) {
-			continue
+		if !retained.Has(name) {
+			obsolete[name] = cm
 		}
+	}
+	pending, err := r.withdrawInstanceParameterConfigs(ctx, compParam, resource.ClusterObj, cluster, resource.ComponentObj.Spec.Instances, its, obsolete)
+	if err != nil {
+		return false, err
+	}
+	for name := range pending {
+		cm := obsolete[name]
 		scope := cm.Labels[constant.KBAppInstanceTemplateLabelKey]
 		config := cm.Labels[constant.CMConfigurationSpecProviderLabelKey]
-		if componentSpec != nil {
-			for i := range componentSpec.Instances {
-				instance := &componentSpec.Instances[i]
-				if instance.Name == scope {
-					instance.Configs = slices.DeleteFunc(instance.Configs, func(cfg appsv1.ClusterComponentConfig) bool {
-						return ptr.Deref(cfg.Name, "") == config && cfg.ConfigMap != nil && cfg.ConfigMap.Name == name
-					})
-					break
-				}
+		if status := parameterInstanceStatus(compParam, scope); status != nil {
+			if !requested.Has(scope) {
+				meta.RemoveStatusCondition(&status.Conditions, "Valid")
+			}
+			if item := findConfigItemStatus(status.ConfigurationItemStatus, config); item != nil {
+				item.Phase, item.Message, item.ReconcileDetail = parametersv1alpha1.CRunningPhase, nil, nil
+			} else {
+				status.ConfigurationItemStatus = append(status.ConfigurationItemStatus, parametersv1alpha1.ConfigTemplateItemDetailStatus{
+					Name: config, Phase: parametersv1alpha1.CRunningPhase,
+				})
 			}
 		}
-		instances := resource.ComponentObj.Spec.Instances
-		targetExists := slices.ContainsFunc(instances, func(instance appsv1.InstanceTemplate) bool { return instance.Name == scope })
-		if componentReferencesParameterConfig(instances, scope, name) || instanceConfigInUse(its, scope, name, targetExists) {
-			wait = true
-			if status := parameterInstanceStatus(compParam, scope); status != nil {
-				if !requested.Has(scope) {
-					meta.RemoveStatusCondition(&status.Conditions, "Valid")
-				}
-				if item := findConfigItemStatus(status.ConfigurationItemStatus, config); item != nil {
-					item.Phase, item.Message, item.ReconcileDetail = parametersv1alpha1.CRunningPhase, nil, nil
-				} else {
-					status.ConfigurationItemStatus = append(status.ConfigurationItemStatus, parametersv1alpha1.ConfigTemplateItemDetailStatus{
-						Name: config, Phase: parametersv1alpha1.CRunningPhase,
-					})
-				}
-			}
-			requested.Insert(scope)
-			retained.Insert(name)
-			continue
-		}
-		if err := removeConfigRelatedFinalizer(ctx, r.Client, []corev1.ConfigMap{*cm}); err != nil {
-			return false, err
-		}
-		if err := client.IgnoreNotFound(r.Delete(ctx, cm)); err != nil {
-			return false, err
-		}
+		requested.Insert(scope)
+		retained.Insert(name)
 	}
-	if !reflect.DeepEqual(cluster.Spec, resource.ClusterObj.Spec) {
-		if err := r.Update(ctx, cluster); err != nil {
-			return false, err
-		}
-		wait = true
-	}
+	wait = wait || len(pending) > 0
 	compParam.Status.Instances = slices.DeleteFunc(compParam.Status.Instances, func(status parametersv1alpha1.InstanceTemplateParameterStatus) bool {
 		return !requested.Has(status.Name)
 	})
@@ -339,6 +308,72 @@ func (r *ComponentParameterReconciler) reconcileInstanceParameters(taskCtx *task
 		return wait, nil
 	}
 	return wait, r.Client.Status().Patch(ctx, compParam, client.MergeFrom(original))
+}
+
+func ownedInstanceParameterConfigMaps(compParam *parametersv1alpha1.ComponentParameter, cms []corev1.ConfigMap) map[string]*corev1.ConfigMap {
+	owned := make(map[string]*corev1.ConfigMap)
+	for i := range cms {
+		cm := &cms[i]
+		if cm.Labels[constant.KBAppInstanceTemplateLabelKey] != "" &&
+			cm.Labels[constant.CMConfigurationSpecProviderLabelKey] != "" && model.IsOwnerOf(compParam, cm) {
+			owned[cm.Name] = cm
+		}
+	}
+	return owned
+}
+
+func (r *ComponentParameterReconciler) getParameterWorkload(ctx context.Context, compParam *parametersv1alpha1.ComponentParameter) (*workloads.InstanceSet, error) {
+	its := &workloads.InstanceSet{}
+	key := client.ObjectKey{
+		Namespace: compParam.Namespace,
+		Name:      constant.GenerateWorkloadNamePattern(compParam.Spec.ClusterName, compParam.Spec.ComponentName),
+	}
+	if err := r.Get(ctx, key, its); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	return its, nil
+}
+
+func (r *ComponentParameterReconciler) withdrawInstanceParameterConfigs(ctx context.Context, compParam *parametersv1alpha1.ComponentParameter,
+	current, desired *appsv1.Cluster, instances []appsv1.InstanceTemplate, its *workloads.InstanceSet,
+	obsolete map[string]*corev1.ConfigMap) (sets.Set[string], error) {
+	if spec := desired.Spec.GetComponentByName(compParam.Spec.ComponentName); spec != nil {
+		for i := range spec.Instances {
+			instance := &spec.Instances[i]
+			instance.Configs = slices.DeleteFunc(instance.Configs, func(config appsv1.ClusterComponentConfig) bool {
+				if config.ConfigMap == nil {
+					return false
+				}
+				cm := obsolete[config.ConfigMap.Name]
+				return cm != nil && cm.Labels[constant.KBAppInstanceTemplateLabelKey] == instance.Name &&
+					cm.Labels[constant.CMConfigurationSpecProviderLabelKey] == ptr.Deref(config.Name, "")
+			})
+		}
+	}
+	if !reflect.DeepEqual(current.Spec, desired.Spec) {
+		if err := r.Update(ctx, desired); err != nil {
+			return nil, err
+		}
+		// Check downstream references after the Cluster bindings have been committed.
+		return sets.KeySet(obsolete), nil
+	}
+
+	pending := sets.New[string]()
+	for name, cm := range obsolete {
+		scope := cm.Labels[constant.KBAppInstanceTemplateLabelKey]
+		targetExists := slices.ContainsFunc(instances, func(instance appsv1.InstanceTemplate) bool { return instance.Name == scope })
+		if componentReferencesParameterConfig(instances, scope, name) || instanceConfigInUse(its, scope, name, targetExists) {
+			pending.Insert(name)
+			continue
+		}
+		if err := client.IgnoreNotFound(removeConfigRelatedFinalizer(ctx, r.Client, []corev1.ConfigMap{*cm})); err != nil {
+			return nil, err
+		}
+		if err := client.IgnoreNotFound(r.Delete(ctx, cm)); err != nil {
+			return nil, err
+		}
+	}
+	return pending, nil
 }
 
 func componentReferencesParameterConfig(instances []appsv1.InstanceTemplate, scope, name string) bool {
@@ -524,6 +559,33 @@ func (r *ComponentParameterReconciler) deletionHandler(reqCtx intctrlutil.Reques
 		}
 		if err := r.Client.List(reqCtx.Ctx, cms, listOpts...); err != nil {
 			return &reconcile.Result{}, err
+		}
+		if obsolete := ownedInstanceParameterConfigMaps(compParam, cms.Items); len(obsolete) > 0 {
+			cluster := &appsv1.Cluster{}
+			clusterKey := client.ObjectKey{Namespace: compParam.Namespace, Name: compParam.Spec.ClusterName}
+			if err := client.IgnoreNotFound(r.Get(reqCtx.Ctx, clusterKey, cluster)); err != nil {
+				return &reconcile.Result{}, err
+			}
+			comp := &appsv1.Component{}
+			compKey := client.ObjectKey{
+				Namespace: compParam.Namespace,
+				Name:      constant.GenerateClusterComponentName(compParam.Spec.ClusterName, compParam.Spec.ComponentName),
+			}
+			if err := client.IgnoreNotFound(r.Get(reqCtx.Ctx, compKey, comp)); err != nil {
+				return &reconcile.Result{}, err
+			}
+			its, err := r.getParameterWorkload(reqCtx.Ctx, compParam)
+			if err != nil {
+				return &reconcile.Result{}, err
+			}
+			pending, err := r.withdrawInstanceParameterConfigs(reqCtx.Ctx, compParam, cluster, cluster.DeepCopy(), comp.Spec.Instances, its, obsolete)
+			if err != nil {
+				return &reconcile.Result{}, err
+			}
+			if len(pending) > 0 {
+				return &ctrl.Result{RequeueAfter: configReconcileInterval}, nil
+			}
+			cms.Items = slices.DeleteFunc(cms.Items, func(cm corev1.ConfigMap) bool { return obsolete[cm.Name] != nil })
 		}
 		if err := removeConfigRelatedFinalizer(reqCtx.Ctx, r.Client, cms.Items); err != nil {
 			return &reconcile.Result{}, err

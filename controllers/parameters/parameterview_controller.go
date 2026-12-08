@@ -197,7 +197,7 @@ func (r *ParameterViewReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	if view.Status.Base.Revision != "" && view.Status.Base.ContentHash != "" {
 		switch {
-		case currentContent == source.content || hashContent(currentContent) == view.Status.Base.ContentHash:
+		case currentContent == source.content:
 			if view.Spec.Content.Text != sourceViewContent {
 				view.Spec.Content.Text = sourceViewContent
 				specChanged = true
@@ -211,6 +211,19 @@ func (r *ParameterViewReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			}
 			return r.markInvalid(reqCtx, view, parameterViewReasonReadOnly, "content updates are not allowed in ReadOnly mode", composeStatusUpdates(updateLatestStatus(source), submissionResultUpdate))
 		case view.Status.Base.ContentHash != source.hash:
+			if hashContent(currentContent) == view.Status.Base.ContentHash {
+				if view.Spec.Content.Text != sourceViewContent {
+					view.Spec.Content.Text = sourceViewContent
+					specChanged = true
+				}
+				if syncBaseRevision(view, source) {
+					statusChanged = true
+				}
+				if err := r.patchView(reqCtx, view, specPatch, statusPatch, specChanged, statusChanged); err != nil {
+					return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "failed to update parameter view")
+				}
+				return r.markReady(reqCtx, view, composeStatusUpdates(updateBaseAndLatestStatus(source), submissionResultUpdate))
+			}
 			equivalent, err := r.equalConfigSemantics(reqCtx.Ctx, compParam, view, currentContent, source.content)
 			if err != nil {
 				return r.markInvalid(reqCtx, view, parameterViewReasonDiffFailed, err.Error(), nil)

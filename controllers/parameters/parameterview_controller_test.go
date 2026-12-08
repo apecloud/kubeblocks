@@ -2821,7 +2821,7 @@ var _ = Describe("ParameterView Controller", func() {
 		view := &parametersv1alpha1.ParameterView{ObjectMeta: metav1.ObjectMeta{Name: "canary-source-switch", Namespace: comp.Namespace,
 			Labels: map[string]string{testCtx.TestObjLabelKey: "true"}},
 			Spec: parametersv1alpha1.ParameterViewSpec{ParameterRef: corev1.LocalObjectReference{Name: cpKey.Name},
-				TemplateName: configSpecName, InstanceTemplateName: "canary", FileName: testparameters.MysqlConfigFile, Mode: parametersv1alpha1.ParameterViewReadOnlyMode}}
+				TemplateName: configSpecName, InstanceTemplateName: "canary", FileName: testparameters.MysqlConfigFile, Mode: parametersv1alpha1.ParameterViewReadWriteMode}}
 		Expect(k8sClient.Create(testCtx.Ctx, view)).Should(Succeed())
 		key := client.ObjectKeyFromObject(view)
 		Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ParameterView) {
@@ -2887,7 +2887,7 @@ var _ = Describe("ParameterView Controller", func() {
 			g.Expect(obj.Spec.Content.Text).ShouldNot(ContainSubstring("max_connections=1200"))
 		})).Should(Succeed())
 
-		By("refreshing the unedited ReadOnly view when the Component binds the override")
+		By("refreshing the view when the Component binds the override")
 		Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(obj *appsv1.Component) {
 			obj.Spec.Instances[0].Configs = []appsv1.ClusterComponentConfig{scoped}
 		})()).Should(Succeed())

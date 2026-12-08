@@ -734,6 +734,61 @@ func TestParameterViewDesiredSetReplacesStaleUpdates(t *testing.T) {
 	}
 }
 
+func TestNamedParameterViewRejectsConfigOutsideParameters(t *testing.T) {
+	const instanceName = "canary"
+	view := &parametersv1alpha1.ParameterView{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: parameterViewName, Namespace: parameterViewNamespace, Generation: 1,
+		},
+		Spec: parametersv1alpha1.ParameterViewSpec{
+			ParameterRef: corev1.LocalObjectReference{Name: componentParameterName},
+			TemplateName: templateName, FileName: fileName, InstanceTemplateName: instanceName,
+			Mode: parametersv1alpha1.ParameterViewReadOnlyMode,
+		},
+	}
+	instances := []appsv1.InstanceTemplate{{
+		Name: instanceName,
+		Configs: []appsv1.ClusterComponentConfig{{
+			Name: ptr.To(templateName), ExternalManaged: ptr.To(true),
+			ClusterComponentConfigSource: appsv1.ClusterComponentConfigSource{
+				ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "custom-canary"}},
+			},
+		}},
+	}}
+	objects := newParameterViewTestObjects("max_connections=1000\n", view)
+	for _, object := range objects {
+		switch obj := object.(type) {
+		case *appsv1.Cluster:
+			obj.Spec.ComponentSpecs = []appsv1.ClusterComponentSpec{{Name: pvComponentName, Instances: instances}}
+		case *appsv1.Component:
+			obj.Spec.Instances = instances
+		case *appsv1.ComponentDefinition:
+			obj.Spec.Configs[0].VolumeName = "config"
+		}
+	}
+	objects = append(objects, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "custom-canary",
+			Namespace: parameterViewNamespace,
+			Labels:    constant.GetCompLabels(pvClusterName, pvComponentName),
+		},
+		Data: map[string]string{fileName: "max_connections=1200\n"},
+	})
+	reconciler, cli := newParameterViewTestReconciler(t, objects...)
+	ctx := context.Background()
+	key := client.ObjectKeyFromObject(view)
+	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Get(ctx, key, view); err != nil {
+		t.Fatal(err)
+	}
+	if view.Status.Phase != parametersv1alpha1.ParameterViewInvalidPhase || view.Spec.Content.Text != "" ||
+		!strings.Contains(view.Status.Message, "source outside Parameters") {
+		t.Fatalf("expected rejection of the custom source, got %s with %q: %s", view.Status.Phase, view.Spec.Content.Text, view.Status.Message)
+	}
+}
+
 func TestParameterViewUpdatesOnlyTheSelectedInstanceTemplate(t *testing.T) {
 	cp := &parametersv1alpha1.ComponentParameter{
 		ObjectMeta: metav1.ObjectMeta{Name: componentParameterName, Namespace: parameterViewNamespace},

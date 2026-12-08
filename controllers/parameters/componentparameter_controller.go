@@ -22,16 +22,21 @@ package parameters
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"slices"
 	"strconv"
 
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -42,6 +47,7 @@ import (
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	parametersv1alpha1 "github.com/apecloud/kubeblocks/apis/parameters/v1alpha1"
+	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
@@ -139,16 +145,20 @@ func (r *ComponentParameterReconciler) reconcile(reqCtx intctrlutil.RequestCtx, 
 		return intctrlutil.Reconciled()
 	}
 
-	specUpdated, handled, err := r.reconcileParameterValues(reqCtx, compParam, fetcherTask)
+	specUpdated, sharedInputsInvalid, err := r.reconcileParameterValues(reqCtx, compParam, fetcherTask)
 	if err != nil {
 		return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, errors.Wrap(err, "failed to reconcile parameter values").Error())
 	}
-	if handled || specUpdated {
+	if specUpdated {
 		return intctrlutil.Reconciled()
 	}
 
+	hasInstanceParameters := len(compParam.Spec.Instances) > 0 || len(compParam.Status.Instances) > 0
+	if sharedInputsInvalid && !hasInstanceParameters {
+		return intctrlutil.Reconciled()
+	}
 	tasks := generateReconcileTasks(reqCtx, compParam, fetcherTask.ComponentObj.Generation)
-	if len(tasks) == 0 && len(compParam.Spec.Instances) == 0 && len(compParam.Status.Instances) == 0 {
+	if len(tasks) == 0 && !hasInstanceParameters {
 		reqCtx.Log.Info("nothing to reconcile")
 		return intctrlutil.Reconciled()
 	}
@@ -156,12 +166,15 @@ func (r *ComponentParameterReconciler) reconcile(reqCtx intctrlutil.RequestCtx, 
 	if err != nil {
 		return intctrlutil.RequeueWithError(err, reqCtx.Log, errors.Wrap(err, "failed to create task context").Error())
 	}
-	if err := r.runTasks(taskCtx, tasks, fetcherTask); err != nil {
-		return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log,
-			errors.Wrap(err, "failed to run parameters reconcile task").Error())
+	if !sharedInputsInvalid {
+		if err := r.runTasks(taskCtx, tasks, fetcherTask); err != nil {
+			return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log,
+				errors.Wrap(err, "failed to run parameters reconcile task").Error())
+		}
 	}
-	if len(compParam.Spec.Instances) > 0 || len(compParam.Status.Instances) > 0 {
-		wait, err := r.reconcileInstanceParameters(taskCtx, fetcherTask)
+	if hasInstanceParameters {
+		// A rejected shared edit leaves the last valid config items available to the instance templates.
+		wait, err := r.reconcileInstanceParameters(taskCtx, fetcherTask, sharedInputsInvalid)
 		if err != nil {
 			return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "failed to reconcile instance template parameters")
 		}
@@ -170,6 +183,201 @@ func (r *ComponentParameterReconciler) reconcile(reqCtx intctrlutil.RequestCtx, 
 		}
 	}
 	return intctrlutil.Reconciled()
+}
+
+func (r *ComponentParameterReconciler) reconcileInstanceParameters(taskCtx *taskContext, resource *Task, sharedInputsInvalid bool) (bool, error) {
+	ctx := taskCtx.ctx
+	compParam := taskCtx.componentParameter
+	original := compParam.DeepCopy()
+	for _, instance := range compParam.Spec.Instances {
+		if parameterInstanceStatus(compParam, instance.Name) == nil {
+			compParam.Status.Instances = append(compParam.Status.Instances, parametersv1alpha1.InstanceTemplateParameterStatus{
+				Name: instance.Name,
+			})
+		}
+	}
+	// A status entry survives withdrawal or interruption after publishing the scoped ConfigMap.
+	if len(compParam.Status.Instances) != len(original.Status.Instances) {
+		if !sharedInputsInvalid {
+			r.updateCompParamStatus(compParam, nil)
+		}
+		return true, r.Client.Status().Patch(ctx, compParam, client.MergeFrom(original))
+	}
+
+	cms := &corev1.ConfigMapList{}
+	if err := r.List(ctx, cms, client.InNamespace(compParam.Namespace),
+		client.MatchingLabels(constant.GetCompLabels(compParam.Spec.ClusterName, compParam.Spec.ComponentName)),
+		client.HasLabels{constant.KBAppInstanceTemplateLabelKey, constant.CMConfigurationSpecProviderLabelKey}); err != nil {
+		return false, err
+	}
+	owned := map[string]*corev1.ConfigMap{}
+	for i := range cms.Items {
+		cm := &cms.Items[i]
+		if model.IsOwnerOf(compParam, cm) {
+			owned[cm.Name] = cm
+		}
+	}
+
+	its := &workloads.InstanceSet{}
+	key := client.ObjectKey{Namespace: compParam.Namespace, Name: constant.GenerateWorkloadNamePattern(compParam.Spec.ClusterName, compParam.Spec.ComponentName)}
+	if err := r.Get(ctx, key, its); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return false, err
+		}
+		its = nil
+	}
+
+	cluster := resource.ClusterObj.DeepCopy()
+	componentSpec := cluster.Spec.GetComponentByName(compParam.Spec.ComponentName)
+	retained, requested := sets.New[string](), sets.New[string]()
+	wait := false
+	for _, override := range compParam.Spec.Instances {
+		requested.Insert(override.Name)
+		status := parameterInstanceStatus(compParam, override.Name)
+		if componentSpec == nil {
+			setInstanceParameterValidity(status, compParam.Generation, metav1.ConditionFalse, "InvalidTarget",
+				"instance template parameters require a component declared in spec.componentSpecs")
+			continue
+		}
+		index := slices.IndexFunc(componentSpec.Instances, func(instance appsv1.InstanceTemplate) bool { return instance.Name == override.Name })
+		if index == -1 {
+			setInstanceParameterValidity(status, compParam.Generation, metav1.ConditionFalse, "InvalidTarget",
+				fmt.Sprintf("instance template %q is not defined for this component", override.Name))
+			continue
+		}
+		instance := &componentSpec.Instances[index]
+		items, scopedCtx, err := instanceParameterItems(taskCtx, resource, instance, override.Desired)
+		if err != nil {
+			if apierrors.IsNotFound(err) || apierrors.IsTimeout(err) {
+				setInstanceParameterValidity(status, compParam.Generation, metav1.ConditionUnknown, "DependencyNotReady", err.Error())
+				wait = true
+			} else {
+				setInstanceParameterValidity(status, compParam.Generation, metav1.ConditionFalse, "InvalidInput", err.Error())
+			}
+			for name, cm := range owned {
+				if cm.Labels[constant.KBAppInstanceTemplateLabelKey] == override.Name {
+					retained.Insert(name)
+				}
+			}
+			continue
+		}
+
+		setInstanceParameterValidity(status, compParam.Generation, metav1.ConditionTrue, "ValidInputs", "")
+		for _, item := range items {
+			retained.Insert(instanceParameterConfigMapName(compParam, instance.Name, item.Name))
+			itemStatus := reconcileInstanceParameterConfig(scopedCtx, resource, its, instance, item, owned, status.ConfigurationItemStatus)
+			upsertInstanceParameterConfigStatus(status, itemStatus)
+			if !parameters.IsFailedPhase(itemStatus.Phase) && !parameters.IsParameterFinished(itemStatus.Phase) {
+				wait = true
+			}
+		}
+	}
+
+	for name, cm := range owned {
+		if retained.Has(name) {
+			continue
+		}
+		scope := cm.Labels[constant.KBAppInstanceTemplateLabelKey]
+		config := cm.Labels[constant.CMConfigurationSpecProviderLabelKey]
+		if componentSpec != nil {
+			for i := range componentSpec.Instances {
+				instance := &componentSpec.Instances[i]
+				if instance.Name == scope {
+					instance.Configs = slices.DeleteFunc(instance.Configs, func(cfg appsv1.ClusterComponentConfig) bool {
+						return ptr.Deref(cfg.Name, "") == config && cfg.ConfigMap != nil && cfg.ConfigMap.Name == name
+					})
+					break
+				}
+			}
+		}
+		instances := resource.ComponentObj.Spec.Instances
+		targetExists := slices.ContainsFunc(instances, func(instance appsv1.InstanceTemplate) bool { return instance.Name == scope })
+		if componentReferencesParameterConfig(instances, scope, name) || instanceConfigInUse(its, scope, name, targetExists) {
+			wait = true
+			if status := parameterInstanceStatus(compParam, scope); status != nil {
+				if !requested.Has(scope) {
+					meta.RemoveStatusCondition(&status.Conditions, "Valid")
+				}
+				if item := findConfigItemStatus(status.ConfigurationItemStatus, config); item != nil {
+					item.Phase, item.Message, item.ReconcileDetail = parametersv1alpha1.CRunningPhase, nil, nil
+				} else {
+					status.ConfigurationItemStatus = append(status.ConfigurationItemStatus, parametersv1alpha1.ConfigTemplateItemDetailStatus{
+						Name: config, Phase: parametersv1alpha1.CRunningPhase,
+					})
+				}
+			}
+			requested.Insert(scope)
+			retained.Insert(name)
+			continue
+		}
+		if err := removeConfigRelatedFinalizer(ctx, r.Client, []corev1.ConfigMap{*cm}); err != nil {
+			return false, err
+		}
+		if err := client.IgnoreNotFound(r.Delete(ctx, cm)); err != nil {
+			return false, err
+		}
+	}
+	if !reflect.DeepEqual(cluster.Spec, resource.ClusterObj.Spec) {
+		if err := r.Update(ctx, cluster); err != nil {
+			return false, err
+		}
+		wait = true
+	}
+	compParam.Status.Instances = slices.DeleteFunc(compParam.Status.Instances, func(status parametersv1alpha1.InstanceTemplateParameterStatus) bool {
+		return !requested.Has(status.Name)
+	})
+	for i := range compParam.Status.Instances {
+		status := &compParam.Status.Instances[i]
+		status.ConfigurationItemStatus = slices.DeleteFunc(status.ConfigurationItemStatus, func(config parametersv1alpha1.ConfigTemplateItemDetailStatus) bool {
+			return !retained.Has(instanceParameterConfigMapName(compParam, status.Name, config.Name))
+		})
+	}
+	if !sharedInputsInvalid {
+		r.updateCompParamStatus(compParam, nil)
+	}
+	if reflect.DeepEqual(compParam.Status, original.Status) {
+		return wait, nil
+	}
+	return wait, r.Client.Status().Patch(ctx, compParam, client.MergeFrom(original))
+}
+
+func componentReferencesParameterConfig(instances []appsv1.InstanceTemplate, scope, name string) bool {
+	for _, instance := range instances {
+		if instance.Name == scope {
+			return slices.ContainsFunc(instance.Configs, func(config appsv1.ClusterComponentConfig) bool {
+				return config.ConfigMap != nil && config.ConfigMap.Name == name
+			})
+		}
+	}
+	return false
+}
+
+func instanceConfigInUse(its *workloads.InstanceSet, instanceName, configMapName string, targetExists bool) bool {
+	if its == nil {
+		return false
+	}
+	for _, instance := range its.Spec.Instances {
+		for _, config := range instance.Configs {
+			if config.Volume != nil && config.Volume.ConfigMapName == configMapName {
+				return true
+			}
+		}
+	}
+	if !targetExists && !its.Spec.FlatInstanceOrdinal {
+		return false
+	}
+	condition := meta.FindStatusCondition(its.Status.Conditions, string(workloads.InstanceReady))
+	if condition == nil || condition.ObservedGeneration != its.Generation {
+		return true
+	}
+	for _, instance := range its.Status.InstanceStatus {
+		if instance.EffectiveDesiredState() == workloads.InstanceDesiredStateActive &&
+			(its.Spec.FlatInstanceOrdinal || instance.TemplateName == nil || *instance.TemplateName == instanceName) &&
+			!instance.UpToDate && (instance.CurrentRevision == "" || instance.CurrentRevision != instance.UpdateRevision) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *ComponentParameterReconciler) reconcileConfigItemDetails(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter, fetchTask *Task) (bool, error) {
@@ -182,7 +390,7 @@ func (r *ComponentParameterReconciler) reconcileParameterValues(reqCtx intctrlut
 	}
 	patched, err := reconcileParameterValuesIntoSpec(reqCtx.Ctx, r.Client, compParam, fetchTask)
 	if err == nil {
-		return patched, patched, nil
+		return patched, false, nil
 	}
 	if statusErr := r.failWithParameterValues(reqCtx, compParam, err); statusErr != nil {
 		return false, false, statusErr
@@ -232,7 +440,7 @@ func (r *ComponentParameterReconciler) runTasks(taskCtx *taskContext, tasks []Ta
 		}
 	}
 
-	r.updateCompParamStatus(&compParameter.Status, errs, compParameter.Generation)
+	r.updateCompParamStatus(compParameter, errs)
 	if err := r.Client.Status().Patch(taskCtx.ctx, compParameter, patch); err != nil {
 		errs = append(errs, err)
 	}
@@ -242,7 +450,8 @@ func (r *ComponentParameterReconciler) runTasks(taskCtx *taskContext, tasks []Ta
 	return utilerrors.NewAggregate(errs)
 }
 
-func (r *ComponentParameterReconciler) updateCompParamStatus(status *parametersv1alpha1.ComponentParameterStatus, errs []error, generation int64) {
+func (r *ComponentParameterReconciler) updateCompParamStatus(compParam *parametersv1alpha1.ComponentParameter, errs []error) {
+	status, generation := &compParam.Status, compParam.Generation
 	status.ObservedGeneration = generation
 	status.Message = ""
 	status.Phase = parameters.AggregateConfigPhase(status.ConfigurationItemStatus)
@@ -251,6 +460,12 @@ func (r *ComponentParameterReconciler) updateCompParamStatus(status *parametersv
 	}
 	if parameters.IsFailedPhase(status.Phase) {
 		return
+	}
+	for _, instance := range compParam.Spec.Instances {
+		if parameterInstanceStatus(compParam, instance.Name) == nil {
+			status.Phase = parametersv1alpha1.CRunningPhase
+			break
+		}
 	}
 	for _, instance := range status.Instances {
 		valid := meta.FindStatusCondition(instance.Conditions, "Valid")
@@ -271,6 +486,33 @@ func (r *ComponentParameterReconciler) updateCompParamStatus(status *parametersv
 			status.Phase = parametersv1alpha1.CRunningPhase
 		}
 	}
+}
+
+func parameterInstanceStatus(compParam *parametersv1alpha1.ComponentParameter, name string) *parametersv1alpha1.InstanceTemplateParameterStatus {
+	index := slices.IndexFunc(compParam.Status.Instances, func(item parametersv1alpha1.InstanceTemplateParameterStatus) bool {
+		return item.Name == name
+	})
+	if index == -1 {
+		return nil
+	}
+	return &compParam.Status.Instances[index]
+}
+
+func setInstanceParameterValidity(status *parametersv1alpha1.InstanceTemplateParameterStatus, generation int64,
+	valid metav1.ConditionStatus, reason, message string) {
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type: "Valid", Status: valid, ObservedGeneration: generation, Reason: reason, Message: message,
+	})
+}
+
+func upsertInstanceParameterConfigStatus(status *parametersv1alpha1.InstanceTemplateParameterStatus,
+	config parametersv1alpha1.ConfigTemplateItemDetailStatus) {
+	existing := findConfigItemStatus(status.ConfigurationItemStatus, config.Name)
+	if existing == nil {
+		status.ConfigurationItemStatus = append(status.ConfigurationItemStatus, config)
+		return
+	}
+	*existing = config
 }
 
 func (r *ComponentParameterReconciler) deletionHandler(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter) func() (*ctrl.Result, error) {

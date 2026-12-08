@@ -55,6 +55,25 @@ import (
 	testparameters "github.com/apecloud/kubeblocks/pkg/testutil/parameters"
 )
 
+func TestComponentParameterPhaseIncludesNewInstanceTemplate(t *testing.T) {
+	compParam := &parametersv1alpha1.ComponentParameter{
+		ObjectMeta: metav1.ObjectMeta{Generation: 2},
+		Spec: parametersv1alpha1.ComponentParameterSpec{
+			Instances: []parametersv1alpha1.InstanceTemplateParameters{{Name: "canary"}},
+		},
+		Status: parametersv1alpha1.ComponentParameterStatus{
+			Phase: parametersv1alpha1.CFinishedPhase,
+			ConfigurationItemStatus: []parametersv1alpha1.ConfigTemplateItemDetailStatus{{
+				Name: "settings", Phase: parametersv1alpha1.CFinishedPhase,
+			}},
+		},
+	}
+	(&ComponentParameterReconciler{}).updateCompParamStatus(compParam, nil)
+	if compParam.Status.Phase != parametersv1alpha1.CRunningPhase {
+		t.Fatalf("expected Running before canary config is applied, got %s", compParam.Status.Phase)
+	}
+}
+
 var _ = Describe("ComponentParameter Controller", func() {
 	BeforeEach(cleanEnv)
 
@@ -238,10 +257,24 @@ var _ = Describe("ComponentParameter Controller", func() {
 				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.CRunningPhase))
 			})).Should(Succeed())
 			Consistently(testapps.CheckObjExists(&testCtx, cmKey, &corev1.ConfigMap{}, true)).Should(Succeed())
+
+			By("rejecting a shared edit while the named config is being withdrawn")
+			Expect(testapps.GetAndChangeObj(&testCtx, key, func(obj *parametersv1alpha1.ComponentParameter) {
+				obj.Spec.Desired = &parametersv1alpha1.ParameterInputs{
+					Assignments: map[string]*string{"unknown_shared": cfgutil.ToPointer("1")},
+				}
+			})()).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ComponentParameter) {
+				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.CMergeFailedPhase))
+				g.Expect(obj.Status.Message).Should(ContainSubstring("unknown_shared"))
+			})).Should(Succeed())
+
 			observeMount(nil, false, true)
 			Eventually(testapps.CheckObjExists(&testCtx, cmKey, &corev1.ConfigMap{}, false)).Should(Succeed())
 			Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, obj *parametersv1alpha1.ComponentParameter) {
 				g.Expect(obj.Status.Instances).Should(BeEmpty())
+				g.Expect(obj.Status.Phase).Should(Equal(parametersv1alpha1.CMergeFailedPhase))
+				g.Expect(obj.Status.Message).Should(ContainSubstring("unknown_shared"))
 			})).Should(Succeed())
 		})
 

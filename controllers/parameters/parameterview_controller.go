@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -780,14 +781,23 @@ func (r *ParameterViewReconciler) resolveConfigContext(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	if view.Spec.InstanceTemplateName != "" {
+	if name := view.Spec.InstanceTemplateName; name != "" {
 		if fetchTask.ClusterObj.Spec.GetComponentByName(compParam.Spec.ComponentName) == nil {
 			return nil, fmt.Errorf("instance template parameters require a component declared in spec.componentSpecs")
 		}
-		if !slices.ContainsFunc(fetchTask.ComponentObj.Spec.Instances, func(instance appsv1.InstanceTemplate) bool {
-			return instance.Name == view.Spec.InstanceTemplateName
-		}) {
-			return nil, fmt.Errorf("instance template %q is not defined for this component", view.Spec.InstanceTemplateName)
+		instances := fetchTask.ComponentObj.Spec.Instances
+		index := slices.IndexFunc(instances, func(instance appsv1.InstanceTemplate) bool {
+			return instance.Name == name
+		})
+		if index == -1 {
+			return nil, fmt.Errorf("instance template %q is not defined for this component", name)
+		}
+		expected := instanceParameterConfigMapName(compParam, name, view.Spec.TemplateName)
+		for _, config := range instances[index].Configs {
+			if ptr.Deref(config.Name, "") == view.Spec.TemplateName &&
+				(config.ConfigMap == nil || config.ConfigMap.Name != expected) {
+				return nil, fmt.Errorf("config %q on instance template %q uses a source outside Parameters", view.Spec.TemplateName, name)
+			}
 		}
 	}
 	configDescs, paramsDefs, err := parameters.ResolveCmpdParametersDefs(ctx, r.Client, fetchTask.ComponentDefObj)

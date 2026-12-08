@@ -33,6 +33,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apiunstructured "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -312,6 +313,58 @@ var _ = Describe("ComponentParameter Controller", func() {
 				g.Expect(status).ShouldNot(BeNil())
 				g.Expect(status.UpdateRevision).Should(Equal(strconv.FormatInt(cfg.Generation, 10)))
 				g.Expect(status.Phase).Should(BeEquivalentTo(parametersv1alpha1.CFinishedPhase))
+			})).Should(Succeed())
+		})
+
+		It("renders parameters using the instance template resources", func() {
+			_, cluster, comp, _, _ := mockReconcileResource(func(cm *corev1.ConfigMap, _ *appsv1.ComponentDefinition) {
+				Eventually(testapps.GetAndChangeObj(&testCtx, client.ObjectKeyFromObject(cm), func(obj *corev1.ConfigMap) {
+					obj.Data[testparameters.MysqlConfigFile] = strings.NewReplacer(
+						"server-id=1", "server-id={{ getContainerMemory (index $.podSpec.containers 0) }}",
+						"log-bin=master-bin", "log-bin=master-bin-{{ $.component.resources.limits.memory }}",
+						"innodb-buffer-pool-size=512M", "innodb-buffer-pool-size={{ getContainerRequestMemory (index $.podSpec.containers 0) }}",
+					).Replace(obj.Data[testparameters.MysqlConfigFile])
+				})).Should(Succeed())
+			})
+			sharedResources := corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("512Mi")},
+				Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
+			}
+			namedResources := corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2Gi")}}
+			instances := []appsv1.InstanceTemplate{{Name: "canary", Resources: &namedResources}}
+			Expect(testapps.GetAndChangeObj(&testCtx, client.ObjectKeyFromObject(cluster), func(obj *appsv1.Cluster) {
+				obj.Spec.ComponentSpecs[0].Replicas = 2
+				obj.Spec.ComponentSpecs[0].Resources = sharedResources
+				obj.Spec.ComponentSpecs[0].Instances = instances
+			})()).Should(Succeed())
+			Expect(testapps.GetAndChangeObj(&testCtx, client.ObjectKeyFromObject(comp), func(obj *appsv1.Component) {
+				obj.Spec.Replicas = 2
+				obj.Spec.Resources = sharedResources
+				obj.Spec.Instances = instances
+			})()).Should(Succeed())
+			sharedKey := client.ObjectKey{Namespace: comp.Namespace, Name: core.GetComponentCfgName(clusterName, defaultCompName, configSpecName)}
+			Eventually(testapps.CheckObj(&testCtx, sharedKey, func(g Gomega, cm *corev1.ConfigMap) {
+				content := cm.Data[testparameters.MysqlConfigFile]
+				g.Expect(content).Should(ContainSubstring("server-id=1073741824"))
+				g.Expect(content).Should(ContainSubstring("log-bin=master-bin-1Gi"))
+				g.Expect(content).Should(ContainSubstring("innodb-buffer-pool-size=536870912"))
+			})).Should(Succeed())
+			cpKey := client.ObjectKey{Namespace: comp.Namespace, Name: core.GenerateComponentConfigurationName(clusterName, defaultCompName)}
+			cp := &parametersv1alpha1.ComponentParameter{}
+			Expect(k8sClient.Get(testCtx.Ctx, cpKey, cp)).Should(Succeed())
+			Expect(testapps.GetAndChangeObj(&testCtx, cpKey, func(obj *parametersv1alpha1.ComponentParameter) {
+				obj.Spec.Instances = []parametersv1alpha1.InstanceTemplateParameters{{
+					Name:    "canary",
+					Desired: &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{"max_connections": cfgutil.ToPointer("1200")}},
+				}}
+			})()).Should(Succeed())
+			key := client.ObjectKey{Namespace: comp.Namespace, Name: instanceParameterConfigMapName(cp, "canary", configSpecName)}
+			Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, cm *corev1.ConfigMap) {
+				content := cm.Data[testparameters.MysqlConfigFile]
+				g.Expect(content).Should(ContainSubstring("max_connections=1200"))
+				g.Expect(content).Should(ContainSubstring("server-id=2147483648"))
+				g.Expect(content).Should(ContainSubstring("log-bin=master-bin-2Gi"))
+				g.Expect(content).Should(ContainSubstring("innodb-buffer-pool-size=536870912"))
 			})).Should(Succeed())
 		})
 

@@ -227,20 +227,42 @@ func instanceParameterItems(taskCtx *taskContext, resource *Task, instance *apps
 	scopedCtx := *taskCtx
 	if instance.Resources != nil || len(instance.VolumeClaimTemplates) > 0 ||
 		(instance.ServiceVersion != "" && instance.ServiceVersion != taskCtx.component.ServiceVersion) {
+		synthesizedComp := *taskCtx.component
+		if instance.Resources != nil && len(synthesizedComp.PodSpec.Containers) > 0 {
+			synthesizedComp.PodSpec = synthesizedComp.PodSpec.DeepCopy()
+			resources := &synthesizedComp.PodSpec.Containers[0].Resources
+			mergeInstanceResources(resources, instance.Resources)
+			synthesizedComp.Resources = *resources
+		}
 		vars := slices.Concat(resource.ComponentDefObj.Spec.Vars, taskCtx.component.SidecarVars)
 		if len(vars) > 0 {
 			instanceVars, err := component.ResolveInstanceTemplateVars(taskCtx.ctx, resource.Client, taskCtx.component, vars, instance)
 			if err != nil {
 				return nil, nil, err
 			}
-			scopedComp := *taskCtx.component
-			scopedComp.TemplateVars = make(map[string]string, len(taskCtx.component.TemplateVars)+len(instanceVars))
-			maps.Copy(scopedComp.TemplateVars, taskCtx.component.TemplateVars)
-			maps.Copy(scopedComp.TemplateVars, instanceVars)
-			scopedCtx.component = &scopedComp
+			synthesizedComp.TemplateVars = make(map[string]string, len(taskCtx.component.TemplateVars)+len(instanceVars))
+			maps.Copy(synthesizedComp.TemplateVars, taskCtx.component.TemplateVars)
+			maps.Copy(synthesizedComp.TemplateVars, instanceVars)
 		}
+		scopedCtx.component = &synthesizedComp
 	}
 	return items, &scopedCtx, nil
+}
+
+func mergeInstanceResources(resources, overrides *corev1.ResourceRequirements) {
+	// The workload applies CPU and memory overrides to the first container.
+	merge := func(dst *corev1.ResourceList, src corev1.ResourceList) {
+		for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+			if quantity, ok := src[name]; ok {
+				if *dst == nil {
+					*dst = make(corev1.ResourceList)
+				}
+				(*dst)[name] = quantity.DeepCopy()
+			}
+		}
+	}
+	merge(&resources.Requests, overrides.Requests)
+	merge(&resources.Limits, overrides.Limits)
 }
 
 func classifyManagedParameterInputs(inputs *parametersv1alpha1.ParameterInputs,

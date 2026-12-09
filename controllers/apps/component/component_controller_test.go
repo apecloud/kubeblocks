@@ -2655,6 +2655,65 @@ var _ = Describe("Component Controller", func() {
 			testReconfigureAction(defaultCompName, compDefObj.Name, fileTemplate)
 		})
 
+		It("keeps the default action registered across external configuration updates", func() {
+			action := testapps.NewLifecycleAction("reload-file")
+			actionName := "reconfigure-cmpd-" + fileTemplate
+			Expect(testapps.GetAndChangeObj(&testCtx, client.ObjectKeyFromObject(compDefObj), func(def *kbappsv1.ComponentDefinition) {
+				def.Spec.Configs[0].ExternalManaged = ptr.To(true)
+				def.Spec.Configs[0].Reconfigure = action
+			})()).Should(Succeed())
+
+			configMap := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+				Name:      clusterKey.Name + "-external-config",
+				Namespace: clusterKey.Namespace,
+				Labels:    constant.GetCompLabels(clusterKey.Name, defaultCompName),
+			}}
+			Expect(testCtx.CreateObj(testCtx.Ctx, configMap)).Should(Succeed())
+			createCompObj(defaultCompName, compDefObj.Name, func(f *testapps.MockComponentFactory) {
+				f.SetConfigs([]kbappsv1.ClusterComponentConfig{{
+					Name: ptr.To(fileTemplate),
+					ClusterComponentConfigSource: kbappsv1.ClusterComponentConfigSource{
+						ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: configMap.Name}},
+					},
+				}})
+			})
+
+			initial := &workloads.InstanceSet{}
+			Expect(testCtx.Cli.Get(testCtx.Ctx, compKey, initial)).Should(Succeed())
+			checkRegistration := func(g Gomega, its *workloads.InstanceSet) {
+				_, agent := intctrlutil.GetContainerByName(its.Spec.Template.Spec.Containers, kbagent.ContainerName)
+				g.Expect(agent).NotTo(BeNil())
+				g.Expect(agent.Env).To(ContainElement(And(
+					HaveField("Name", "KB_AGENT_ACTION"),
+					HaveField("Value", ContainSubstring(fmt.Sprintf(`"name":"udf-%s"`, actionName))),
+				)))
+			}
+			checkRegistration(Default, initial)
+
+			updateConfig := func(hash string, execute bool, expectedAction *kbappsv1.Action, expectedName string) {
+				By("publishing configuration target " + hash)
+				Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+					config := &comp.Spec.Configs[0]
+					config.ConfigHash = ptr.To(hash)
+					config.Reconfigure = ptr.To(execute)
+					config.Restart = ptr.To(false)
+				})()).Should(Succeed())
+				Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
+					g.Expect(its.Spec.Configs).To(HaveLen(1))
+					config := its.Spec.Configs[0]
+					g.Expect(config.ConfigHash).To(HaveValue(Equal(hash)))
+					g.Expect(config.Reconfigure).To(Equal(expectedAction))
+					g.Expect(config.ReconfigureActionName).To(Equal(expectedName))
+					checkRegistration(g, its)
+					g.Expect(its.Spec.Template).To(Equal(initial.Spec.Template))
+				})).Should(Succeed())
+			}
+
+			updateConfig("first-reload", true, action, actionName)
+			updateConfig("skip-reload", false, nil, "")
+			updateConfig("next-reload", true, action, actionName)
+		})
+
 		DescribeTable("inherits instance template reconfigure runtime without ComponentVersion", func(enableInstanceAPI bool) {
 			const customImage = "example.com/reconfigure:1"
 			Expect(testCtx.Cli.Delete(testCtx.Ctx, compVerObj)).Should(Succeed())

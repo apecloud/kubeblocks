@@ -1,4 +1,4 @@
-# KubeBlocks development instructions
+# AGENTS.md
 
 ## Workspace and scope
 
@@ -7,14 +7,19 @@
 - Give each PR one independently verifiable problem. Include the entry, retry, and cleanup changes it needs. Account for every changed production line against that problem. Keep independent findings in separate tracking items with evidence. Include a related fix only when it blocks the agreed outcome or the current change introduces it.
 - Reuse existing owners, interfaces, and lifecycle steps. Get the smallest complete path working before optimizing. Add state, resources, transactions, or abstractions when a demonstrated requirement calls for them.
 - Evaluate compatibility separately against released versions, enabled features, and supported upgrade paths or an explicit migration. Verify affected branches against their own base. Drop compatibility for abandoned intermediate designs in the same unmerged PR.
-- Use [kb-plan-change](.agents/skills/kb-plan-change/SKILL.md) for a candidate design, [kb-deliver-change](.agents/skills/kb-deliver-change/SKILL.md) to run implementation and feedback rounds, and [kb-review-change](.agents/skills/kb-review-change/SKILL.md) for review and re-review.
 
-## Feedback and completion
+## Development workflow
 
-- For an end-to-end change, the implementing agent owns the worktree and initiates review. Move through requirements, design, implementation, and verification. Run focused feedback rounds within those stages. Return to the earliest decision that new evidence invalidates and retain evidence that still applies.
-- Use a separate reviewer context when available. Give the reviewer the user request, agreed boundaries, the current stage, and its artifact. Let the reviewer derive findings before sharing the implementer's assessment.
-- Continue through actionable in-scope feedback without waiting for another user request. Verify the finding, make the correction or explain the disposition with evidence, and return the revised artifact for re-review. Ask the user for unresolved product decisions and approvals reserved below. Continue independent work while one decision is blocked.
-- Finish when the final artifact meets the scoped acceptance criteria, the required checks pass, and current review has no unresolved in-scope finding. Record the actual review mode and any incomplete verification. A focused fix can use one initial diff review followed by re-review as needed.
+| Task | Skill |
+| --- | --- |
+| Define the requirement, design, and acceptance criteria | [kb-plan-change](.agents/skills/kb-plan-change/SKILL.md) |
+| Implement and verify an authorized change | [kb-deliver-change](.agents/skills/kb-deliver-change/SKILL.md) |
+| Independently review a requirement, design, diff, or verification result | [kb-review-change](.agents/skills/kb-review-change/SKILL.md) |
+
+- For an end-to-end change, the implementer owns the worktree and initiates review at the relevant stages. Use a separate reviewer context when available. A focused fix can combine early stages in one review.
+- Resolve in-scope feedback using evidence and submit the revised artifact for re-review. If evidence invalidates an earlier decision, revisit that decision and retain evidence that still applies.
+- Ask the user for unresolved product decisions and required approvals. Continue independent work while a decision is pending.
+- Close when the final artifact meets its acceptance criteria, required checks pass, and current review has no unresolved in-scope findings. Record the review mode and any incomplete verification at handoff.
 
 ## API and architecture approvals
 
@@ -42,19 +47,19 @@
 - Inspect the full final diff against the intended base. Clean up obsolete code, tests, API artifacts, comments, and PR text from earlier iterations. Run verification on the revision under review after substantive edits, integration, or base changes.
 - Preserve the PR's current draft or ready state unless the user authorizes changing it.
 
-## Local commands and permissions
+## Commands and permissions
 
-Use the trusted wrapper installed in the main checkout's `scripts/` directory or at the host's configured wrapper location. Set the execution tool's working directory to the target worktree. These wrappers are local prerequisites. If the required wrapper is absent, report the missing prerequisite and continue checks that can run independently.
+Use the wrappers from this repository's [scripts directory](scripts/) or the host's configured trusted wrapper location. Set the execution tool's working directory to the target worktree.
 
-| Operation | Wrapper arguments |
-| --- | --- |
-| Go tests | `codex-go-test.sh [--log /private/tmp/task-tests.log] [go test args...]` |
-| Full lint | `codex-go-lint.sh [--log /private/tmp/task-lint.log]` or `codex-make.sh [--log /private/tmp/task-lint.log] lint` |
-| Supported make targets | `codex-make.sh [--log /private/tmp/task-make.log] <target>...` |
-| Push an authorized branch | `codex-safe-git.sh push [branch]` |
-| Cherry-pick and state transitions | `codex-safe-git.sh cherry-pick <commit>...` or `codex-safe-git.sh cherry-pick --continue\|--skip\|--abort\|--quit` |
+| Operation | Wrapper | Arguments |
+| --- | --- | --- |
+| Go tests | [codex-go-test.sh](scripts/codex-go-test.sh) | `[--log /tmp/task-tests.log] [go test args...]` |
+| Full lint | [codex-go-lint.sh](scripts/codex-go-lint.sh) or [codex-make.sh](scripts/codex-make.sh) | `[--log /tmp/task-lint.log]` for the lint wrapper, or `[--log /tmp/task-lint.log] lint` for the make wrapper |
+| Supported make targets | [codex-make.sh](scripts/codex-make.sh) | `[--log /tmp/task-make.log] <target>...` |
+| Push an authorized branch | [codex-safe-git.sh](scripts/codex-safe-git.sh) | `push [branch]` |
+| Cherry-pick and state transitions | [codex-safe-git.sh](scripts/codex-safe-git.sh) | `cherry-pick <commit>...` or `cherry-pick --continue\|--skip\|--abort\|--quit` |
 
-- Invoke the absolute wrapper path directly. Put `--log` before arguments or targets, use a task-specific path under `/private/tmp` or `/tmp`, and let the wrapper capture output and preserve the exit status. Avoid shell nesting, pipes, or redirections around these commands.
-- Use the Go wrapper for envtest and the stable Go cache. Use the full `make lint` target through a wrapper for lint. Check the make wrapper's `--help` for supported targets.
-- Use the Git wrapper for all pushes and cherry-picks. The wrapper allows branch prefixes `bugfix`, `feature`, and `support` and rejects `main` and `release` prefixes. Ask the user if a protected push or a cherry-pick option rejected by the wrapper is required. `codex-safe-push.sh` remains a push alias.
+- Invoke the resolved absolute wrapper path directly. Put `--log` before arguments or targets and use a task-specific path under `/tmp`. The wrapper captures output and preserves the exit status. Avoid shell nesting, pipes, or redirections around these commands.
+- The Go wrapper uses a stable, per-user Go cache by default and respects `GOCACHE`. Set `KUBEBUILDER_ASSETS` to the installed envtest binaries when the suite needs them and they are outside envtest's default location. Run the full `make lint` target through a wrapper. Check the make wrapper's `--help` for supported targets.
+- Use the Git wrapper for all pushes and cherry-picks. The wrapper allows branch prefixes `bugfix`, `feature`, and `support` and rejects `main` and `release` prefixes. Ask the user if a protected push or a cherry-pick option rejected by the wrapper is required. [codex-safe-push.sh](scripts/codex-safe-push.sh) is a push alias.
 - Try supported commands under the normal sandbox. When execution needs escalation, request the narrowest applicable approval for the actual command. [codex-permissions.sh](scripts/codex-permissions.sh) can print a reviewable proposal for common actions. Treat execution permission, approval of a design, and authorization to update remote branches or PRs as separate decisions.

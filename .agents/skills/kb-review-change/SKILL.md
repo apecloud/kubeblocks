@@ -5,9 +5,13 @@ description: Independently review a KubeBlocks requirement analysis, design, imp
 
 # Review a KubeBlocks change
 
-Work read-only. Read the original request and [AGENTS.md](../../../AGENTS.md). Confirm the stage, intended base, and exact artifact from the brief. If a small change combines stages, apply the corresponding questions to the same candidate.
+Review a requirement, design, diff, or verification result. Start with the original request, [AGENTS.md](../../../AGENTS.md), the current stage, the target revision, and the exact artifact.
 
-Some repository checks write generated or working files. For those checks, have the implementer run them and return the raw evidence, or use a separate validation checkout of the reviewed artifact if authorized. Keep the reviewed checkout read-only and the candidate fixed during the round.
+Keep the reviewed checkout read-only and the artifact fixed during the round. If a check writes files, ask the implementer for its raw output or run it in a separate authorized validation checkout of the same artifact.
+
+## Check the current stage
+
+Apply all relevant questions when a bounded change combines stages.
 
 | Stage | Question to challenge | Common problem |
 | --- | --- | --- |
@@ -18,18 +22,18 @@ Some repository checks write generated or working files. For those checks, have 
 
 Return feedback to the stage that owns the decision. A test can reveal a wrong expectation or design assumption worth revisiting upstream.
 
-## Select cases for this round
+## Select a review guide
 
-Use the stage and the behavior changed by the artifact to select relevant cases. Start with the reported path and an affected decision. Ordinary changes can proceed using the review questions above when none of the case triggers apply.
+Start with the reported path and use the guide for the affected behavior. The stage questions cover changes outside these cases.
 
 | If the artifact changes or claims | Use |
 | --- | --- |
-| A caller's input, output, or choice, a shared API concept, a proposed object or assignment, or a delivery boundary | [Requirements and design](references/requirements-design.md) |
-| Reconcile ordering, rejection side effects, persisted state, status consumers, cleanup, or effective workload changes | [Implementation](references/implementation.md) |
-| Whether an observed state is a regression, a test reaches the scenario, a deployed fix applies, or existing state survives a supported upgrade | [Verification](references/verification.md) |
-| Whether authorized remote changes took effect or which CI attempt can settle a result | [Delivery](references/delivery.md) |
+| Caller inputs, API behavior, or change boundaries | [Review user-facing behavior and design scope](references/requirements-design.md) |
+| Reconcile ordering, persisted state, side effects, or resource ownership | [Review reconciliation and resource changes](references/implementation.md) |
+| Observable outcomes, test coverage, a deployed fix, or a supported upgrade | [Verify behavior on the target revision](references/verification.md) |
+| Pushes, PR updates, issue links, or required CI runs | [Verify GitHub updates and CI checks](references/delivery.md) |
 
-Each case gives a trigger, a check and evidence that can change the decision. Apply that check to the current source, contract, and base. On re-review, re-check the finding and the behaviors the correction affects.
+## Report a review decision
 
 1. **Reconstruct the contract.** Trace the user-visible outcome from the real caller to the owner, persistence or side effect, and result. Compare the base when deciding whether a defect comes from this change. Identify requirements, deliberate choices, and assumptions that need proof.
 2. **Try to disprove the candidate.** Pick a small number of plausible journeys the proposal or tests could have missed. Start with the reported path. Look at affected variants, retry or observation lag, mixed state, and target versions when the actual code makes them relevant. Seek the smallest useful example. Check the entry point and assertions before accepting what a passing result claims.

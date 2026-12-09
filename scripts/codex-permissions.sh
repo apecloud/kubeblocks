@@ -15,9 +15,9 @@ Print one narrow prefix_rule proposal for review with a real execution request.
 Run the underlying wrapper directly from the target worktree. Approval remains a
 user decision; a proposal does not grant permission or bypass the sandbox.
 
-Validation and Git wrappers are local prerequisites, not bundled with this helper.
-By default they are looked up beside this script. Use --wrapper-dir to select an
-existing installation explicitly. Review its contents before approving it.
+The helper looks up the repository wrappers beside this script by default.
+Use --wrapper-dir to select a trusted installation elsewhere. Review the
+wrapper and its scope before approving it.
 USAGE
 }
 

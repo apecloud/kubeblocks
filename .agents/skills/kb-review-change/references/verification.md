@@ -1,6 +1,6 @@
-# Verification cases
+# Verify behavior on the target revision
 
-Select the case that can distinguish a real defect, intended behavior, an unreliable check, or an unmet acceptance criterion. Review the exact revision reported in the evidence.
+Use these checks to establish what the final revision demonstrates. Compare the observed behavior with the contract at the actual entry point.
 
 ## Explain the observed progress, wait, or fast completion
 
@@ -8,9 +8,9 @@ Select the case that can distinguish a real defect, intended behavior, an unreli
 
 **Check.** Find the progress producer, the success or failure predicate, and their respective scope. Check what may legitimately still be pending or skipped between observations. Compare the real entry on the intended base when relevant. A difference needs a violated user-facing contract before it is called a regression.
 
-**Feedback.** Keep an asserted phase only if the caller is entitled to observe it. Where the contract allows multiple sequences, assert the required terminal outcome or invariant. If the contract itself is unsettled, return to requirements.
+**Decision.** Keep an asserted phase only if the caller is entitled to observe it. Where the contract allows multiple sequences, assert the required terminal outcome or invariant. If the contract itself is unsettled, return to requirements.
 
-**Past decisions.** In #10908 selected-template progress could show `1/1` while the Component health check legitimately kept the operation waiting. That finding was withdrawn. In #10959 an Instance still deleting counted toward the lifecycle budget. In #11033 Restart could reach success before a test observed Running. Each conclusion came from its operation's own contract.
+**Example.** A template's progress can reach `1/1` while the operation waits for the Component to be healthy. A deleting Instance can still count toward a lifecycle budget. Assert the terminal result when Restart is allowed to complete before a caller observes Running.
 
 ## Verify the path the test claims to cover
 
@@ -18,9 +18,9 @@ Select the case that can distinguish a real defect, intended behavior, an unreli
 
 **Check.** Reconstruct how the fixture arises from the real entry. Name the routing, persistence, reconciliation, or fallback behavior that would be bypassed by a smaller harness. When relevant, use one example that fails on the old behavior and identifies the earliest violated expectation. Attribute setup failure, test execution failure, compilation, and reproduced behavior separately. Recheck assertions against the final design after changes.
 
-**Feedback.** Ask for a reachable case or narrow the claim. Keep required behavior evidence pending when the environment prevented it from running. Retire a fixture or case that exists solely to protect a discarded approach.
+**Decision.** Ask for a reachable case or narrow the claim. Keep required behavior evidence pending when the environment prevented it from running. Retire a fixture or case that exists solely to protect a discarded approach.
 
-**Past decisions.** Restore #10777 had a protection test that bypassed its claimed entry and a stale case that still exercised an earlier approach after a rename. Envtest problems in #10787, #10726, and #10742 prevented some behavior runs. A successful compile or alternative internal test did not automatically settle the requested path.
+**Example.** A Restore test that calls the protection helper covers the helper. To verify the controller route, drive the supported Restore entry and observe the protection taking effect. If envtest fails to start, keep that behavior check pending.
 
 ## Verify the actual deployment or target branch
 
@@ -28,9 +28,9 @@ Select the case that can distinguish a real defect, intended behavior, an unreli
 
 **Check.** For a live report, establish the operator image or version, relevant CRD and addon version, and where the objects are observed. Ask for the smallest example that distinguishes competing paths. For a backport, establish whether the capability and required dependencies exist on the target base. Verify the target entry there, including variants that the branch really supports. Keep the Git application result separate from behavior evidence.
 
-**Feedback.** Reopen diagnosis when the running revision or observed path invalidates the original conclusion. Keep missing deployment facts explicit. Explain an inapplicable backport or test behavior on the actual target revision before claiming it works there.
+**Decision.** Reopen diagnosis when the running revision or observed path invalidates the original conclusion. Keep missing deployment facts explicit. Explain an inapplicable backport or test behavior on the actual target revision before claiming it works there.
 
-**Past decisions.** PVC labels #10588 and the Instance revision issue #10513 returned to deployed facts when symptoms remained. In #10484, checking the actual 1.1 branch revealed an Instance path absent from the initial assessment. In #10922, differing release mechanisms changed what an equivalent fix needed.
+**Example.** If a deployed workload still lacks a PVC label after a fix, confirm the running operator revision and the workload path. For a backport, verify which paths the target release supports before applying the same test or patch.
 
 ## Verify an upgrade from existing state
 
@@ -38,6 +38,6 @@ Select the case that can distinguish a real defect, intended behavior, an unreli
 
 **Check.** Start from the stored state or running workload produced by the relevant released version. Trace migration and the first reconcile by the upgraded owner. Where a later restart or unrelated update can trigger the change, include that trigger. Confirm which values, bindings, and user-observable behavior must survive. For an install or enable gate, exercise the gate the caller actually uses at affected stable and prerelease version boundaries.
 
-**Feedback.** Return to compatibility design if a supported state is lost or a gate admits an unsupported version. Keep a necessary migration scoped to its supported versions, and record any deferred migration and the acceptance claim it leaves open.
+**Decision.** Return to compatibility design if a supported state is lost or a gate admits an unsupported version. Keep a necessary migration scoped to its supported versions, and record any deferred migration and the acceptance claim it leaves open.
 
-**Past decisions.** #10469 distinguished old CRD metadata from live objects that still require conversion. #10350 traced requests from a new agent to an already-running old config-manager sidecar. The Parameters upgrade investigation #11164 identified overrides saved only in `configFileParams` that a first ordinary reconcile could clear. Addon installation reviews found that a valid chart render alone did not exercise the Addon controller's version gate. An already correct gate did not require a source edit.
+**Example.** Start with a running config-manager sidecar or an override stored only in `configFileParams` on the supported earlier release. Check the first reconcile and a later routine update after upgrading. When an addon release declares a version gate, exercise the Addon controller on both sides of that boundary.

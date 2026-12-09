@@ -321,7 +321,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 				Eventually(testapps.GetAndChangeObj(&testCtx, client.ObjectKeyFromObject(cm), func(obj *corev1.ConfigMap) {
 					obj.Data[testparameters.MysqlConfigFile] = strings.NewReplacer(
 						"server-id=1", "server-id={{ getContainerMemory (index $.podSpec.containers 0) }}",
-						"log-bin=master-bin", "log-bin=master-bin-{{ $.component.resources.limits.memory }}",
+						"log-bin=master-bin", "log-bin=master-bin-{{ $.component.resources.limits.memory }}-{{ getComponentPVCSizeByName $.component \"data\" }}",
 						"innodb-buffer-pool-size=512M", "innodb-buffer-pool-size={{ getContainerRequestMemory (index $.podSpec.containers 0) }}",
 					).Replace(obj.Data[testparameters.MysqlConfigFile])
 				})).Should(Succeed())
@@ -331,22 +331,33 @@ var _ = Describe("ComponentParameter Controller", func() {
 				Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
 			}
 			namedResources := corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2Gi")}}
-			instances := []appsv1.InstanceTemplate{{Name: "canary", Resources: &namedResources}}
+			claim := func(size string) appsv1.PersistentVolumeClaimTemplate {
+				return appsv1.PersistentVolumeClaimTemplate{
+					Name: testapps.DataVolumeName,
+					Spec: corev1.PersistentVolumeClaimSpec{
+						AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+						Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)}},
+					},
+				}
+			}
+			instances := []appsv1.InstanceTemplate{{Name: "canary", Resources: &namedResources, VolumeClaimTemplates: []appsv1.PersistentVolumeClaimTemplate{claim("20Gi")}}}
 			Expect(testapps.GetAndChangeObj(&testCtx, client.ObjectKeyFromObject(cluster), func(obj *appsv1.Cluster) {
 				obj.Spec.ComponentSpecs[0].Replicas = 2
 				obj.Spec.ComponentSpecs[0].Resources = sharedResources
 				obj.Spec.ComponentSpecs[0].Instances = instances
+				obj.Spec.ComponentSpecs[0].VolumeClaimTemplates = []appsv1.PersistentVolumeClaimTemplate{claim("10Gi")}
 			})()).Should(Succeed())
 			Expect(testapps.GetAndChangeObj(&testCtx, client.ObjectKeyFromObject(comp), func(obj *appsv1.Component) {
 				obj.Spec.Replicas = 2
 				obj.Spec.Resources = sharedResources
 				obj.Spec.Instances = instances
+				obj.Spec.VolumeClaimTemplates = []appsv1.PersistentVolumeClaimTemplate{claim("10Gi")}
 			})()).Should(Succeed())
 			sharedKey := client.ObjectKey{Namespace: comp.Namespace, Name: core.GetComponentCfgName(clusterName, defaultCompName, configSpecName)}
 			Eventually(testapps.CheckObj(&testCtx, sharedKey, func(g Gomega, cm *corev1.ConfigMap) {
 				content := cm.Data[testparameters.MysqlConfigFile]
 				g.Expect(content).Should(ContainSubstring("server-id=1073741824"))
-				g.Expect(content).Should(ContainSubstring("log-bin=master-bin-1Gi"))
+				g.Expect(content).Should(ContainSubstring("log-bin=master-bin-1Gi-10737418240"))
 				g.Expect(content).Should(ContainSubstring("innodb-buffer-pool-size=536870912"))
 			})).Should(Succeed())
 			cpKey := client.ObjectKey{Namespace: comp.Namespace, Name: core.GenerateComponentConfigurationName(clusterName, defaultCompName)}
@@ -363,7 +374,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 				content := cm.Data[testparameters.MysqlConfigFile]
 				g.Expect(content).Should(ContainSubstring("max_connections=1200"))
 				g.Expect(content).Should(ContainSubstring("server-id=2147483648"))
-				g.Expect(content).Should(ContainSubstring("log-bin=master-bin-2Gi"))
+				g.Expect(content).Should(ContainSubstring("log-bin=master-bin-2Gi-21474836480"))
 				g.Expect(content).Should(ContainSubstring("innodb-buffer-pool-size=536870912"))
 			})).Should(Succeed())
 		})

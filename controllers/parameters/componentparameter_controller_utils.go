@@ -234,6 +234,16 @@ func instanceParameterItems(taskCtx *taskContext, resource *Task, instance *apps
 			mergeInstanceResources(resources, instance.Resources)
 			synthesizedComp.Resources = *resources
 		}
+		if len(instance.VolumeClaimTemplates) > 0 {
+			claims := intctrlutil.ToCoreV1PVCTs(instance.VolumeClaimTemplates)
+			synthesizedComp.VolumeClaimTemplates = slices.Clone(synthesizedComp.VolumeClaimTemplates)
+			intctrlutil.MergeList(&claims, &synthesizedComp.VolumeClaimTemplates,
+				func(claim corev1.PersistentVolumeClaimTemplate) func(corev1.PersistentVolumeClaimTemplate) bool {
+					return func(existing corev1.PersistentVolumeClaimTemplate) bool {
+						return existing.Name == claim.Name
+					}
+				})
+		}
 		vars := slices.Concat(resource.ComponentDefObj.Spec.Vars, taskCtx.component.SidecarVars)
 		if len(vars) > 0 {
 			instanceVars, err := component.ResolveInstanceTemplateVars(taskCtx.ctx, resource.Client, taskCtx.component, vars, instance)

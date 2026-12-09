@@ -29,6 +29,8 @@ import (
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
@@ -100,6 +102,20 @@ func createSyncPolicy(restart bool) func(Context) (Status, error) {
 }
 
 func submit(ctx Context, parameters map[string]string, restart bool) (Status, error) {
+	if ctx.InstanceTemplateName != "" {
+		config := ctx.TargetConfig()
+		if config == nil || config.ConfigMap == nil || config.ConfigMap.Name != ctx.ConfigMapName {
+			return makeStatus(StatusNone, withReason("instance template no longer uses the configuration")), nil
+		}
+		if !ptr.Equal(config.ConfigHash, ctx.ConfigHash) {
+			if shouldBuildLegacyReconfigureAction(ctx, parameters, restart) {
+				return makeStatus(StatusFailed, withReason("instance template configurations use ComponentDefinition reconfigure actions")), nil
+			}
+			return applyChanges(ctx, config, parameters, restart), nil
+		}
+		return syncReconfigureStatus(ctx), nil
+	}
+
 	var sources [][]appsv1.ClusterComponentConfig
 	if ctx.ClusterComponent != nil {
 		sources = append(sources, ctx.ClusterComponent.Configs)
@@ -334,7 +350,16 @@ func resolveConfigFile(desc *parametersv1alpha1.ComponentConfigDescription) stri
 	return desc.Name
 }
 
+// ConfigTargetStatus reports application for the consumers of the target config.
+func ConfigTargetStatus(ctx Context) Status {
+	return syncReconfigureStatus(ctx)
+}
+
 func syncReconfigureStatus(ctx Context) Status {
+	if ctx.InstanceTemplateName != "" || hasScopedConfig(ctx.ITS, ctx.ConfigTemplate.Name) {
+		return scopedReconfigureStatus(ctx)
+	}
+
 	var (
 		replicas   = int32(ctx.getTargetReplicas())
 		configHash = ctx.getTargetConfigHash()
@@ -342,16 +367,95 @@ func syncReconfigureStatus(ctx Context) Status {
 	updated := int32(0)
 	if ctx.ITS != nil {
 		for _, inst := range ctx.ITS.ActivePresentInstanceStatuses() {
-			idx := slices.IndexFunc(inst.Configs, func(cfg workloads.InstanceConfigStatus) bool {
-				return cfg.Name == ctx.ConfigTemplate.Name
-			})
-			if idx >= 0 && ptr.Equal(inst.Configs[idx].ConfigHash, configHash) {
+			if instanceConfigApplied(inst, ctx.ConfigTemplate.Name, configHash) {
 				updated++
 			}
 		}
 	}
-	if updated == replicas {
-		return makeStatus(StatusNone, withReason("reconfigure completed"), withExpected(replicas), withSucceed(updated))
+	return reconfigureStatus(replicas, updated)
+}
+
+func hasScopedConfig(its *workloads.InstanceSet, name string) bool {
+	if its == nil {
+		return false
 	}
-	return makeStatus(StatusRetry, withReason("reconfiguring"), withExpected(replicas), withSucceed(updated))
+	return slices.ContainsFunc(its.Spec.Instances, func(instance workloads.InstanceTemplate) bool {
+		return slices.ContainsFunc(instance.Configs, func(config workloads.ConfigTemplate) bool { return config.Name == name })
+	})
+}
+
+// TargetPublished checks the logical config, source and checksum before observing its consumers.
+func (c Context) TargetPublished() bool {
+	if c.ITS == nil {
+		return false
+	}
+	configs := c.ITS.Spec.Configs
+	if c.InstanceTemplateName != "" {
+		i := slices.IndexFunc(c.ITS.Spec.Instances, func(instance workloads.InstanceTemplate) bool {
+			return instance.Name == c.InstanceTemplateName
+		})
+		if i == -1 {
+			return false
+		}
+		configs = c.ITS.Spec.Instances[i].Configs
+	}
+	return slices.ContainsFunc(configs, func(config workloads.ConfigTemplate) bool {
+		return config.Name == c.ConfigTemplate.Name && ptr.Equal(config.ConfigHash, c.ConfigHash) &&
+			(c.InstanceTemplateName == "" || (config.Volume != nil && config.Volume.ConfigMapName == c.ConfigMapName))
+	})
+}
+
+func scopedReconfigureStatus(ctx Context) Status {
+	if !ctx.TargetPublished() {
+		return makeStatus(StatusRetry, withReason("waiting for configuration target propagation"))
+	}
+	condition := meta.FindStatusCondition(ctx.ITS.Status.Conditions, string(workloads.InstanceReady))
+	if condition == nil || condition.ObservedGeneration != ctx.ITS.Generation {
+		return makeStatus(StatusRetry, withReason("waiting for current instance observations"))
+	}
+	overrides := sets.New[string]()
+	for _, instance := range ctx.ITS.Spec.Instances {
+		if slices.ContainsFunc(instance.Configs, func(config workloads.ConfigTemplate) bool { return config.Name == ctx.ConfigTemplate.Name }) {
+			overrides.Insert(instance.Name)
+		}
+	}
+
+	var expected, updated int32
+	for i := range ctx.ITS.Status.InstanceStatus {
+		instance := &ctx.ITS.Status.InstanceStatus[i]
+		if instance.EffectiveDesiredState() != workloads.InstanceDesiredStateActive {
+			continue
+		}
+		if instance.TemplateName == nil {
+			return makeStatus(StatusRetry, withReason("waiting for instance template observations"))
+		}
+		name := *instance.TemplateName
+		if ctx.InstanceTemplateName != "" {
+			if name != ctx.InstanceTemplateName {
+				continue
+			}
+		} else if overrides.Has(name) {
+			continue
+		}
+		expected++
+		if instance.EffectiveCurrentState() == workloads.InstanceCurrentStatePresent &&
+			(ctx.InstanceTemplateName == "" || instance.UpToDate) &&
+			instanceConfigApplied(instance, ctx.ConfigTemplate.Name, ctx.ConfigHash) {
+			updated++
+		}
+	}
+	return reconfigureStatus(expected, updated)
+}
+
+func instanceConfigApplied(instance *workloads.InstanceStatus, name string, hash *string) bool {
+	return slices.ContainsFunc(instance.Configs, func(config workloads.InstanceConfigStatus) bool {
+		return config.Name == name && ptr.Equal(config.ConfigHash, hash)
+	})
+}
+
+func reconfigureStatus(expected, updated int32) Status {
+	if updated == expected {
+		return makeStatus(StatusNone, withReason("reconfigure completed"), withExpected(expected), withSucceed(updated))
+	}
+	return makeStatus(StatusRetry, withReason("reconfiguring"), withExpected(expected), withSucceed(updated))
 }

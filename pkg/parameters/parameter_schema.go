@@ -75,6 +75,27 @@ func IsFailedPhase(phase parametersv1alpha1.ParameterPhase) bool {
 	}, phase)
 }
 
+func AggregateConfigPhase(items []parametersv1alpha1.ConfigTemplateItemDetailStatus) parametersv1alpha1.ParameterPhase {
+	phase := parametersv1alpha1.CFinishedPhase
+	for _, item := range items {
+		switch {
+		case IsFailedPhase(item.Phase):
+			return item.Phase
+		case !IsParameterFinished(item.Phase):
+			phase = parametersv1alpha1.CRunningPhase
+		}
+	}
+	return phase
+}
+
+func SharedConfigPhase(status *parametersv1alpha1.ComponentParameterStatus) parametersv1alpha1.ParameterPhase {
+	// Shared input errors can be reported before an individual config has a status.
+	if len(status.Instances) == 0 || status.Message != "" {
+		return status.Phase
+	}
+	return AggregateConfigPhase(status.ConfigurationItemStatus)
+}
+
 func GetItemStatus(status *parametersv1alpha1.ComponentParameterStatus, name string) *parametersv1alpha1.ConfigTemplateItemDetailStatus {
 	match := func(status parametersv1alpha1.ConfigTemplateItemDetailStatus) bool {
 		return status.Name == name

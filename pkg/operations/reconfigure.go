@@ -127,7 +127,7 @@ func (r *reconfigureAction) aggregatePhase(reqCtx intctrlutil.RequestCtx, cli cl
 			if compParam.Generation != compParam.Status.ObservedGeneration {
 				return opsv1alpha1.OpsRunningPhase, "", nil
 			}
-			switch compParam.Status.Phase {
+			switch parameters.SharedConfigPhase(&compParam.Status) {
 			case parametersv1alpha1.CMergeFailedPhase, parametersv1alpha1.CFailedAndPausePhase:
 				return opsv1alpha1.OpsFailedPhase, compParam.Status.Message, nil
 			case parametersv1alpha1.CFinishedPhase:

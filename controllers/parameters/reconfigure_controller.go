@@ -259,6 +259,18 @@ func independentConfigurationTarget(rctx *reconcileContext) *appsv1.ClusterCompo
 	if rctx.ComponentObj == nil {
 		return nil
 	}
+	if scope := rctx.configMap.Labels[constant.KBAppInstanceTemplateLabelKey]; scope != "" {
+		ctx := reconfigure.Context{
+			InstanceTemplateName: scope,
+			ClusterComponent:     rctx.ClusterObj.Spec.GetComponentByName(rctx.ComponentName),
+			ConfigTemplate:       appsv1.ComponentFileTemplate{Name: rctx.configMap.Labels[constant.CMConfigurationSpecProviderLabelKey]},
+		}
+		cfg := ctx.TargetConfig()
+		if cfg == nil || cfg.ConfigMap == nil || cfg.ConfigMap.Name != rctx.configMap.Name {
+			return nil
+		}
+		return cfg
+	}
 	var configs []appsv1.ClusterComponentConfig
 	if rctx.ComponentObj.Labels[constant.KBAppShardingNameLabelKey] == "" {
 		component := rctx.ClusterObj.Spec.GetComponentByName(rctx.ComponentName)
@@ -297,14 +309,7 @@ func (r *ReconfigureReconciler) reconcileUnchangedConfig(rctx *reconcileContext,
 	}
 	task := r.buildTargetTask(reconfigure.NonePolicy, configSpec, rctx)
 	if ptr.Equal(config.ConfigHash, task.Ctx.ConfigHash) {
-		desired := false
-		for _, cfg := range rctx.its.Spec.Configs {
-			if cfg.Name == configSpec.Name && ptr.Equal(cfg.ConfigHash, task.Ctx.ConfigHash) {
-				desired = true
-				break
-			}
-		}
-		if !desired {
+		if !task.Ctx.TargetPublished() {
 			var replicas int32
 			if rctx.ComponentObj.Labels[constant.KBAppShardingNameLabelKey] == "" {
 				replicas = rctx.ClusterObj.Spec.GetComponentByName(rctx.ComponentName).Replicas
@@ -405,19 +410,20 @@ func (r *ReconfigureReconciler) buildReloadTask(policy reconfigure.Policy,
 	templateSpec *appsv1.ComponentFileTemplate, rctx *reconcileContext, pd *parametersv1alpha1.ParametersDefinition,
 	configDescription *parametersv1alpha1.ComponentConfigDescription, patch *core.ConfigPatchInfo) reconfigure.Task {
 	reCtx := reconfigure.Context{
-		RequestCtx:        rctx.RequestCtx,
-		Client:            rctx.Client,
-		ConfigTemplate:    *templateSpec,
-		ConfigMapName:     rctx.configMap.Name,
-		ConfigHash:        computeTargetConfigHash(&rctx.RequestCtx, rctx.configMap.Data),
-		ConfigData:        rctx.configMap.Data,
-		Cluster:           rctx.ClusterObj,
-		ClusterComponent:  rctx.ClusterComObj,
-		Component:         rctx.ComponentObj,
-		ITS:               rctx.its,
-		ConfigDescription: configDescription,
-		ParametersDef:     &pd.Spec,
-		Patch:             patch,
+		RequestCtx:           rctx.RequestCtx,
+		Client:               rctx.Client,
+		ConfigTemplate:       *templateSpec,
+		InstanceTemplateName: rctx.configMap.Labels[constant.KBAppInstanceTemplateLabelKey],
+		ConfigMapName:        rctx.configMap.Name,
+		ConfigHash:           computeTargetConfigHash(&rctx.RequestCtx, rctx.configMap.Data),
+		ConfigData:           rctx.configMap.Data,
+		Cluster:              rctx.ClusterObj,
+		ClusterComponent:     rctx.ClusterComObj,
+		Component:            rctx.ComponentObj,
+		ITS:                  rctx.its,
+		ConfigDescription:    configDescription,
+		ParametersDef:        &pd.Spec,
+		Patch:                patch,
 	}
 	return reconfigure.Task{Policy: policy, Ctx: reCtx}
 }
@@ -426,15 +432,16 @@ func (r *ReconfigureReconciler) buildTargetTask(policy reconfigure.Policy, confi
 	return reconfigure.Task{
 		Policy: policy,
 		Ctx: reconfigure.Context{
-			RequestCtx:       rctx.RequestCtx,
-			Client:           rctx.Client,
-			ConfigTemplate:   *configTemplate,
-			ConfigMapName:    rctx.configMap.Name,
-			ConfigHash:       computeTargetConfigHash(&rctx.RequestCtx, rctx.configMap.Data),
-			Cluster:          rctx.ClusterObj,
-			ClusterComponent: rctx.ClusterComObj,
-			Component:        rctx.ComponentObj,
-			ITS:              rctx.its,
+			RequestCtx:           rctx.RequestCtx,
+			Client:               rctx.Client,
+			ConfigTemplate:       *configTemplate,
+			InstanceTemplateName: rctx.configMap.Labels[constant.KBAppInstanceTemplateLabelKey],
+			ConfigMapName:        rctx.configMap.Name,
+			ConfigHash:           computeTargetConfigHash(&rctx.RequestCtx, rctx.configMap.Data),
+			Cluster:              rctx.ClusterObj,
+			ClusterComponent:     rctx.ClusterComObj,
+			Component:            rctx.ComponentObj,
+			ITS:                  rctx.its,
 		},
 	}
 }

@@ -483,6 +483,28 @@ var _ = Describe("file templates transformer test", func() {
 			Expect(transCtx.SynthesizeComponent.TemplateVars["MEMORY"]).To(Equal("2147483648"))
 		})
 
+		It("exposes external scoped sources through the existing workload assistant references", func() {
+			tpl := &transCtx.SynthesizeComponent.FileTemplates[0]
+			tpl.Config = true
+			tpl.RestartOnFileChange = ptr.To(true)
+			transCtx.CompDef.Spec.Configs = []appsv1.ComponentFileTemplate{{Name: tpl.Name, RestartOnFileChange: ptr.To(true)}}
+			transCtx.SynthesizeComponent.Instances = []appsv1.InstanceTemplate{{
+				Name: "hot", Resources: &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")}},
+				Configs: []appsv1.ClusterComponentConfig{{
+					Name: ptr.To(tpl.Name), ExternalManaged: ptr.To(true), Restart: ptr.To(false), ConfigHash: ptr.To("external-hash"),
+					ClusterComponentConfigSource: appsv1.ClusterComponentConfigSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "external-source"}}},
+				}},
+			}}
+			transCtx.CompDef.Spec.Vars = []appsv1.EnvVar{{Name: "UNUSED", Expression: ptr.To("{{ .missing }}")}}
+			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
+			Expect(instanceTemplateConfigMaps()).To(BeEmpty())
+			config := transCtx.SynthesizeComponent.InstanceConfigs["hot"][0]
+			Expect(config.ConfigHash).To(Equal(ptr.To("external-hash")))
+			Expect(config.Volume.ConfigMapName).To(Equal("external-source"))
+			Expect(config.Restart).To(Equal(ptr.To(true)))
+			checkAssistantObject("ConfigMap", transCtx.Component.Namespace, "external-source")
+		})
+
 		It("exposes rendered ConfigMaps through the existing workload assistant references", func() {
 			transCtx.SynthesizeComponent.FileTemplates[0].Config = true
 			transCtx.SynthesizeComponent.FileTemplates[0].Variables = map[string]string{"PORT": "1000"}

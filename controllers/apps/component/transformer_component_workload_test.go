@@ -1978,10 +1978,15 @@ func TestInstanceTemplateExternalConfigPublication(t *testing.T) {
 					t.Fatal(err)
 				}
 				comp.Spec.Instances[0].Configs[0].ConfigHash = ptr.To(revision)
-				comp.Spec.Instances[0].Configs[0].Reconfigure = ptr.To(revision == "hot-3")
+				reconfigure := revision == "hot-3"
+				comp.Spec.Instances[0].Configs[0].Reconfigure = ptr.To(reconfigure)
 				next, nextSynthesized := publish(its)
-				if !reflect.DeepEqual(synthesized.PodSpec, nextSynthesized.PodSpec) || *next.Spec.Instances[0].Configs[0].ConfigHash != revision {
+				config := next.Spec.Instances[0].Configs[0]
+				if !reflect.DeepEqual(synthesized.PodSpec, nextSynthesized.PodSpec) || *config.ConfigHash != revision {
 					t.Fatal("scoped revision/reload update changed the shared pod template or was lost")
+				}
+				if (config.Reconfigure != nil) != reconfigure {
+					t.Fatalf("scoped revision %s published the wrong reconfigure policy", revision)
 				}
 				its = next
 			}

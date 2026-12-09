@@ -217,8 +217,8 @@ func TestScopedExternalConfigRetainsDeclaredAction(t *testing.T) {
 	action := &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}}
 	declared := appsv1.ComponentFileTemplate{Name: "server", Reconfigure: action}
 	comp := &appsv1.Component{Spec: appsv1.ComponentSpec{Configs: []appsv1.ClusterComponentConfig{{Name: ptr.To("server"), Reconfigure: ptr.To(false)}}}}
-	if got := synthesizeFileTemplate(comp, declared, true); got.Reconfigure != nil {
-		t.Fatal("legacy shared-only disabled action changed")
+	if got := synthesizeFileTemplate(comp, declared, true); got.Reconfigure != action || ptr.Deref(got.ReconfigureRequired, true) {
+		t.Fatal("shared-only configuration did not retain its declared action with reload disabled")
 	}
 	comp.Spec.Instances = []appsv1.InstanceTemplate{{Name: "hot", Configs: []appsv1.ClusterComponentConfig{{Name: ptr.To("server"), ExternalManaged: ptr.To(true)}}}}
 	for _, reconfigure := range []*bool{nil, ptr.To(false), ptr.To(true)} {

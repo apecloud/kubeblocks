@@ -494,23 +494,13 @@ func synthesizeFileTemplate(comp *appsv1.Component, tpl appsv1.ComponentFileTemp
 			stpl.RestartOnFileChange = utpl.Restart
 		}
 
+		stpl.ReconfigureRequired = utpl.Reconfigure
+		stpl.ReconfigureAction = utpl.ReconfigureAction
+
 		// if externalManaged is not specified as required, use the user specified value
 		if !ptr.Deref(stpl.ExternalManaged, false) {
 			stpl.ExternalManaged = utpl.ExternalManaged
 		}
-
-		if utpl.Reconfigure != nil {
-			stpl.ReconfigureRequired = utpl.Reconfigure
-			if !*utpl.Reconfigure && !slices.ContainsFunc(comp.Spec.Instances, func(instance appsv1.InstanceTemplate) bool {
-				return ptr.Deref(instance.Replicas, int32(1)) > 0 && slices.ContainsFunc(instance.Configs, func(config appsv1.ClusterComponentConfig) bool {
-					return ptr.Deref(config.Name, "") == tpl.Name &&
-						(ptr.Deref(stpl.ExternalManagedWithOverride(config.ExternalManaged), false) || config.Reconfigure != nil)
-				})
-			}) {
-				stpl.Reconfigure = nil
-			}
-		}
-		stpl.ReconfigureAction = utpl.ReconfigureAction
 
 		if ptr.Deref(stpl.ExternalManaged, false) {
 			if utpl.ConfigMap == nil {

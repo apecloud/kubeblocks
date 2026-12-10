@@ -2,7 +2,7 @@
 
 ## Workspace and scope
 
-- Make all edits in a separate Git worktree on an independent branch. Use `bugfix/` for fixes, `feature/` for features, and `support/` for other changes. Read-only research and review can use the current checkout.
+- Make all edits in a separate Git worktree on an independent branch. Default to `bugfix/` for fixes, `feature/` for features, and `support/` for other changes. Read-only research and review can use the current checkout.
 - Identify the target base, supported entry path, and expected user-visible behavior before changing code. For an incident, verify the relevant deployed versions and configuration when they affect the diagnosis. For a regression, show what works on the base and what fails on the proposed revision. For an existing defect, identify the violated contract and reachable trigger.
 - Give each PR one independently verifiable problem. Include the entry, retry, and cleanup changes it needs. Account for every changed production line against that problem. Keep independent findings in separate tracking items with evidence. Include a related fix only when it blocks the agreed outcome or the current change introduces it.
 - Reuse existing owners, interfaces, and lifecycle steps. Get the smallest complete path working before optimizing. Add state, resources, transactions, or abstractions when a demonstrated requirement calls for them.
@@ -16,9 +16,7 @@
 | Implement and verify an authorized change | [kb-deliver-change](.agents/skills/kb-deliver-change/SKILL.md) |
 | Independently review a requirement, design, diff, or verification result | [kb-review-change](.agents/skills/kb-review-change/SKILL.md) |
 
-- For an end-to-end change, the implementer owns the worktree and initiates review at the relevant stages. Use a separate reviewer context when available. A focused fix can combine early stages in one review.
-- Resolve in-scope feedback using evidence and submit the revised artifact for re-review. If evidence invalidates an earlier decision, revisit that decision and retain evidence that still applies.
-- Ask the user for unresolved product decisions and required approvals. Continue independent work while a decision is pending.
+- Ask the user for unresolved product decisions and required approvals.
 - Close when the final artifact meets its acceptance criteria, required checks pass, and current review has no unresolved in-scope findings. Record the review mode and any incomplete verification at handoff.
 
 ## API and architecture approvals
@@ -61,5 +59,5 @@ Use the wrappers from this repository's [scripts directory](scripts/) or the hos
 
 - Invoke the resolved absolute wrapper path directly. Put `--log` before arguments or targets and use a task-specific path under `/tmp`. The wrapper captures output and preserves the exit status. Avoid shell nesting, pipes, or redirections around these commands.
 - The Go wrapper uses a stable, per-user Go cache by default and respects `GOCACHE`. Set `KUBEBUILDER_ASSETS` to the installed envtest binaries when the suite needs them and they are outside envtest's default location. Run the full `make lint` target through a wrapper. Check the make wrapper's `--help` for supported targets.
-- Use the Git wrapper for all pushes and cherry-picks. The wrapper allows branch prefixes `bugfix`, `feature`, and `support` and rejects `main` and `release` prefixes. Ask the user if a protected push or a cherry-pick option rejected by the wrapper is required. [codex-safe-push.sh](scripts/codex-safe-push.sh) is a push alias.
+- Use the Git wrapper for all pushes and cherry-picks. It accepts the [PR branch prefixes](.github/workflows/pull-request-check.yml) and rejects pushes to protected branch names such as `main`, `master`, and `release-1.1`. Ask the user if a protected push or a cherry-pick option rejected by the wrapper is required. [codex-safe-push.sh](scripts/codex-safe-push.sh) is a push alias.
 - Try supported commands under the normal sandbox. When execution needs escalation, request the narrowest applicable approval for the actual command. [codex-permissions.sh](scripts/codex-permissions.sh) can print a reviewable proposal for common actions. Treat execution permission, approval of a design, and authorization to update remote branches or PRs as separate decisions.

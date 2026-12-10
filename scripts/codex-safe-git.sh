@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Match the branch prefixes in .github/workflows/pull-request-check.yml.
+pr_branch_prefixes='feature/|bugfix/|release/|hotfix/|support/|releasing/|dependabot/'
+
 usage() {
-  cat >&2 <<'USAGE'
+  cat >&2 <<USAGE
 Usage:
   scripts/codex-safe-git.sh push [branch]
   scripts/codex-safe-git.sh cherry-pick [options] <commit>...
@@ -10,9 +13,8 @@ Usage:
 
 Safe Git operations used by Codex in this repository.
 
-Push:
-  Allowed branch prefixes: bugfix, feature, support
-  Rejected branch prefixes: main, release
+Push branch prefixes: $pr_branch_prefixes
+Protected branch names, including main, master, and release-1.1, are rejected.
 
 Cherry-pick options:
   -x, -n, --no-commit, --ff, --allow-empty,
@@ -42,24 +44,23 @@ safe_push() {
     return 2
   fi
 
-  case "$branch" in
-    main*|release*)
-      echo "Refusing to push protected branch: $branch" >&2
-      return 2
-      ;;
-    bugfix*|feature*|support*)
-      if [[ "${CODEX_SAFE_GIT_DRY_RUN:-${CODEX_SAFE_PUSH_DRY_RUN:-}}" == "1" ]]; then
-        printf 'git push origin %s\n' "$branch"
-        return 0
-      fi
-      exec git push origin "$branch"
-      ;;
-    *)
-      echo "Refusing to push branch outside allowed prefixes: $branch" >&2
-      echo "Allowed prefixes: bugfix, feature, support" >&2
-      return 2
-      ;;
-  esac
+  if [[ ! "$branch" =~ ^($pr_branch_prefixes) ]]; then
+    case "$branch" in
+      main*|master*|release*|releasing-*)
+        echo "Refusing to push protected branch: $branch" >&2
+        return 2
+        ;;
+    esac
+    echo "Refusing to push branch outside allowed prefixes: $branch" >&2
+    printf 'Allowed prefixes: %s\n' "$pr_branch_prefixes" >&2
+    return 2
+  fi
+
+  if [[ "${CODEX_SAFE_GIT_DRY_RUN:-${CODEX_SAFE_PUSH_DRY_RUN:-}}" == "1" ]]; then
+    printf 'git push origin %s\n' "$branch"
+    return 0
+  fi
+  exec git push origin "$branch"
 }
 
 safe_cherry_pick() {

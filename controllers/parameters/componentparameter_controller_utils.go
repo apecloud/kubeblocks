@@ -95,44 +95,38 @@ func mergeMissingConfigFileParams(dest, expected *parametersv1alpha1.ConfigTempl
 	}
 }
 
-func reconcileParameterValuesIntoSpec(ctx context.Context, cli client.Client, compParam *parametersv1alpha1.ComponentParameter, fetchTask *Task) (bool, error) {
+func reconcileParameterValuesIntoSpec(ctx context.Context, cli client.Client, compParam *parametersv1alpha1.ComponentParameter, fetchTask *Task) (bool, parameters.ParameterValidationErrors, error) {
 	specCopy := compParam.Spec.DeepCopy()
 	configmaps, err := resolveComponentRefConfigMap(ctx, cli, compParam.Namespace, compParam.Spec.ClusterName, compParam.Spec.ComponentName)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	configDescs, paramsDefs, err := parameters.ResolveCmpdParametersDefs(ctx, cli, fetchTask.ComponentDefObj)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	initialParameters, err := classifyManagedParameterInputs(compParam.Spec.Initial, fetchTask.ComponentDefObj, configmaps, configDescs, paramsDefs)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 
 	// Rebuild managed overlays even when Desired has been removed.
 	clearManagedParameterOverlays(specCopy)
 
 	if err := applyParameterInputs(specCopy, compParam.Spec.Initial, initialParameters, false, ctx, cli, fetchTask, configmaps, configDescs, paramsDefs); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if err := applyParameterInputs(specCopy, compParam.Spec.Desired, nil, true, ctx, cli, fetchTask, configmaps, configDescs, paramsDefs); err != nil {
-		var validationErr *parameters.ParameterValidationError
-		if errors.As(err, &validationErr) {
-			return false, &desiredParameterValidationError{validationErr}
-		}
-		return false, err
+		var validationErrors parameters.ParameterValidationErrors
+		errors.As(err, &validationErrors)
+		return false, validationErrors, err
 	}
 
 	if reflect.DeepEqual(compParam.Spec, *specCopy) {
-		return false, nil
+		return false, nil, nil
 	}
 	compParam.Spec = *specCopy
-	return true, cli.Update(ctx, compParam)
-}
-
-type desiredParameterValidationError struct {
-	*parameters.ParameterValidationError
+	return true, nil, cli.Update(ctx, compParam)
 }
 
 func applyParameterInputs(spec *parametersv1alpha1.ComponentParameterSpec,

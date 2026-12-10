@@ -1308,24 +1308,30 @@ spec:
                 - name
                 x-kubernetes-list-type: map
               desiredValidation:
-                description: DesiredValidation reports validation errors for the component's
-                  desired parameter inputs.
+                description: |-
+                  DesiredValidation reports parameters in spec.desired that fail schema validation.
+                  Compare desiredValidation.observedGeneration with metadata.generation to find errors for the current inputs.
+                  Use status.phase with status.observedGeneration to check whether the current configuration was applied.
                 properties:
                   errors:
-                    description: Errors lists validation errors found in the observed
-                      desired inputs.
+                    description: Errors lists all desired parameter schema errors
+                      for the observed generation.
                     items:
-                      description: DesiredParameterValidationError describes an invalid
-                        desired parameter.
+                      description: DesiredParameterValidationError identifies a desired
+                        parameter that failed schema validation.
                       properties:
                         message:
-                          description: Message explains the error.
+                          description: Message describes the rejected input and the
+                            validation error.
                           type: string
                         parameter:
-                          description: Parameter is the name of the invalid parameter.
+                          description: Parameter is the name supplied in spec.desired,
+                            without any array assignment prefix.
                           type: string
                         reason:
-                          description: Reason identifies the validation failure.
+                          description: |-
+                            Reason identifies why the input failed validation. UnknownParameter means the parameter is absent
+                            from the schema. InvalidValue means the value violates the parameter's schema.
                           type: string
                       required:
                       - message
@@ -1334,8 +1340,8 @@ spec:
                       type: object
                     type: array
                   observedGeneration:
-                    description: ObservedGeneration is the ComponentParameter generation
-                      whose desired inputs were validated.
+                    description: ObservedGeneration identifies the ComponentParameter
+                      generation described by these errors.
                     format: int64
                     type: integer
                 required:

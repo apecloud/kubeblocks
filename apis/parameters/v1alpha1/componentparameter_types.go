@@ -279,10 +279,6 @@ type UnmanagedParameterSectionUpdate struct {
 
 // ComponentParameterStatus defines the observed state of ComponentConfiguration
 type ComponentParameterStatus struct {
-	// DesiredValidation reports validation errors for the component's desired parameter inputs.
-	// +optional
-	DesiredValidation *DesiredParameterValidationStatus `json:"desiredValidation,omitempty"`
-
 	// ObservedGeneration is the most recent ComponentParameter generation observed by the controller.
 	//
 	// +optional
@@ -310,6 +306,12 @@ type ComponentParameterStatus struct {
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
+	// DesiredValidation reports parameters in spec.desired that fail schema validation.
+	// Compare desiredValidation.observedGeneration with metadata.generation to find errors for the current inputs.
+	// Use status.phase with status.observedGeneration to check whether the current configuration was applied.
+	// +optional
+	DesiredValidation *DesiredParameterValidationStatus `json:"desiredValidation,omitempty"`
+
 	// ConfigurationItemStatus reports updates to each shared Component config.
 	//
 	// +patchMergeKey=name
@@ -329,24 +331,25 @@ type ComponentParameterStatus struct {
 	Instances []InstanceTemplateParameterStatus `json:"instances,omitempty"`
 }
 
-// DesiredParameterValidationStatus reports errors found while validating desired parameters.
+// DesiredParameterValidationStatus reports schema errors in a revision of spec.desired.
 type DesiredParameterValidationStatus struct {
-	// ObservedGeneration is the ComponentParameter generation whose desired inputs were validated.
+	// ObservedGeneration identifies the ComponentParameter generation described by these errors.
 	ObservedGeneration int64 `json:"observedGeneration"`
 
-	// Errors lists validation errors found in the observed desired inputs.
+	// Errors lists all desired parameter schema errors for the observed generation.
 	Errors []DesiredParameterValidationError `json:"errors"`
 }
 
-// DesiredParameterValidationError describes an invalid desired parameter.
+// DesiredParameterValidationError identifies a desired parameter that failed schema validation.
 type DesiredParameterValidationError struct {
-	// Parameter is the name of the invalid parameter.
+	// Parameter is the name supplied in spec.desired, without any array assignment prefix.
 	Parameter string `json:"parameter"`
 
-	// Reason identifies the validation failure.
+	// Reason identifies why the input failed validation. UnknownParameter means the parameter is absent
+	// from the schema. InvalidValue means the value violates the parameter's schema.
 	Reason string `json:"reason"`
 
-	// Message explains the error.
+	// Message describes the rejected input and the validation error.
 	Message string `json:"message"`
 }
 

@@ -86,7 +86,7 @@ func TestReconcileInitialImmutableArray(t *testing.T) {
 	fetchTask.ComponentDefObj = compDef
 	projectAndApply := func(wantMode string) *corev1.ConfigMap {
 		t.Helper()
-		changed, err := reconcileParameterValuesIntoSpec(ctx, cli, compParam, fetchTask)
+		changed, _, err := reconcileParameterValuesIntoSpec(ctx, cli, compParam, fetchTask)
 		if err != nil || !changed {
 			t.Fatalf("reconcile parameter values: changed=%v, error=%v", changed, err)
 		}

@@ -179,11 +179,11 @@ func (r *ComponentParameterReconciler) reconcileParameterValues(reqCtx intctrlut
 	if compParam.Spec.Initial == nil && compParam.Spec.Desired == nil && !hasManagedParameterOverlays(&compParam.Spec) {
 		return false, false, nil
 	}
-	patched, err := reconcileParameterValuesIntoSpec(reqCtx.Ctx, r.Client, compParam, fetchTask)
+	patched, validationErrors, err := reconcileParameterValuesIntoSpec(reqCtx.Ctx, r.Client, compParam, fetchTask)
 	if err == nil {
 		return patched, patched, nil
 	}
-	if statusErr := r.failWithParameterValues(reqCtx, compParam, err); statusErr != nil {
+	if statusErr := r.failWithParameterValues(reqCtx, compParam, validationErrors, err); statusErr != nil {
 		return false, false, statusErr
 	}
 	return false, true, nil
@@ -202,18 +202,13 @@ func (r *ComponentParameterReconciler) failWithInvalidComponent(reqCtx intctrlut
 	return intctrlutil.Reconciled()
 }
 
-func (r *ComponentParameterReconciler) failWithParameterValues(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter, cause error) error {
+func (r *ComponentParameterReconciler) failWithParameterValues(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter, validationErrors parameters.ParameterValidationErrors, cause error) error {
 	msg := cause.Error()
 	var validation *parametersv1alpha1.DesiredParameterValidationStatus
-	var invalidParameter *desiredParameterValidationError
-	if errors.As(cause, &invalidParameter) {
+	if len(validationErrors) > 0 {
 		validation = &parametersv1alpha1.DesiredParameterValidationStatus{
 			ObservedGeneration: compParam.Generation,
-			Errors: []parametersv1alpha1.DesiredParameterValidationError{{
-				Parameter: invalidParameter.Parameter,
-				Reason:    invalidParameter.Reason,
-				Message:   msg,
-			}},
+			Errors:             validationErrors,
 		}
 	}
 	if compParam.Status.ObservedGeneration == compParam.Generation &&

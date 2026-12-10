@@ -1154,20 +1154,6 @@ Removing an override restores the Component setting.</p>
 <tbody>
 <tr>
 <td>
-<code>desiredValidation</code><br/>
-<em>
-<a href="#parameters.kubeblocks.io/v1alpha1.DesiredParameterValidationStatus">
-DesiredParameterValidationStatus
-</a>
-</em>
-</td>
-<td>
-<em>(Optional)</em>
-<p>DesiredValidation reports validation errors for the component&rsquo;s desired parameter inputs.</p>
-</td>
-</tr>
-<tr>
-<td>
 <code>observedGeneration</code><br/>
 <em>
 int64
@@ -1218,6 +1204,22 @@ string
 <td>
 <em>(Optional)</em>
 <p>Conditions describes the observed state of the Component&rsquo;s parameter configuration.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>desiredValidation</code><br/>
+<em>
+<a href="#parameters.kubeblocks.io/v1alpha1.DesiredParameterValidationStatus">
+DesiredParameterValidationStatus
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>DesiredValidation reports parameters in spec.desired that fail schema validation.
+Compare desiredValidation.observedGeneration with metadata.generation to find errors for the current inputs.
+Use status.phase with status.observedGeneration to check whether the current configuration was applied.</p>
 </td>
 </tr>
 <tr>
@@ -1626,7 +1628,7 @@ ReconcileDetail
 (<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.DesiredParameterValidationStatus">DesiredParameterValidationStatus</a>)
 </p>
 <div>
-<p>DesiredParameterValidationError describes an invalid desired parameter.</p>
+<p>DesiredParameterValidationError identifies a desired parameter that failed schema validation.</p>
 </div>
 <table>
 <thead>
@@ -1644,7 +1646,7 @@ string
 </em>
 </td>
 <td>
-<p>Parameter is the name of the invalid parameter.</p>
+<p>Parameter is the name supplied in spec.desired, without any array assignment prefix.</p>
 </td>
 </tr>
 <tr>
@@ -1655,7 +1657,8 @@ string
 </em>
 </td>
 <td>
-<p>Reason identifies the validation failure.</p>
+<p>Reason identifies why the input failed validation. UnknownParameter means the parameter is absent
+from the schema. InvalidValue means the value violates the parameter&rsquo;s schema.</p>
 </td>
 </tr>
 <tr>
@@ -1666,7 +1669,7 @@ string
 </em>
 </td>
 <td>
-<p>Message explains the error.</p>
+<p>Message describes the rejected input and the validation error.</p>
 </td>
 </tr>
 </tbody>
@@ -1677,7 +1680,7 @@ string
 (<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus</a>)
 </p>
 <div>
-<p>DesiredParameterValidationStatus reports errors found while validating desired parameters.</p>
+<p>DesiredParameterValidationStatus reports schema errors in a revision of spec.desired.</p>
 </div>
 <table>
 <thead>
@@ -1695,7 +1698,7 @@ int64
 </em>
 </td>
 <td>
-<p>ObservedGeneration is the ComponentParameter generation whose desired inputs were validated.</p>
+<p>ObservedGeneration identifies the ComponentParameter generation described by these errors.</p>
 </td>
 </tr>
 <tr>
@@ -1708,7 +1711,7 @@ int64
 </em>
 </td>
 <td>
-<p>Errors lists validation errors found in the observed desired inputs.</p>
+<p>Errors lists all desired parameter schema errors for the observed generation.</p>
 </td>
 </tr>
 </tbody>

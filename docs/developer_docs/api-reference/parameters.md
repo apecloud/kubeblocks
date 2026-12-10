@@ -1154,6 +1154,20 @@ Removing an override restores the Component setting.</p>
 <tbody>
 <tr>
 <td>
+<code>desiredValidation</code><br/>
+<em>
+<a href="#parameters.kubeblocks.io/v1alpha1.DesiredParameterValidationStatus">
+DesiredParameterValidationStatus
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>DesiredValidation reports validation errors for the component&rsquo;s desired parameter inputs.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>observedGeneration</code><br/>
 <em>
 int64
@@ -1602,6 +1616,99 @@ ReconcileDetail
 <td>
 <em>(Optional)</em>
 <p>Provides detailed information about the execution of the configuration change. This field is optional.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<h3 id="parameters.kubeblocks.io/v1alpha1.DesiredParameterValidationError">DesiredParameterValidationError
+</h3>
+<p>
+(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.DesiredParameterValidationStatus">DesiredParameterValidationStatus</a>)
+</p>
+<div>
+<p>DesiredParameterValidationError describes an invalid desired parameter.</p>
+</div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>parameter</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Parameter is the name of the invalid parameter.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>reason</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Reason identifies the validation failure.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>message</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Message explains the error.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<h3 id="parameters.kubeblocks.io/v1alpha1.DesiredParameterValidationStatus">DesiredParameterValidationStatus
+</h3>
+<p>
+(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus</a>)
+</p>
+<div>
+<p>DesiredParameterValidationStatus reports errors found while validating desired parameters.</p>
+</div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>observedGeneration</code><br/>
+<em>
+int64
+</em>
+</td>
+<td>
+<p>ObservedGeneration is the ComponentParameter generation whose desired inputs were validated.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>errors</code><br/>
+<em>
+<a href="#parameters.kubeblocks.io/v1alpha1.DesiredParameterValidationError">
+[]DesiredParameterValidationError
+</a>
+</em>
+</td>
+<td>
+<p>Errors lists validation errors found in the observed desired inputs.</p>
 </td>
 </tr>
 </tbody>

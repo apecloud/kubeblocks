@@ -1307,6 +1307,41 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              desiredValidation:
+                description: DesiredValidation reports validation errors for the component's
+                  desired parameter inputs.
+                properties:
+                  errors:
+                    description: Errors lists validation errors found in the observed
+                      desired inputs.
+                    items:
+                      description: DesiredParameterValidationError describes an invalid
+                        desired parameter.
+                      properties:
+                        message:
+                          description: Message explains the error.
+                          type: string
+                        parameter:
+                          description: Parameter is the name of the invalid parameter.
+                          type: string
+                        reason:
+                          description: Reason identifies the validation failure.
+                          type: string
+                      required:
+                      - message
+                      - parameter
+                      - reason
+                      type: object
+                    type: array
+                  observedGeneration:
+                    description: ObservedGeneration is the ComponentParameter generation
+                      whose desired inputs were validated.
+                    format: int64
+                    type: integer
+                required:
+                - errors
+                - observedGeneration
+                type: object
               instances:
                 description: |-
                   Instances reports the status of parameter changes for each InstanceTemplate with overrides.

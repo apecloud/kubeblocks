@@ -21,6 +21,8 @@ package parameters
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 
 	apiext "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 
@@ -30,6 +32,17 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/parameters/openapi"
 )
 
+// ParameterValidationError identifies an assignment rejected by the parameter schema.
+type ParameterValidationError struct {
+	Parameter string
+	Reason    string
+	err       error
+}
+
+func (e *ParameterValidationError) Error() string {
+	return e.err.Error()
+}
+
 // ValidateComponentParameterAssignments validates parameter assignments when the component
 // has ParametersDefinition JSON schema. Components without schema keep legacy behavior.
 func ValidateComponentParameterAssignments(assignments parametersv1alpha1.ComponentParameters,
@@ -37,11 +50,15 @@ func ValidateComponentParameterAssignments(assignments parametersv1alpha1.Compon
 	if !hasParameterSchema(paramsDefs) {
 		return nil
 	}
-	for key, value := range assignments {
+	for _, key := range slices.Sorted(maps.Keys(assignments)) {
+		value := assignments[key]
 		field := parameterscore.GetValidFieldName(key)
 		paramSchema, ok := findParameterSchema(paramsDefs, field)
 		if !ok {
-			return fmt.Errorf("parameter %s not found in parameters schema", field)
+			return &ParameterValidationError{
+				Parameter: field, Reason: parametersv1alpha1.ParameterValidationReasonUnknownParameter,
+				err: fmt.Errorf("parameter %s not found in parameters schema", field),
+			}
 		}
 		if value == nil {
 			continue
@@ -56,11 +73,14 @@ func ValidateComponentParameterAssignments(assignments parametersv1alpha1.Compon
 			converted, err := common.ConvertStringToInterfaceBySchemaType(schema, map[string]string{name: text})
 			return converted[name], err
 		}))
-		if err != nil {
-			return fmt.Errorf("parameter %s value %q is invalid: %w", field, *value, err)
+		if err == nil {
+			err = common.ValidateDataWithSchema(schema, map[string]any{field: typedValue})
 		}
-		if err := common.ValidateDataWithSchema(schema, map[string]any{field: typedValue}); err != nil {
-			return fmt.Errorf("parameter %s value %q is invalid: %w", field, *value, err)
+		if err != nil {
+			return &ParameterValidationError{
+				Parameter: field, Reason: parametersv1alpha1.ParameterValidationReasonInvalidValue,
+				err: fmt.Errorf("parameter %s value %q is invalid: %w", field, *value, err),
+			}
 		}
 	}
 	return nil

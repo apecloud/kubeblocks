@@ -22,6 +22,7 @@ package parameters
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -116,6 +117,10 @@ func reconcileParameterValuesIntoSpec(ctx context.Context, cli client.Client, co
 		return false, err
 	}
 	if err := applyParameterInputs(specCopy, compParam.Spec.Desired, nil, true, ctx, cli, fetchTask, configmaps, configDescs, paramsDefs); err != nil {
+		var validationErr *parameters.ParameterValidationError
+		if errors.As(err, &validationErr) {
+			return false, &desiredParameterValidationError{validationErr}
+		}
 		return false, err
 	}
 
@@ -124,6 +129,10 @@ func reconcileParameterValuesIntoSpec(ctx context.Context, cli client.Client, co
 	}
 	compParam.Spec = *specCopy
 	return true, cli.Update(ctx, compParam)
+}
+
+type desiredParameterValidationError struct {
+	*parameters.ParameterValidationError
 }
 
 func applyParameterInputs(spec *parametersv1alpha1.ComponentParameterSpec,
@@ -142,7 +151,7 @@ func applyParameterInputs(spec *parametersv1alpha1.ComponentParameterSpec,
 	}
 	classifiedParameters, err := classifyManagedParameterInputs(inputs, fetchTask.ComponentDefObj, configmaps, configDescs, paramsDefs)
 	if err != nil {
-		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "%s", err.Error())
+		return err
 	}
 	for templateName, paramsInFile := range classifiedParameters {
 		configDescriptions := parameters.GetComponentConfigDescriptions(configDescs, templateName)

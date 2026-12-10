@@ -22,6 +22,7 @@ package parameters
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strconv"
 
 	"github.com/pkg/errors"
@@ -148,6 +149,11 @@ func (r *ComponentParameterReconciler) reconcile(reqCtx intctrlutil.RequestCtx, 
 	tasks := generateReconcileTasks(reqCtx, compParam, fetcherTask.ComponentObj.Generation)
 	if len(tasks) == 0 {
 		reqCtx.Log.Info("nothing to reconcile")
+		if compParam.Status.DesiredValidation != nil {
+			patch := client.MergeFromWithOptions(compParam.DeepCopy(), client.MergeFromWithOptimisticLock{})
+			compParam.Status.DesiredValidation = nil
+			return intctrlutil.CheckedRequeueWithError(r.Client.Status().Patch(reqCtx.Ctx, compParam, patch), reqCtx.Log, "")
+		}
 		return intctrlutil.Reconciled()
 	}
 	taskCtx, err := newTaskContext(reqCtx.Ctx, r.Client, compParam, fetcherTask)
@@ -194,15 +200,29 @@ func (r *ComponentParameterReconciler) failWithInvalidComponent(reqCtx intctrlut
 
 func (r *ComponentParameterReconciler) failWithParameterValues(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter, cause error) error {
 	msg := cause.Error()
+	var validation *parametersv1alpha1.DesiredParameterValidationStatus
+	var invalidParameter *desiredParameterValidationError
+	if errors.As(cause, &invalidParameter) {
+		validation = &parametersv1alpha1.DesiredParameterValidationStatus{
+			ObservedGeneration: compParam.Generation,
+			Errors: []parametersv1alpha1.DesiredParameterValidationError{{
+				Parameter: invalidParameter.Parameter,
+				Reason:    invalidParameter.Reason,
+				Message:   msg,
+			}},
+		}
+	}
 	if compParam.Status.ObservedGeneration == compParam.Generation &&
 		compParam.Status.Phase == parametersv1alpha1.CMergeFailedPhase &&
-		compParam.Status.Message == msg {
+		compParam.Status.Message == msg &&
+		reflect.DeepEqual(compParam.Status.DesiredValidation, validation) {
 		return nil
 	}
-	patch := client.MergeFrom(compParam.DeepCopy())
+	patch := client.MergeFromWithOptions(compParam.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	compParam.Status.ObservedGeneration = compParam.Generation
 	compParam.Status.Phase = parametersv1alpha1.CMergeFailedPhase
 	compParam.Status.Message = msg
+	compParam.Status.DesiredValidation = validation
 	return r.Client.Status().Patch(reqCtx.Ctx, compParam, patch)
 }
 
@@ -246,6 +266,7 @@ func (r *ComponentParameterReconciler) updateCompParamStatus(status *parametersv
 	}
 
 	status.ObservedGeneration = generation
+	status.DesiredValidation = nil
 	status.Message = ""
 	status.Phase = aggregatePhase(status.ConfigurationItemStatus)
 	if len(errs) > 0 {

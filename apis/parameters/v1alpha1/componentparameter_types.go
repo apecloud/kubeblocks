@@ -279,6 +279,10 @@ type UnmanagedParameterSectionUpdate struct {
 
 // ComponentParameterStatus defines the observed state of ComponentConfiguration
 type ComponentParameterStatus struct {
+	// DesiredValidation reports validation errors for the component's desired parameter inputs.
+	// +optional
+	DesiredValidation *DesiredParameterValidationStatus `json:"desiredValidation,omitempty"`
+
 	// ObservedGeneration is the most recent ComponentParameter generation observed by the controller.
 	//
 	// +optional
@@ -324,6 +328,32 @@ type ComponentParameterStatus struct {
 	// +listMapKey=name
 	Instances []InstanceTemplateParameterStatus `json:"instances,omitempty"`
 }
+
+// DesiredParameterValidationStatus reports errors found while validating desired parameters.
+type DesiredParameterValidationStatus struct {
+	// ObservedGeneration is the ComponentParameter generation whose desired inputs were validated.
+	ObservedGeneration int64 `json:"observedGeneration"`
+
+	// Errors lists validation errors found in the observed desired inputs.
+	Errors []DesiredParameterValidationError `json:"errors"`
+}
+
+// DesiredParameterValidationError describes an invalid desired parameter.
+type DesiredParameterValidationError struct {
+	// Parameter is the name of the invalid parameter.
+	Parameter string `json:"parameter"`
+
+	// Reason identifies the validation failure.
+	Reason string `json:"reason"`
+
+	// Message explains the error.
+	Message string `json:"message"`
+}
+
+const (
+	ParameterValidationReasonUnknownParameter = "UnknownParameter"
+	ParameterValidationReasonInvalidValue     = "InvalidValue"
+)
 
 // InstanceTemplateParameterStatus reports parameter update status for one InstanceTemplate.
 type InstanceTemplateParameterStatus struct {

@@ -187,7 +187,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 			})).Should(Succeed())
 		})
 
-		It("should fail when desired parameters violate ParametersDefinition schema", func() {
+		DescribeTable("reports and clears desired parameter validation errors", func(parameter, reason string) {
 			_, _, _, _, _ = mockReconcileResource()
 
 			cfgKey := client.ObjectKey{
@@ -202,7 +202,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 			Eventually(testapps.GetAndChangeObj(&testCtx, cfgKey, func(cfg *parametersv1alpha1.ComponentParameter) {
 				cfg.Spec.Desired = &parametersv1alpha1.ParameterInputs{
 					Assignments: map[string]*string{
-						"max_connections": cfgutil.ToPointer("0"),
+						parameter: cfgutil.ToPointer("0"),
 					},
 				}
 			})).Should(Succeed())
@@ -211,10 +211,28 @@ var _ = Describe("ComponentParameter Controller", func() {
 			Eventually(testapps.CheckObj(&testCtx, cfgKey, func(g Gomega, cfg *parametersv1alpha1.ComponentParameter) {
 				g.Expect(cfg.Status.ObservedGeneration).Should(Equal(cfg.Generation))
 				g.Expect(cfg.Status.Phase).Should(BeEquivalentTo(parametersv1alpha1.CMergeFailedPhase))
-				g.Expect(cfg.Status.Message).Should(ContainSubstring("max_connections"))
-				g.Expect(cfg.Status.Message).Should(ContainSubstring("invalid"))
+				g.Expect(cfg.Status.Message).Should(ContainSubstring(parameter))
+				g.Expect(cfg.Status.DesiredValidation).ShouldNot(BeNil())
+				g.Expect(cfg.Status.DesiredValidation.ObservedGeneration).Should(Equal(cfg.Generation))
+				g.Expect(cfg.Status.DesiredValidation.Errors).Should(ConsistOf(parametersv1alpha1.DesiredParameterValidationError{
+					Parameter: parameter,
+					Reason:    reason,
+					Message:   cfg.Status.Message,
+				}))
 			})).Should(Succeed())
-		})
+			By("clearing the rejected override")
+			Eventually(testapps.GetAndChangeObj(&testCtx, cfgKey, func(cfg *parametersv1alpha1.ComponentParameter) {
+				cfg.Spec.Desired = nil
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, cfgKey, func(g Gomega, cfg *parametersv1alpha1.ComponentParameter) {
+				g.Expect(cfg.Status.ObservedGeneration).Should(Equal(cfg.Generation))
+				g.Expect(cfg.Status.Phase).Should(Equal(parametersv1alpha1.CFinishedPhase))
+				g.Expect(cfg.Status.DesiredValidation).Should(BeNil())
+			})).Should(Succeed())
+		},
+			Entry("when a parameter is unknown", "gtid_mod", parametersv1alpha1.ParameterValidationReasonUnknownParameter),
+			Entry("when a value violates its schema", "max_connections", parametersv1alpha1.ParameterValidationReasonInvalidValue),
+		)
 
 		It("should apply desired updates per key over initial parameters in the same file", func() {
 			_, _, comp, _, its := mockReconcileResourceWithInitial(&parametersv1alpha1.ParameterInputs{

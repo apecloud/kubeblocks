@@ -1217,9 +1217,7 @@ DesiredParameterValidationStatus
 </td>
 <td>
 <em>(Optional)</em>
-<p>DesiredValidation reports parameters in spec.desired that fail schema validation.
-Compare desiredValidation.observedGeneration with metadata.generation to find errors for the current inputs.
-Use status.phase with status.observedGeneration to check whether the current configuration was applied.</p>
+<p>DesiredValidation reports parameters in spec.desired that fail schema validation.</p>
 </td>
 </tr>
 <tr>

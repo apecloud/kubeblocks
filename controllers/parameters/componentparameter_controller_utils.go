@@ -95,38 +95,47 @@ func mergeMissingConfigFileParams(dest, expected *parametersv1alpha1.ConfigTempl
 	}
 }
 
-func reconcileParameterValuesIntoSpec(ctx context.Context, cli client.Client, compParam *parametersv1alpha1.ComponentParameter, fetchTask *Task) (bool, parameters.ParameterValidationErrors, error) {
+// reconcileParameterValuesIntoSpec reports whether it updated the spec or reported a failure.
+func (r *ComponentParameterReconciler) reconcileParameterValuesIntoSpec(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter, fetchTask *Task) (bool, error) {
+	if compParam.Spec.Initial == nil && compParam.Spec.Desired == nil && !hasManagedParameterOverlays(&compParam.Spec) {
+		return false, nil
+	}
+
+	ctx, cli := reqCtx.Ctx, r.Client
 	specCopy := compParam.Spec.DeepCopy()
 	configmaps, err := resolveComponentRefConfigMap(ctx, cli, compParam.Namespace, compParam.Spec.ClusterName, compParam.Spec.ComponentName)
 	if err != nil {
-		return false, nil, err
+		return true, r.failWithParameterValues(reqCtx, compParam, nil, err)
 	}
 	configDescs, paramsDefs, err := parameters.ResolveCmpdParametersDefs(ctx, cli, fetchTask.ComponentDefObj)
 	if err != nil {
-		return false, nil, err
+		return true, r.failWithParameterValues(reqCtx, compParam, nil, err)
 	}
 	initialParameters, err := classifyManagedParameterInputs(compParam.Spec.Initial, fetchTask.ComponentDefObj, configmaps, configDescs, paramsDefs)
 	if err != nil {
-		return false, nil, err
+		return true, r.failWithParameterValues(reqCtx, compParam, nil, err)
 	}
 
 	// Rebuild managed overlays even when Desired has been removed.
 	clearManagedParameterOverlays(specCopy)
 
 	if err := applyParameterInputs(specCopy, compParam.Spec.Initial, initialParameters, false, ctx, cli, fetchTask, configmaps, configDescs, paramsDefs); err != nil {
-		return false, nil, err
+		return true, r.failWithParameterValues(reqCtx, compParam, nil, err)
 	}
 	if err := applyParameterInputs(specCopy, compParam.Spec.Desired, nil, true, ctx, cli, fetchTask, configmaps, configDescs, paramsDefs); err != nil {
 		var validationErrors parameters.ParameterValidationErrors
 		errors.As(err, &validationErrors)
-		return false, validationErrors, err
+		return true, r.failWithParameterValues(reqCtx, compParam, validationErrors, err)
 	}
 
 	if reflect.DeepEqual(compParam.Spec, *specCopy) {
-		return false, nil, nil
+		return false, nil
 	}
 	compParam.Spec = *specCopy
-	return true, nil, cli.Update(ctx, compParam)
+	if err := cli.Update(ctx, compParam); err != nil {
+		return true, r.failWithParameterValues(reqCtx, compParam, nil, err)
+	}
+	return true, nil
 }
 
 func applyParameterInputs(spec *parametersv1alpha1.ComponentParameterSpec,

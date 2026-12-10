@@ -1308,10 +1308,8 @@ spec:
                 - name
                 x-kubernetes-list-type: map
               desiredValidation:
-                description: |-
-                  DesiredValidation reports parameters in spec.desired that fail schema validation.
-                  Compare desiredValidation.observedGeneration with metadata.generation to find errors for the current inputs.
-                  Use status.phase with status.observedGeneration to check whether the current configuration was applied.
+                description: DesiredValidation reports parameters in spec.desired
+                  that fail schema validation.
                 properties:
                   errors:
                     description: Errors lists all desired parameter schema errors

@@ -149,7 +149,10 @@ func (r *ComponentParameterReconciler) reconcile(reqCtx intctrlutil.RequestCtx, 
 	if compParam.Status.DesiredValidation != nil {
 		patch := client.MergeFromWithOptions(compParam.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		compParam.Status.DesiredValidation = nil
-		return intctrlutil.CheckedRequeueWithError(r.Client.Status().Patch(reqCtx.Ctx, compParam, patch), reqCtx.Log, "")
+		if err := r.Client.Status().Patch(reqCtx.Ctx, compParam, patch); err != nil {
+			return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "")
+		}
+		return intctrlutil.Reconciled()
 	}
 
 	tasks := generateReconcileTasks(reqCtx, compParam, fetcherTask.ComponentObj.Generation)

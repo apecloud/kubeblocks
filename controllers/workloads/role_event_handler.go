@@ -32,9 +32,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
@@ -231,12 +233,6 @@ func (h *RoleEventHandler) emitRoleProbeFailureEvents(ctx context.Context, cli c
 }
 
 func (h *RoleEventHandler) handleInstanceSetRoleProbe(ctx context.Context, cli client.Client, pod *corev1.Pod, itsName string, result *roleEventResult) (bool, error) {
-	if !acceptRoleProbeEvent(pod, result.Version, result.parsed) {
-		result.Result = "skipped"
-		result.Reason = "staleRoleEventVersion"
-		return true, nil
-	}
-
 	its := &workloads.InstanceSet{}
 	if err := cli.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: itsName}, its); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -253,8 +249,21 @@ func (h *RoleEventHandler) handleInstanceSetRoleProbe(ctx context.Context, cli c
 	role, defined := roleMap[result.Role]
 	result.RoleDefined = defined
 
-	if defined && role.IsExclusive {
+	exclusive := defined && role.IsExclusive
+	cleanupRetry := !acceptRoleProbeEvent(pod, result.Version, result.parsed)
+	if cleanupRetry && !isSameExclusiveRoleCleanupRetry(pod, result.Role, exclusive, result.Version, result.parsed) {
+		result.Result = "skipped"
+		result.Reason = "staleRoleEventVersion"
+		return true, nil
+	}
+
+	if exclusive {
 		if !result.parsed.hasAuthoritativeVersion {
+			if !cleanupRetry && !acceptSingleTokenExclusiveClaim(pod, result.Version) {
+				result.Result = "skipped"
+				result.Reason = "staleExclusiveRoleStripVersion"
+				return true, nil
+			}
 			held, err := versionedPeerHoldsExclusiveRole(ctx, cli, *its, pod.Name, result.Role)
 			if err != nil {
 				result.Result = "failed"
@@ -281,13 +290,15 @@ func (h *RoleEventHandler) handleInstanceSetRoleProbe(ctx context.Context, cli c
 		}
 	}
 
-	if err := updatePodRoleLabel(ctx, cli, pod, result.Role, defined, result.Version, result.parsed); err != nil {
-		result.Result = "failed"
-		result.Reason = "updatePodRoleLabelError"
-		return false, err
+	if !cleanupRetry {
+		if err := updatePodRoleLabel(ctx, cli, pod, result.Role, defined, result.Version, result.parsed); err != nil {
+			result.Result = "failed"
+			result.Reason = "updatePodRoleLabelError"
+			return false, err
+		}
 	}
 
-	if defined && role.IsExclusive {
+	if exclusive {
 		result.ExclusiveClean = true
 		if err := removeExclusiveRoleLabels(ctx, cli, *its, pod.Name, result.Role, result.Version, result.parsed); err != nil {
 			result.Result = "failed"
@@ -407,7 +418,14 @@ func acceptRoleProbeEvent(pod *corev1.Pod, eventVersion string, parsed roleProbe
 	if podAnnotation(pod, constant.LastRoleAuthoritativeVersionAnnotationKey) != "" {
 		return false
 	}
-	last := podAnnotation(pod, constant.LastRoleEventVersionAnnotationKey)
+	return acceptEventTimeAfter(eventVersion, podAnnotation(pod, constant.LastRoleEventVersionAnnotationKey))
+}
+
+func acceptSingleTokenExclusiveClaim(pod *corev1.Pod, eventVersion string) bool {
+	return acceptEventTimeAfter(eventVersion, podAnnotation(pod, constant.LastRoleExclusiveStripVersionAnnotationKey))
+}
+
+func acceptEventTimeAfter(eventVersion, last string) bool {
 	if last == "" {
 		return true
 	}
@@ -420,6 +438,19 @@ func acceptRoleProbeEvent(pod *corev1.Pod, eventVersion string, parsed roleProbe
 		return true
 	}
 	return eventV > lastV
+}
+
+// The Pod update and the peer updates are separate writes. An exact replay
+// may finish cleanup only while the Pod still holds the accepted exclusive role.
+func isSameExclusiveRoleCleanupRetry(pod *corev1.Pod, roleName string, isExclusive bool, eventVersion string, parsed roleProbeOutput) bool {
+	if !isExclusive || pod.Labels[constant.RoleLabelKey] != roleName {
+		return false
+	}
+	lastAuthoritative := podAnnotation(pod, constant.LastRoleAuthoritativeVersionAnnotationKey)
+	if parsed.hasAuthoritativeVersion {
+		return lastAuthoritative == strconv.FormatUint(parsed.authoritativeVersion, 10)
+	}
+	return lastAuthoritative == "" && podAnnotation(pod, constant.LastRoleEventVersionAnnotationKey) == eventVersion
 }
 
 func composeRoleMap(roles []workloads.ReplicaRole) map[string]workloads.ReplicaRole {
@@ -479,65 +510,55 @@ func updatePodRoleLabel(ctx context.Context, cli client.Client, pod *corev1.Pod,
 	return cli.Update(ctx, newPod)
 }
 
-// removeExclusiveRoleLabels strips the exclusive role label from peers when
-// a new owner of the exclusive role has been accepted. Peer-cleanup
-// behavior is path-specific:
-//
-//   - Single-token (EventTime) path: each accepted strip also stamps the peer's
-//     LastRoleEventVersionAnnotationKey with the cleanup event's EventTime
-//     micros. Without this stamp, a delayed single-token event from the demoted
-//     primary whose EventTime is older than the cleanup event but newer
-//     than the peer's own previous annotation would still pass the gate
-//     and write the exclusive role back. Stamping is the one-way ratchet
-//     the single-token stream relies on.
-//   - Versioned path: each accepted strip leaves the peer's
-//     LastRoleAuthoritativeVersionAnnotationKey untouched. The role version is
-//     a per-pod monotonically increasing number; stamping the peer with
-//     the new primary's role version (which originated from a different
-//     pod's kbagent) would let the strict-newer gate later reject a
-//     legitimate event from the peer at the same role epoch — for
-//     example after failover the demoted pod's next event is
-//     `secondary <same-epoch>`. The peer's own previous role-version annotation
-//     is already a sufficient staleness anchor for queued events from the
-//     demoted primary, because those events' versions are <= the peer's
-//     recorded version.
-//
-// Whether to strip is still decided per peer by the same gate: a peer that
-// has already advanced past the new event on the matching key is left
-// alone.
+// removeExclusiveRoleLabels strips eligible peers without advancing their own
+// probe versions. Single-token cleanup records a separate watermark so a peer
+// can still report its demotion while delayed exclusive claims are rejected.
 func removeExclusiveRoleLabels(ctx context.Context, cli client.Client, its workloads.InstanceSet, newPodName, roleName string, eventVersion string, parsed roleProbeOutput) error {
-	labels := map[string]string{
+	selector := labels.SelectorFromSet(labels.Set{
 		constant.AppManagedByLabelKey:          constant.AppName,
 		instanceset.WorkloadsManagedByLabelKey: workloads.InstanceSetKind,
 		instanceset.WorkloadsInstanceLabelKey:  its.Name,
 		constant.RoleLabelKey:                  roleName,
-	}
+	})
 	var pods corev1.PodList
-	if err := cli.List(ctx, &pods, client.InNamespace(its.Namespace), client.MatchingLabels(labels)); err != nil {
+	if err := cli.List(ctx, &pods, client.InNamespace(its.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
 		return err
 	}
 
 	var errs []error
-	for i, pod := range pods.Items {
-		if pod.Name == newPodName {
-			continue
-		}
-		if !acceptRoleProbeEvent(&pod, eventVersion, parsed) {
+	for i := range pods.Items {
+		peer := &pods.Items[i]
+		if peer.Name == newPodName {
 			continue
 		}
 
-		newPod := pods.Items[i].DeepCopy()
-		if _, has := newPod.Labels[constant.RoleLabelKey]; !has {
-			continue
-		}
-		delete(newPod.Labels, constant.RoleLabelKey)
-		if !parsed.hasAuthoritativeVersion {
-			if newPod.Annotations == nil {
-				newPod.Annotations = map[string]string{}
+		firstAttempt := true
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			current := peer
+			if !firstAttempt {
+				current = &corev1.Pod{}
+				if err := cli.Get(ctx, client.ObjectKeyFromObject(peer), current); err != nil {
+					return client.IgnoreNotFound(err)
+				}
+				if current.UID != peer.UID || !selector.Matches(labels.Set(current.Labels)) {
+					return nil
+				}
 			}
-			newPod.Annotations[constant.LastRoleEventVersionAnnotationKey] = eventVersion
-		}
-		if err := cli.Update(ctx, newPod); err != nil {
+			firstAttempt = false
+			if !acceptRoleProbeEvent(current, eventVersion, parsed) {
+				return nil
+			}
+			newPod := current.DeepCopy()
+			delete(newPod.Labels, constant.RoleLabelKey)
+			if !parsed.hasAuthoritativeVersion {
+				if newPod.Annotations == nil {
+					newPod.Annotations = map[string]string{}
+				}
+				newPod.Annotations[constant.LastRoleExclusiveStripVersionAnnotationKey] = eventVersion
+			}
+			return client.IgnoreNotFound(cli.Update(ctx, newPod))
+		})
+		if err != nil {
 			errs = append(errs, err)
 		}
 	}

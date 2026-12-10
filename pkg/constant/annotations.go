@@ -36,11 +36,13 @@ const (
 	// versioned stdout (`<role> <roleVersion>`) is tracked separately via
 	// LastRoleAuthoritativeVersionAnnotationKey.
 	LastRoleEventVersionAnnotationKey = "apps.kubeblocks.io/last-role-snapshot-version"
+	// LastRoleExclusiveStripVersionAnnotationKey records the EventTime micros of
+	// the last single-token peer event that stripped this Pod's exclusive role.
+	// It gates only subsequent single-token exclusive-role claims on this Pod.
+	LastRoleExclusiveStripVersionAnnotationKey = "apps.kubeblocks.io/last-role-exclusive-strip-version"
 	// LastRoleAuthoritativeVersionAnnotationKey records the authoritative uint64
 	// roleVersion from the most recent versioned roleProbe result the
-	// controller accepted on a Pod. The two annotation keys never share
-	// semantics: single-token results read/write only the EventTime key and
-	// versioned results read/write only the roleVersion key.
+	// controller accepted on a Pod.
 	LastRoleAuthoritativeVersionAnnotationKey = "apps.kubeblocks.io/last-role-authoritative-version"
 	ComponentScaleInAnnotationKey             = "apps.kubeblocks.io/component-scale-in" // ComponentScaleInAnnotationKey specifies whether the component is scaled in
 

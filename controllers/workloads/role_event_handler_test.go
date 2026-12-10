@@ -23,18 +23,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
@@ -235,7 +238,7 @@ func TestRoleEventHandlerIgnoresNonRoleProbeEvent(t *testing.T) {
 	}
 }
 
-func TestRoleEventHandlerHandlesInstanceSetSingleTokenAndExclusiveCleanupStampsPeerAnnotation(t *testing.T) {
+func TestRoleEventHandlerSingleTokenCleanupStampsOnlyPeerStripVersion(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	leader := workloads.ReplicaRole{Name: "leader", IsExclusive: true}
@@ -262,12 +265,9 @@ func TestRoleEventHandlerHandlesInstanceSetSingleTokenAndExclusiveCleanupStampsP
 
 	wantSingleToken := fmt.Sprintf("%d", event.EventTime.UnixMicro())
 	assertPodRole(t, ctx, cli, pod, "leader", wantSingleToken)
-	// Peer's exclusive role label is stripped. Single-token cleanup also stamps
-	// the peer's LastRoleEventVersionAnnotationKey with the cleanup event's
-	// EventTime: without this stamp a delayed single-token event from the demoted
-	// primary whose EventTime is older than the cleanup but newer than the
-	// peer's own previous annotation would slip back through the gate.
-	assertPodRole(t, ctx, cli, otherPod, "", wantSingleToken)
+	assertPodRole(t, ctx, cli, otherPod, "", "")
+	assertPodAnnotation(t, ctx, cli, otherPod, constant.LastRoleExclusiveStripVersionAnnotationKey, wantSingleToken)
+	assertPodLastRoleVersion(t, ctx, cli, otherPod, "")
 	assertPodLastRoleAuthoritativeVersion(t, ctx, cli, otherPod, "")
 }
 
@@ -429,9 +429,150 @@ func TestRoleEventHandlerSingleTokenExclusiveEventAcceptedWhenNoVersionedPeerHol
 
 	wantSingleToken := fmt.Sprintf("%d", event.EventTime.UnixMicro())
 	assertPodRole(t, ctx, cli, singleTokenPod, "leader", wantSingleToken)
-	// single-token peer stripped + single-token annotation stamped per the
-	// single-token-path one-way ratchet contract.
-	assertPodRole(t, ctx, cli, singleTokenPeer, "", wantSingleToken)
+	assertPodRole(t, ctx, cli, singleTokenPeer, "", "1000000")
+	assertPodAnnotation(t, ctx, cli, singleTokenPeer, constant.LastRoleExclusiveStripVersionAnnotationKey, wantSingleToken)
+}
+
+func TestRoleEventHandlerDemotionAfterSwitchoverConflict(t *testing.T) {
+	for _, demoteTime := range []int64{150, 200} {
+		t.Run(strconv.FormatInt(demoteTime, 10), func(t *testing.T) {
+			ctx := t.Context()
+			base, oldPrimary, newPrimary := roleSwitchover(t, "100")
+			demote := roleProbeAt(oldPrimary, "secondary", demoteTime)
+			promote := roleProbeAt(newPrimary, "primary", 200)
+			cli := interceptor.NewClient(base, interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					// Promote and strip the old primary between the demotion worker's Get and Update.
+					handleRoleEvent(t, ctx, c, promote)
+					return c.Update(ctx, obj, opts...)
+				},
+			})
+			_, err := (&RoleEventHandler{}).Handle(cli, intctrlutil.RequestCtx{Ctx: ctx, Log: logr.Discard()}, nil, demote)
+			if !apierrors.IsConflict(err) {
+				t.Fatalf("expected demotion to conflict with peer cleanup, got %v", err)
+			}
+
+			handleRoleEvent(t, ctx, base, demote)
+			assertPodRole(t, ctx, base, oldPrimary, "secondary", strconv.FormatInt(demoteTime, 10))
+			assertPodRole(t, ctx, base, newPrimary, "primary", "200")
+		})
+	}
+}
+
+func TestRoleEventHandlerRejectsStrippedExclusiveClaim(t *testing.T) {
+	ctx := t.Context()
+	cli, oldPrimary, newPrimary := roleSwitchover(t, "100")
+	assertStaleClaim := func(staleTime int64) {
+		t.Helper()
+		event := roleProbeAt(oldPrimary, "primary", staleTime)
+		result := &roleEventResult{Pod: client.ObjectKeyFromObject(oldPrimary), Version: strconv.FormatInt(staleTime, 10)}
+		handled, err := (&RoleEventHandler{}).handleRoleProbeEvent(ctx, cli, event, result)
+		if err != nil || !handled || result.Result != "skipped" || result.Reason != "staleExclusiveRoleStripVersion" {
+			t.Errorf("primary@%d: handled=%t, result=%s/%s, err=%v", staleTime, handled, result.Result, result.Reason, err)
+		}
+		assertPodRole(t, ctx, cli, oldPrimary, "", "")
+	}
+
+	handleRoleEvent(t, ctx, cli, roleProbeAt(newPrimary, "primary", 200))
+	assertStaleClaim(150)
+	assertPodRole(t, ctx, cli, newPrimary, "primary", "200")
+
+	handleRoleEvent(t, ctx, cli, roleProbeAt(newPrimary, "secondary", 300))
+	assertPodRole(t, ctx, cli, newPrimary, "secondary", "300")
+	assertStaleClaim(200) // No primary currently holds the role.
+
+	handleRoleEvent(t, ctx, cli, roleProbeAt(oldPrimary, "primary", 400))
+	assertPodRole(t, ctx, cli, oldPrimary, "primary", "400")
+}
+
+func TestRoleEventHandlerSwitchoverWithClockSkew(t *testing.T) {
+	ctx := t.Context()
+	cli, oldPrimary, newPrimary := roleSwitchover(t, "1000")
+	handleRoleEvent(t, ctx, cli, roleProbeAt(newPrimary, "primary", 950))
+	assertPodRole(t, ctx, cli, newPrimary, "primary", "950")
+	handleRoleEvent(t, ctx, cli, roleProbeAt(oldPrimary, "secondary", 1050))
+	assertPodRole(t, ctx, cli, oldPrimary, "secondary", "1050")
+	assertPodRole(t, ctx, cli, newPrimary, "primary", "950")
+}
+
+func TestRemoveExclusiveRoleLabelsRechecksPeerAfterConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name, role  string
+		version     int64
+		wantRole    string
+		wantUpdates int
+	}{
+		{"peer still eligible", "primary", 110, "", 2},
+		{"peer already demoted", "secondary", 110, "secondary", 1},
+		{"peer has newer claim", "primary", 210, "primary", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			base, peer, newPrimary := roleSwitchover(t, "100")
+			updates := 0
+			cli := interceptor.NewClient(base, interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if obj.GetName() == peer.Name {
+						updates++
+						if updates == 1 {
+							// Advance the peer's resourceVersion after List, before cleanup's Update.
+							handleRoleEvent(t, ctx, c, roleProbeAt(peer, tc.role, tc.version))
+						}
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			})
+			its := workloads.InstanceSet{ObjectMeta: metav1.ObjectMeta{Namespace: peer.Namespace, Name: "mssql"}}
+			if err := removeExclusiveRoleLabels(ctx, cli, its, newPrimary.Name, "primary", "200", roleProbeOutput{role: "primary"}); err != nil {
+				t.Fatalf("cleanup failed: %v", err)
+			}
+			assertPodRole(t, ctx, base, peer, tc.wantRole, strconv.FormatInt(tc.version, 10))
+			if updates != tc.wantUpdates {
+				t.Errorf("got %d peer updates, want %d", updates, tc.wantUpdates)
+			}
+		})
+	}
+}
+
+func TestRoleEventHandlerReplaysOnlyUnfinishedExclusiveCleanup(t *testing.T) {
+	for _, tc := range []struct{ output, annotation, version string }{
+		{"primary", constant.LastRoleEventVersionAnnotationKey, "200"},
+		{"primary 5", constant.LastRoleAuthoritativeVersionAnnotationKey, "5"},
+	} {
+		t.Run(tc.output, func(t *testing.T) {
+			ctx := t.Context()
+			base, oldPrimary, newPrimary := roleSwitchover(t, "100")
+			selfWrites := 0
+			failCleanup := true
+			cli := interceptor.NewClient(base, interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if obj.GetName() == newPrimary.Name {
+						selfWrites++
+					}
+					if obj.GetName() == oldPrimary.Name && failCleanup {
+						failCleanup = false
+						return apierrors.NewServiceUnavailable("peer update unavailable")
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			})
+			promote := roleProbeAt(newPrimary, tc.output, 200)
+			_, err := (&RoleEventHandler{}).Handle(cli, intctrlutil.RequestCtx{Ctx: ctx, Log: logr.Discard()}, nil, promote)
+			if !apierrors.IsServiceUnavailable(err) {
+				t.Fatalf("expected interrupted cleanup, got %v", err)
+			}
+			assertPodRole(t, ctx, base, newPrimary, "primary", "")
+			assertPodAnnotation(t, ctx, base, newPrimary, tc.annotation, tc.version)
+			assertPodRole(t, ctx, base, oldPrimary, "primary", "100")
+
+			handleRoleEvent(t, ctx, cli, promote)
+			assertPodRole(t, ctx, base, newPrimary, "primary", "")
+			assertPodRole(t, ctx, base, oldPrimary, "", "100")
+			if selfWrites != 1 {
+				t.Errorf("got %d writes to the new primary, want only the original promotion", selfWrites)
+			}
+		})
+	}
 }
 
 func TestRoleEventHandlerVersionedExclusiveEventBlockedByPeerWithNewerVersionedVersion(t *testing.T) {
@@ -1015,7 +1156,7 @@ func handleRoleEvent(t *testing.T, ctx context.Context, cli client.Client, event
 	return handled
 }
 
-func roleEventFakeClient(t *testing.T, objects ...client.Object) client.Client {
+func roleEventFakeClient(t *testing.T, objects ...client.Object) client.WithWatch {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
@@ -1028,6 +1169,22 @@ func roleEventFakeClient(t *testing.T, objects ...client.Object) client.Client {
 		t.Fatalf("add workloads scheme: %v", err)
 	}
 	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+}
+
+func roleSwitchover(t *testing.T, oldPrimaryVersion string) (client.WithWatch, *corev1.Pod, *corev1.Pod) {
+	t.Helper()
+	its := &workloads.InstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "mssql"},
+		Spec:       workloads.InstanceSetSpec{Roles: []workloads.ReplicaRole{{Name: "primary", IsExclusive: true}, {Name: "secondary"}}},
+	}
+	oldPrimary := roleEventPod(its.Namespace, "mssql-0", "uid-0", instanceSetRoleLabels(its.Name, "primary"))
+	oldPrimary.Annotations = map[string]string{constant.LastRoleEventVersionAnnotationKey: oldPrimaryVersion}
+	newPrimary := roleEventPod(its.Namespace, "mssql-1", "uid-1", instanceSetRoleLabels(its.Name, "secondary"))
+	return roleEventFakeClient(t, its, oldPrimary, newPrimary), oldPrimary, newPrimary
+}
+
+func roleProbeAt(pod *corev1.Pod, output string, micros int64) *corev1.Event {
+	return roleProbeEvent(pod.Namespace, fmt.Sprintf("%s-%d", pod.Name, micros), pod, output, time.UnixMicro(micros))
 }
 
 func roleEventPod(namespace, name, uid string, labels map[string]string) *corev1.Pod {
@@ -1134,8 +1291,8 @@ func assertPodRole(t *testing.T, ctx context.Context, cli client.Client, pod *co
 		t.Fatalf("get pod failed: %v", err)
 	}
 	if role == "" {
-		if stored.Labels[constant.RoleLabelKey] != "" {
-			t.Fatalf("expected role label to be empty, got %q", stored.Labels[constant.RoleLabelKey])
+		if value, present := stored.Labels[constant.RoleLabelKey]; present {
+			t.Fatalf("expected no role label on %s, got %q", pod.Name, value)
 		}
 	} else if stored.Labels[constant.RoleLabelKey] != role {
 		t.Fatalf("expected role %q, got %q", role, stored.Labels[constant.RoleLabelKey])
@@ -1147,22 +1304,21 @@ func assertPodRole(t *testing.T, ctx context.Context, cli client.Client, pod *co
 
 func assertPodLastRoleVersion(t *testing.T, ctx context.Context, cli client.Client, pod *corev1.Pod, version string) {
 	t.Helper()
-	var stored corev1.Pod
-	if err := cli.Get(ctx, client.ObjectKeyFromObject(pod), &stored); err != nil {
-		t.Fatalf("get pod failed: %v", err)
-	}
-	if stored.Annotations[constant.LastRoleEventVersionAnnotationKey] != version {
-		t.Fatalf("expected single-token version %q, got %q", version, stored.Annotations[constant.LastRoleEventVersionAnnotationKey])
-	}
+	assertPodAnnotation(t, ctx, cli, pod, constant.LastRoleEventVersionAnnotationKey, version)
 }
 
 func assertPodLastRoleAuthoritativeVersion(t *testing.T, ctx context.Context, cli client.Client, pod *corev1.Pod, version string) {
+	t.Helper()
+	assertPodAnnotation(t, ctx, cli, pod, constant.LastRoleAuthoritativeVersionAnnotationKey, version)
+}
+
+func assertPodAnnotation(t *testing.T, ctx context.Context, cli client.Client, pod *corev1.Pod, key, want string) {
 	t.Helper()
 	var stored corev1.Pod
 	if err := cli.Get(ctx, client.ObjectKeyFromObject(pod), &stored); err != nil {
 		t.Fatalf("get pod failed: %v", err)
 	}
-	if stored.Annotations[constant.LastRoleAuthoritativeVersionAnnotationKey] != version {
-		t.Fatalf("expected authoritative role version %q, got %q", version, stored.Annotations[constant.LastRoleAuthoritativeVersionAnnotationKey])
+	if got := stored.Annotations[key]; got != want {
+		t.Fatalf("%s: annotation %s = %q, want %q", pod.Name, key, got, want)
 	}
 }

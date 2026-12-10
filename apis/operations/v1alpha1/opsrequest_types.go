@@ -1130,10 +1130,6 @@ type ActionTask struct {
 
 // LastComponentConfiguration can be used to track and compare the desired state of the Component over time.
 type LastComponentConfiguration struct {
-	// Reconfigure records the parameter changes made by this operation for the component.
-	// +optional
-	Reconfigure *LastReconfigureConfiguration `json:"reconfigure,omitempty"`
-
 	// Records the `replicas` of the Component prior to any changes.
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
@@ -1174,26 +1170,25 @@ type LastComponentConfiguration struct {
 	// Records the name of the ComponentDefinition prior to any changes.
 	// +optional
 	ComponentDefinitionName string `json:"componentDefinitionName,omitempty"`
+
+	// ParameterOverrides contains the previous overrides for the parameters targeted by this operation.
+	// +optional
+	ParameterOverrides *LastParameterOverrides `json:"parameterOverrides,omitempty"`
 }
 
-// LastReconfigureConfiguration records the parameter state needed to recover a reconfiguration.
-type LastReconfigureConfiguration struct {
-	// PreviousDesired records the managed overrides for parameters changed by this operation.
-	// +optional
-	PreviousDesired *parametersv1alpha1.ParameterInputs `json:"previousDesired,omitempty"`
+// LastParameterOverrides describes the affected parameter overrides before a Reconfiguring operation.
+type LastParameterOverrides struct {
+	// Generation identifies the ComponentParameter revision from which these overrides were read.
+	Generation int64 `json:"generation"`
 
-	// BaseGeneration is the ComponentParameter generation before the parameter write.
+	// Assignments lists the parameter values explicitly set before the operation.
 	// +optional
-	BaseGeneration int64 `json:"baseGeneration,omitempty"`
+	Assignments map[string]*string `json:"assignments,omitempty"`
 
-	// SubmittedGeneration is the generation returned by the parameter write or the earliest
-	// possible generation when the submitted values are observed after an interrupted write.
+	// Updates lists the explicit Set and Remove updates in their original order.
+	// An update takes precedence over an assignment for the same parameter.
 	// +optional
-	SubmittedGeneration int64 `json:"submittedGeneration,omitempty"`
-
-	// FailureMessage records a submission or validation failure before any overrides are restored.
-	// +optional
-	FailureMessage string `json:"failureMessage,omitempty"`
+	Updates []parametersv1alpha1.ParameterUpdate `json:"updates,omitempty"`
 }
 
 // LastInstanceConfiguration records an instance before an operation.
@@ -1241,6 +1236,9 @@ type OpsRequestComponentStatus struct {
 	ProgressDetails []ProgressStatusDetail `json:"progressDetails,omitempty"`
 
 	// Provides an explanation for the Component being in its current state.
+	// For Reconfiguring, ParameterConflict means the change could not proceed against the current parameter configuration.
+	// ParameterValidationFailed means one or more requested parameters failed validation.
+	// ParameterGenerationUnconfirmed indicates that the exact parameter generation is unavailable.
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Reason string `json:"reason,omitempty" protobuf:"bytes,5,opt,name=reason"`
@@ -1249,6 +1247,12 @@ type OpsRequestComponentStatus struct {
 	// +kubebuilder:validation:MaxLength=32768
 	// +optional
 	Message string `json:"message,omitempty" protobuf:"bytes,6,opt,name=message"`
+
+	// ParameterGeneration identifies the ComponentParameter generation associated with the requested parameter change.
+	// The field is set when the operation can confirm that generation. A request that leaves the values
+	// unchanged uses the existing generation.
+	// +optional
+	ParameterGeneration int64 `json:"parameterGeneration,omitempty"`
 }
 
 type PreCheckResult struct {

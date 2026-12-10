@@ -4044,6 +4044,13 @@ spec:
                         about this operation.
                       maxLength: 32768
                       type: string
+                    parameterGeneration:
+                      description: |-
+                        ParameterGeneration identifies the ComponentParameter generation associated with the requested parameter change.
+                        The field is set when the operation can confirm that generation. A request that leaves the values
+                        unchanged uses the existing generation.
+                      format: int64
+                      type: integer
                     phase:
                       description: Records the current phase of the Component, mirroring
                         `cluster.status.components[componentName].phase`.
@@ -4156,8 +4163,11 @@ spec:
                           rule: has(self.objectKey) || has(self.actionName)
                       type: array
                     reason:
-                      description: Provides an explanation for the Component being
-                        in its current state.
+                      description: |-
+                        Provides an explanation for the Component being in its current state.
+                        For Reconfiguring, ParameterConflict means the change could not proceed against the current parameter configuration.
+                        ParameterValidationFailed means one or more requested parameters failed validation.
+                        ParameterGenerationUnconfirmed indicates that the exact parameter generation is unavailable.
                       maxLength: 1024
                       type: string
                   type: object
@@ -6582,158 +6592,47 @@ spec:
                           items:
                             type: string
                           type: array
-                        reconfigure:
-                          description: Reconfigure records the parameter changes made
-                            by this operation for the component.
+                        parameterOverrides:
+                          description: ParameterOverrides contains the previous overrides
+                            for the parameters targeted by this operation.
                           properties:
-                            baseGeneration:
-                              description: BaseGeneration is the ComponentParameter
-                                generation before the parameter write.
-                              format: int64
-                              type: integer
-                            failureMessage:
-                              description: FailureMessage records a submission or
-                                validation failure before any overrides are restored.
-                              type: string
-                            previousDesired:
-                              description: PreviousDesired records the managed overrides
-                                for parameters changed by this operation.
-                              properties:
-                                assignments:
-                                  additionalProperties:
-                                    type: string
-                                  description: |-
-                                    Specifies the values to set for the component's parameters.
-
-                                    A null value lets the parameter use its default when there is no explicit update for it.
-                                  type: object
-                                unmanagedUpdates:
-                                  description: UnmanagedUpdates is the advanced path
-                                    for parameters not defined in ParametersDefinition.
-                                  items:
-                                    description: UnmanagedParameterUpdate describes
-                                      unmanaged parameter updates scoped to a target
-                                      template and file.
-                                    properties:
-                                      file:
-                                        description: File is the target config file
-                                          name under the template.
-                                        type: string
-                                      template:
-                                        description: Template is the target config
-                                          template name.
-                                        type: string
-                                      updates:
-                                        description: Updates are the unmanaged parameter
-                                          changes to apply within the target file
-                                          scope.
-                                        items:
-                                          description: UnmanagedParameterSectionUpdate
-                                            describes unmanaged parameter updates
-                                            scoped to an optional section within a
-                                            file.
-                                          properties:
-                                            section:
-                                              description: Section optionally identifies
-                                                a nested scope for formats that support
-                                                it.
-                                              type: string
-                                            updates:
-                                              description: Updates are the unmanaged
-                                                parameter changes to apply within
-                                                the target section scope.
-                                              items:
-                                                description: ParameterUpdate is an
-                                                  explicit parameter update.
-                                                properties:
-                                                  key:
-                                                    description: Key is the logical
-                                                      parameter key defined in ParametersDefinition.
-                                                    type: string
-                                                  type:
-                                                    description: Type defines the
-                                                      update type.
-                                                    type: string
-                                                  value:
-                                                    description: Value is used by
-                                                      set/update style operations.
-                                                    type: string
-                                                required:
-                                                - key
-                                                - type
-                                                type: object
-                                              type: array
-                                          type: object
-                                        type: array
-                                    required:
-                                    - file
-                                    - template
-                                    type: object
-                                  type: array
-                                updates:
-                                  description: |-
-                                    Lists the parameters to set or remove.
-
-                                    If a parameter has both an assignment and an update, the update takes precedence.
-                                    If it has multiple updates, the last one takes precedence.
-                                  items:
-                                    description: ParameterUpdate is an explicit parameter
-                                      update.
-                                    properties:
-                                      key:
-                                        description: Key is the logical parameter
-                                          key defined in ParametersDefinition.
-                                        type: string
-                                      type:
-                                        description: Type defines the update type.
-                                        type: string
-                                      value:
-                                        description: Value is used by set/update style
-                                          operations.
-                                        type: string
-                                    required:
-                                    - key
-                                    - type
-                                    type: object
-                                  type: array
-                                userConfigTemplates:
-                                  additionalProperties:
-                                    properties:
-                                      namespace:
-                                        default: default
-                                        description: |-
-                                          Specifies the namespace of the referenced configuration template ConfigMap object.
-                                          An empty namespace is equivalent to the "default" namespace.
-                                        pattern: ^[a-z0-9]([a-z0-9\-]*[a-z0-9])?$
-                                        type: string
-                                      policy:
-                                        default: none
-                                        description: Defines the strategy for merging
-                                          externally imported templates into component
-                                          templates.
-                                        enum:
-                                        - patch
-                                        - replace
-                                        - none
-                                        type: string
-                                      templateRef:
-                                        description: Specifies the name of the referenced
-                                          configuration template ConfigMap object.
-                                        pattern: ^[a-z0-9]([a-z0-9\.\-]*[a-z0-9])?$
-                                        type: string
-                                    required:
-                                    - templateRef
-                                    type: object
-                                  description: Templates are user-provided template
-                                    overrides keyed by config template name.
-                                  type: object
+                            assignments:
+                              additionalProperties:
+                                type: string
+                              description: Assignments lists the parameter values
+                                explicitly set before the operation.
                               type: object
-                            submittedGeneration:
-                              description: |-
-                                SubmittedGeneration is the generation returned by the parameter write or the earliest
-                                possible generation when the submitted values are observed after an interrupted write.
+                            generation:
+                              description: Generation identifies the ComponentParameter
+                                revision from which these overrides were read.
                               format: int64
                               type: integer
+                            updates:
+                              description: |-
+                                Updates lists the explicit Set and Remove updates in their original order.
+                                An update takes precedence over an assignment for the same parameter.
+                              items:
+                                description: ParameterUpdate is an explicit parameter
+                                  update.
+                                properties:
+                                  key:
+                                    description: Key is the logical parameter key
+                                      defined in ParametersDefinition.
+                                    type: string
+                                  type:
+                                    description: Type defines the update type.
+                                    type: string
+                                  value:
+                                    description: Value is used by set/update style
+                                      operations.
+                                    type: string
+                                required:
+                                - key
+                                - type
+                                type: object
+                              type: array
+                          required:
+                          - generation
                           type: object
                         replicas:
                           description: Records the `replicas` of the Component prior

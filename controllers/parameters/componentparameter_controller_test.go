@@ -632,16 +632,25 @@ var _ = Describe("ComponentParameter Controller", func() {
 			advance(previous, opsv1alpha1.OpsSucceedPhase)
 
 			By("rejecting and restoring the ordinary component and every shard")
-			bad := newRequest("invalid-override", set(defaultCompName, "max_connections", "0"), set(shardingCompName, "max_connections", "0"))
+			invalid := set(defaultCompName, "max_connections", "0")
+			invalid.Parameters = append(invalid.Parameters, opsv1alpha1.ParameterPair{
+				Key:   "max_connectionz",
+				Value: cfgutil.ToPointer("1"),
+			})
+			bad := newRequest("invalid-override", invalid, set(shardingCompName, "max_connections", "0"))
 			advance(bad, opsv1alpha1.OpsRunningPhase)
 			result := advance(bad, opsv1alpha1.OpsFailedPhase)
 			Expect(result.Status.Conditions).To(ContainElement(HaveField("Message", ContainSubstring("max_connections"))))
+			report := result.Status.Components[defaultCompName]
+			Expect(report.ParameterGeneration).To(BeNumerically(">", 0))
+			Expect(report.Message).To(And(ContainSubstring("max_connections"), ContainSubstring("max_connectionz")))
 			Expect(waitConfig(defaultCompName, "max_connections=2000")).To(Equal(previousHash))
 			for _, name := range names {
 				cp := &parametersv1alpha1.ComponentParameter{}
 				Expect(k8sClient.Get(ctx, parameterKey(name), cp)).To(Succeed())
 				if name == defaultCompName {
 					Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("2000")))
+					Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("max_connectionz"))
 				} else {
 					Expect(cp.Spec.Desired).To(BeNil())
 				}

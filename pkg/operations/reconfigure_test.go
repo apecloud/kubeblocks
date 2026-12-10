@@ -412,11 +412,11 @@ func TestReconfigureRestoresOwnedChangesAfterInterruptedSubmissionAndConflict(t 
 			}},
 		}},
 		Status: opsv1alpha1.OpsRequestStatus{LastConfiguration: opsv1alpha1.LastConfiguration{
-			Components: map[string]opsv1alpha1.LastComponentConfiguration{"mysql": {Reconfigure: &opsv1alpha1.LastReconfigureConfiguration{
-				BaseGeneration: 10,
-				PreviousDesired: &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{
+			Components: map[string]opsv1alpha1.LastComponentConfiguration{"mysql": {ParameterOverrides: &opsv1alpha1.LastParameterOverrides{
+				Generation: 10,
+				Assignments: map[string]*string{
 					"max_connections": ptr.To("500"), "general_log": ptr.To("0"),
-				}},
+				},
 			}}},
 		}},
 	}
@@ -434,7 +434,7 @@ func TestReconfigureRestoresOwnedChangesAfterInterruptedSubmissionAndConflict(t 
 			DesiredValidation: &parametersv1alpha1.DesiredParameterValidationStatus{
 				ObservedGeneration: 11,
 				Errors: []parametersv1alpha1.DesiredParameterValidationError{{
-					Parameter: "max_connections", Reason: parametersv1alpha1.ParameterValidationReasonInvalidValue, Message: "max_connections is invalid",
+					Parameter: "max_connections", Reason: parametersv1alpha1.ParameterValidationReasonInvalidValue, Message: "max_connections is invalid: " + strings.Repeat("界", 15000),
 				}},
 			},
 		},
@@ -465,6 +465,9 @@ func TestReconfigureRestoresOwnedChangesAfterInterruptedSubmissionAndConflict(t 
 	if err := (&reconfigureAction{}).Action(reqCtx, cli, resource); err != nil {
 		t.Fatal(err)
 	}
+	if result := resource.OpsRequest.Status.Components["mysql"]; result.ParameterGeneration != 0 || result.Reason != parameterGenerationUnconfirmed {
+		t.Fatalf("interrupted submission reports an unconfirmed generation: %#v", result)
+	}
 	if _, _, err := (&reconfigureAction{}).ReconcileAction(reqCtx, cli, resource); !apierrors.IsConflict(err) {
 		t.Fatalf("rollback error = %v, want conflict", err)
 	}
@@ -477,6 +480,9 @@ func TestReconfigureRestoresOwnedChangesAfterInterruptedSubmissionAndConflict(t 
 		phase, _, err := (&reconfigureAction{}).ReconcileAction(reqCtx, cli, resource)
 		if phase != opsv1alpha1.OpsFailedPhase || err == nil || !strings.Contains(err.Error(), "max_connections is invalid") {
 			t.Fatalf("phase = %q, error = %v", phase, err)
+		}
+		if message := resource.OpsRequest.Status.Components["mysql"].Message; len(message) > 32768 || len(err.Error()) > 32768 {
+			t.Fatal("reconfiguration diagnosis exceeds the status message limit")
 		}
 	}
 	if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {

@@ -1504,20 +1504,6 @@ string
 <tbody>
 <tr>
 <td>
-<code>reconfigure</code><br/>
-<em>
-<a href="#operations.kubeblocks.io/v1alpha1.LastReconfigureConfiguration">
-LastReconfigureConfiguration
-</a>
-</em>
-</td>
-<td>
-<em>(Optional)</em>
-<p>Reconfigure records the parameter changes made by this operation for the component.</p>
-</td>
-</tr>
-<tr>
-<td>
 <code>replicas</code><br/>
 <em>
 int32
@@ -1649,6 +1635,20 @@ string
 <p>Records the name of the ComponentDefinition prior to any changes.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>parameterOverrides</code><br/>
+<em>
+<a href="#operations.kubeblocks.io/v1alpha1.LastParameterOverrides">
+LastParameterOverrides
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>ParameterOverrides contains the previous overrides for the parameters targeted by this operation.</p>
+</td>
+</tr>
 </tbody>
 </table>
 <h3 id="operations.kubeblocks.io/v1alpha1.LastConfiguration">LastConfiguration
@@ -1723,13 +1723,13 @@ string
 </tr>
 </tbody>
 </table>
-<h3 id="operations.kubeblocks.io/v1alpha1.LastReconfigureConfiguration">LastReconfigureConfiguration
+<h3 id="operations.kubeblocks.io/v1alpha1.LastParameterOverrides">LastParameterOverrides
 </h3>
 <p>
 (<em>Appears on:</em><a href="#operations.kubeblocks.io/v1alpha1.LastComponentConfiguration">LastComponentConfiguration</a>)
 </p>
 <div>
-<p>LastReconfigureConfiguration records the parameter state needed to recover a reconfiguration.</p>
+<p>LastParameterOverrides describes the affected parameter overrides before a Reconfiguring operation.</p>
 </div>
 <table>
 <thead>
@@ -1741,53 +1741,40 @@ string
 <tbody>
 <tr>
 <td>
-<code>previousDesired</code><br/>
+<code>generation</code><br/>
 <em>
-<a href="parameters.md#parameters.kubeblocks.io/v1alpha1.ParameterInputs">
-github.com/apecloud/kubeblocks/apis/parameters/v1alpha1.ParameterInputs
+int64
+</em>
+</td>
+<td>
+<p>Generation identifies the ComponentParameter revision from which these overrides were read.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>assignments</code><br/>
+<em>
+map[string]*string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Assignments lists the parameter values explicitly set before the operation.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>updates</code><br/>
+<em>
+<a href="parameters.md#parameters.kubeblocks.io/v1alpha1.ParameterUpdate">
+[]github.com/apecloud/kubeblocks/apis/parameters/v1alpha1.ParameterUpdate
 </a>
 </em>
 </td>
 <td>
 <em>(Optional)</em>
-<p>PreviousDesired records the managed overrides for parameters changed by this operation.</p>
-</td>
-</tr>
-<tr>
-<td>
-<code>baseGeneration</code><br/>
-<em>
-int64
-</em>
-</td>
-<td>
-<em>(Optional)</em>
-<p>BaseGeneration is the ComponentParameter generation before the parameter write.</p>
-</td>
-</tr>
-<tr>
-<td>
-<code>submittedGeneration</code><br/>
-<em>
-int64
-</em>
-</td>
-<td>
-<em>(Optional)</em>
-<p>SubmittedGeneration is the generation returned by the parameter write or the earliest
-possible generation when the submitted values are observed after an interrupted write.</p>
-</td>
-</tr>
-<tr>
-<td>
-<code>failureMessage</code><br/>
-<em>
-string
-</em>
-</td>
-<td>
-<em>(Optional)</em>
-<p>FailureMessage records a submission or validation failure before any overrides are restored.</p>
+<p>Updates lists the explicit Set and Remove updates in their original order.
+An update takes precedence over an assignment for the same parameter.</p>
 </td>
 </tr>
 </tbody>
@@ -2442,7 +2429,10 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Provides an explanation for the Component being in its current state.</p>
+<p>Provides an explanation for the Component being in its current state.
+For Reconfiguring, ParameterConflict means the change could not proceed against the current parameter configuration.
+ParameterValidationFailed means one or more requested parameters failed validation.
+ParameterGenerationUnconfirmed indicates that the exact parameter generation is unavailable.</p>
 </td>
 </tr>
 <tr>
@@ -2455,6 +2445,20 @@ string
 <td>
 <em>(Optional)</em>
 <p>Provides a human-readable message indicating details about this operation.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>parameterGeneration</code><br/>
+<em>
+int64
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>ParameterGeneration identifies the ComponentParameter generation associated with the requested parameter change.
+The field is set when the operation can confirm that generation. A request that leaves the values
+unchanged uses the existing generation.</p>
 </td>
 </tr>
 </tbody>

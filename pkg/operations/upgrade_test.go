@@ -591,6 +591,7 @@ var _ = Describe("Upgrade OpsRequest", func() {
 			ops.Status.ClusterGeneration = opsRes.Cluster.Generation
 			ops.Status.Components = targetComponents
 		})).Should(Succeed())
+		Expect(k8sClient.Get(reqCtx.Ctx, client.ObjectKeyFromObject(opsRes.OpsRequest), opsRes.OpsRequest)).Should(Succeed())
 	}
 
 	mockClusterRunning := func(clusterObject *appsv1.Cluster) {

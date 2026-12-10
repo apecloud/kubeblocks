@@ -57,21 +57,13 @@ func (r *reconfigureAction) resolveTargets(ctx context.Context, cli client.Reade
 	return targets, nil
 }
 
-func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client, resource *OpsResource, name string, target reconfigureTarget) error {
+func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client, resource *OpsResource, name string, target reconfigureTarget, cp *parametersv1alpha1.ComponentParameter) error {
 	ops := resource.OpsRequest
 	record := ops.Status.LastConfiguration.Components[name].Reconfigure
-	if record != nil && (record.SubmittedGeneration != 0 || record.FailureMessage != "") {
-		return nil
-	}
-
-	cp, err := r.getRunningComponentParameter(ctx, cli, resource.Cluster.Namespace, resource.Cluster.Name, name)
-	if apierrors.IsNotFound(err) && record != nil {
+	if cp == nil {
 		record = record.DeepCopy()
 		record.FailureMessage = fmt.Sprintf("component %s parameter configuration disappeared during submission", name)
 		return saveReconfigureRecord(ctx, cli, ops, name, record)
-	}
-	if err != nil {
-		return err
 	}
 	if record != nil && record.BaseGeneration != cp.Generation {
 		record = record.DeepCopy()
@@ -83,10 +75,6 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 			record.FailureMessage = fmt.Sprintf("could not confirm parameter submission for component %s after its configuration changed", name)
 		}
 		return saveReconfigureRecord(ctx, cli, ops, name, record)
-	}
-	if cp.Generation != cp.Status.ObservedGeneration {
-		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting,
-			"waiting for parameter validation on component %s before submitting changes", name)
 	}
 	keys := target.keys()
 	if validation := cp.Status.DesiredValidation; validation != nil {

@@ -27,6 +27,7 @@ import (
 	"slices"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -96,10 +97,37 @@ func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Cli
 	if err != nil {
 		return err
 	}
-	for _, name := range slices.Sorted(maps.Keys(targets)) {
-		target := targets[name]
-		if err := r.submitTarget(reqCtx.Ctx, cli, resource, name, target); err != nil {
+	pending := make(map[string]*parametersv1alpha1.ComponentParameter)
+	names := slices.Sorted(maps.Keys(targets))
+	for _, name := range names {
+		record := resource.OpsRequest.Status.LastConfiguration.Components[name].Reconfigure
+		if record != nil && (record.SubmittedGeneration != 0 || record.FailureMessage != "") {
+			continue
+		}
+		cp, err := r.getRunningComponentParameter(reqCtx.Ctx, cli, resource.Cluster.Namespace, resource.Cluster.Name, name)
+		if apierrors.IsNotFound(err) && record != nil {
+			pending[name] = nil
+			continue
+		}
+		if err != nil {
 			return err
+		}
+		if (record == nil || record.BaseGeneration == cp.Generation) && cp.Generation != cp.Status.ObservedGeneration {
+			if len(resource.OpsRequest.Status.LastConfiguration.Components) > 0 {
+				if _, _, err := r.reconcileTargets(reqCtx, cli, resource); err != nil {
+					return err
+				}
+			}
+			return intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting,
+				"waiting for parameter validation on component %s before submitting changes", name)
+		}
+		pending[name] = cp
+	}
+	for _, name := range names {
+		if cp, found := pending[name]; found {
+			if err := r.submitTarget(reqCtx.Ctx, cli, resource, name, targets[name], cp); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

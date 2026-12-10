@@ -224,6 +224,10 @@ parameter: {
 				SetCompName(defaultCompName).
 				GetObject()
 			Expect(testCtx.CreateObj(ctx, componentParameter)).Should(Succeed())
+			Expect(testapps.GetAndChangeObjStatus(&testCtx, client.ObjectKeyFromObject(componentParameter), func(cp *parametersv1alpha1.ComponentParameter) {
+				cp.Status.ObservedGeneration = cp.Generation
+				cp.Status.Phase = parametersv1alpha1.CFinishedPhase
+			})()).Should(Succeed())
 
 			By("create a reconfigure opsRequest")
 			ops := testops.NewOpsRequestObj("failed-reconfigure-"+randomStr, testCtx.DefaultNamespace,

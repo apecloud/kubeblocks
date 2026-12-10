@@ -24,10 +24,12 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -151,17 +153,20 @@ func TestReconfigureDoesNotSubmitBeforeObservingCurrentParameterValidation(t *te
 	}
 	cluster := &appsv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: "default"},
-		Spec:       appsv1.ClusterSpec{ComponentSpecs: []appsv1.ClusterComponentSpec{{Name: "mysql"}}},
+		Spec:       appsv1.ClusterSpec{ComponentSpecs: []appsv1.ClusterComponentSpec{{Name: "db"}, {Name: "mysql"}}},
 	}
 	ops := &opsv1alpha1.OpsRequest{
 		ObjectMeta: metav1.ObjectMeta{Name: "reconfigure", Namespace: cluster.Namespace},
-		Spec: opsv1alpha1.OpsRequestSpec{ClusterName: cluster.Name, SpecificOpsRequest: opsv1alpha1.SpecificOpsRequest{
+		Spec: opsv1alpha1.OpsRequestSpec{ClusterName: cluster.Name, Type: opsv1alpha1.ReconfiguringType, SpecificOpsRequest: opsv1alpha1.SpecificOpsRequest{
 			Reconfigures: []opsv1alpha1.Reconfigure{{
 				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "mysql"},
 				Parameters: []opsv1alpha1.ParameterPair{
 					{Key: "max_connections", Value: ptr.To("600")},
 					{Key: "general_log", Value: ptr.To("1")},
 				},
+			}, {
+				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "db"},
+				Parameters:   []opsv1alpha1.ParameterPair{{Key: "general_log", Value: ptr.To("1")}},
 			}},
 		}},
 	}
@@ -175,14 +180,51 @@ func TestReconfigureDoesNotSubmitBeforeObservingCurrentParameterValidation(t *te
 		}},
 		Status: parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: 1, Phase: parametersv1alpha1.CFinishedPhase},
 	}
+	db := &parametersv1alpha1.ComponentParameter{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: parameterscore.GenerateComponentConfigurationName(cluster.Name, "db"), Namespace: cluster.Namespace, Generation: 1,
+		},
+		Status: parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: 1, Phase: parametersv1alpha1.CFinishedPhase},
+	}
 	before := cp.Spec.Desired.DeepCopy()
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ops, cp).WithStatusSubresource(ops, cp).Build()
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ops, cp, db).WithStatusSubresource(ops, cp).Build()
 	resource := &OpsResource{OpsRequest: ops, Cluster: cluster}
 	reqCtx := intctrlutil.RequestCtx{Ctx: ctx}
 	action := &reconfigureAction{}
 	if err := action.Action(reqCtx, cli, resource); !intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeNeedWaiting) {
 		t.Fatalf("submission error = %v, want waiting for validation", err)
 	}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(db), db); err != nil {
+		t.Fatal(err)
+	}
+	if db.Spec.Desired != nil {
+		t.Fatalf("submitted db before all targets were observed: %#v", db.Spec.Desired)
+	}
+
+	timedOut := ops.DeepCopy()
+	timedOut.ObjectMeta = metav1.ObjectMeta{Name: "reconfigure-timeout", Namespace: cluster.Namespace}
+	timedOut.Spec.TimeoutSeconds = ptr.To(int32(1))
+	if err := cli.Create(ctx, timedOut); err != nil {
+		t.Fatal(err)
+	}
+	timedOut.Status.Phase = opsv1alpha1.OpsCreatingPhase
+	timedOut.Status.StartTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
+	if err := cli.Status().Update(ctx, timedOut); err != nil {
+		t.Fatal(err)
+	}
+	timedResource := &OpsResource{
+		OpsRequest: timedOut, Cluster: cluster, Recorder: record.NewFakeRecorder(10), Runtimes: map[string]OpsRuntime{},
+	}
+	if _, err := GetOpsManager().Do(reqCtx, cli, timedResource); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(timedOut), timedOut); err != nil {
+		t.Fatal(err)
+	}
+	if timedOut.Status.Phase != opsv1alpha1.OpsAbortedPhase || timedOut.Status.CompletionTimestamp.IsZero() {
+		t.Fatalf("timed-out request status: %#v", timedOut.Status)
+	}
+
 	if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
 		t.Fatal(err)
 	}

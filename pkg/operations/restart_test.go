@@ -45,11 +45,13 @@ import (
 )
 
 func TestRestartTargetsMatch(t *testing.T) {
-	started := metav1.NewTime(time.Date(2026, 9, 16, 1, 2, 3, 0, time.UTC))
-	annotations := map[string]string{constant.RestartAnnotationKey: started.Format(time.RFC3339)}
+	started := metav1.NewTime(time.Date(2026, 9, 16, 9, 2, 3, 0, time.FixedZone("UTC+8", 8*60*60)))
+	const utcTrigger = "2026-09-16T01:02:03Z"
 	cluster := &appsv1.Cluster{Spec: appsv1.ClusterSpec{
-		ComponentSpecs: []appsv1.ClusterComponentSpec{{Name: "mysql", Annotations: annotations}},
-		Shardings:      []appsv1.ClusterSharding{{Name: "shard", Template: appsv1.ClusterComponentSpec{Annotations: annotations}}},
+		ComponentSpecs: []appsv1.ClusterComponentSpec{{Name: "mysql"}},
+		Shardings: []appsv1.ClusterSharding{{Name: "shard", Template: appsv1.ClusterComponentSpec{
+			Annotations: map[string]string{constant.RestartAnnotationKey: utcTrigger},
+		}}},
 	}}
 	newOpsResource := func(targets ...string) *OpsResource {
 		restartList := make([]opsv1alpha1.ComponentOps, len(targets))
@@ -62,8 +64,13 @@ func TestRestartTargetsMatch(t *testing.T) {
 		}}
 	}
 
-	handler := restartOpsHandler{}
-	if !handler.targetsMatch(newOpsResource("mysql", "shard")) {
+	targets := newOpsResource("mysql", "shard")
+	handler := restartOpsHandler{compOpsHelper: newComponentOpsHelper(targets.OpsRequest.Spec.RestartList)}
+	handler.doRestart(targets, &cluster.Spec.ComponentSpecs[0], "mysql")
+	if got := cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey]; got != utcTrigger {
+		t.Fatalf("restart trigger = %q, want %q", got, utcTrigger)
+	}
+	if !handler.targetsMatch(targets) {
 		t.Fatal("existing targets were rejected")
 	}
 	if handler.targetsMatch(newOpsResource("missing")) {
@@ -120,7 +127,7 @@ func TestRestartReplacedTrigger(t *testing.T) {
 				Spec: opsv1alpha1.OpsRequestSpec{ClusterName: "demo", Type: opsv1alpha1.RestartType,
 					SpecificOpsRequest: opsv1alpha1.SpecificOpsRequest{RestartList: []opsv1alpha1.ComponentOps{{ComponentName: "db"}}}},
 				Status: opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsRunningPhase, ClusterGeneration: 7,
-					StartTimestamp: metav1.NewTime(time.Date(2026, 9, 16, 1, 2, 3, 0, time.UTC))}}
+					StartTimestamp: metav1.NewTime(time.Date(2026, 9, 16, 9, 2, 3, 0, time.FixedZone("UTC+8", 8*60*60)))}}
 			its := &workloads.InstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "demo-db", Namespace: "default"},
 				Spec: workloads.InstanceSetSpec{Replicas: &component.Replicas},
 				Status: workloads.InstanceSetStatus{InstanceStatus: []workloads.InstanceStatus{{PodName: "demo-db-0",

@@ -244,7 +244,7 @@ func (r rebuildInstanceOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx
 	}
 	opsRes.OpsRequest.Status.Progress = fmt.Sprintf("%d/%d", completedCount, expectCount)
 	if !reflect.DeepEqual(opsRes.OpsRequest.Status, oldOpsRequest.Status) {
-		if err = cli.Status().Patch(reqCtx.Ctx, opsRes.OpsRequest, client.MergeFrom(oldOpsRequest)); err != nil {
+		if err = cli.Status().Patch(reqCtx.Ctx, opsRes.OpsRequest, OpsMergeFrom(oldOpsRequest)); err != nil {
 			return opsRequestPhase, 0, err
 		}
 	}

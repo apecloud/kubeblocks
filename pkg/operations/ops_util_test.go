@@ -21,15 +21,21 @@ package operations
 
 import (
 	"fmt"
+	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/stretchr/testify/require"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/pointer"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	opsv1alpha1 "github.com/apecloud/kubeblocks/apis/operations/v1alpha1"
@@ -40,6 +46,27 @@ import (
 	testapps "github.com/apecloud/kubeblocks/pkg/testutil/apps"
 	testops "github.com/apecloud/kubeblocks/pkg/testutil/operations"
 )
+
+func TestStatusPatchConflictPreservesCallerAndEvents(t *testing.T) {
+	stale := testops.NewOpsRequestObj("restart", "default", "demo", opsv1alpha1.RestartType)
+	stale.ResourceVersion = "4"
+	stale.Status.Phase = opsv1alpha1.OpsPendingPhase
+	current := stale.DeepCopy()
+	current.ResourceVersion = "5"
+	current.Status.Phase = opsv1alpha1.OpsCreatingPhase
+	current.Status.StartTimestamp = metav1.Now()
+	scheme := runtime.NewScheme()
+	require.NoError(t, opsv1alpha1.AddToScheme(scheme))
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(current).WithObjects(current).Build()
+	recorder := record.NewFakeRecorder(10)
+	res := &OpsResource{OpsRequest: stale, Recorder: recorder}
+	before := stale.DeepCopy()
+	err := PatchOpsStatusWithOpsDeepCopy(t.Context(), cli, res, before, opsv1alpha1.OpsCreatingPhase,
+		opsv1alpha1.NewValidatePassedCondition(stale.Name), opsv1alpha1.NewRestartingCondition(stale))
+	require.True(t, apierrors.IsConflict(err), "stale status patch returned %v", err)
+	require.Equal(t, before.Status, res.OpsRequest.Status)
+	require.Empty(t, recorder.Events)
+}
 
 var _ = Describe("OpsUtil functions", func() {
 

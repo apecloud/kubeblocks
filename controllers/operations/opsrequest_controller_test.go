@@ -27,10 +27,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/stretchr/testify/require"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -1217,7 +1219,7 @@ func ownerTestObjects() (*appsv1.Cluster, *opsv1alpha1.OpsRequest) {
 func ownerTestReconciler(t *testing.T, objects ...client.Object) *OpsRequestReconciler {
 	t.Helper()
 	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{batchv1.AddToScheme, corev1.AddToScheme, appsv1.AddToScheme, opsv1alpha1.AddToScheme, workloads.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{batchv1.AddToScheme, corev1.AddToScheme, appsv1.AddToScheme, dpv1alpha1.AddToScheme, opsv1alpha1.AddToScheme, workloads.AddToScheme} {
 		if err := add(scheme); err != nil {
 			t.Fatal(err)
 		}
@@ -1225,6 +1227,142 @@ func ownerTestReconciler(t *testing.T, objects ...client.Object) *OpsRequestReco
 	return &OpsRequestReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&appsv1.Cluster{}, &opsv1alpha1.OpsRequest{}).WithObjects(objects...).Build(),
 		Scheme: scheme, Recorder: record.NewFakeRecorder(100)}
+}
+
+func restartActionTestObjects() (*appsv1.Cluster, *opsv1alpha1.OpsRequest) {
+	cluster := &appsv1.Cluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default", ResourceVersion: "1", Generation: 1},
+		Spec:       appsv1.ClusterSpec{ComponentSpecs: []appsv1.ClusterComponentSpec{{Name: "db", Replicas: 1}}},
+		Status: appsv1.ClusterStatus{Phase: appsv1.RunningClusterPhase, Components: map[string]appsv1.ClusterComponentStatus{
+			"db": {Phase: appsv1.RunningComponentPhase, ObservedGeneration: 1, UpToDate: true},
+		}},
+	}
+	ops := testops.NewOpsRequestObj("restart", cluster.Namespace, cluster.Name, opsv1alpha1.RestartType)
+	ops.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "db"}}
+	return cluster, ops
+}
+
+func readOpsRequest(t *testing.T, cli client.Reader, ops *opsv1alpha1.OpsRequest) *opsv1alpha1.OpsRequest {
+	t.Helper()
+	stored := &opsv1alpha1.OpsRequest{}
+	require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(ops), stored))
+	return stored
+}
+
+func TestRestartWithStalePendingRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cluster, ops := restartActionTestObjects()
+		ops.ResourceVersion = "4"
+		ops.Status.Phase = opsv1alpha1.OpsPendingPhase
+		its := &workloads.InstanceSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "demo-db", Namespace: cluster.Namespace},
+			Spec:       workloads.InstanceSetSpec{Replicas: ptr.To(int32(1))},
+			Status: workloads.InstanceSetStatus{InstanceStatus: []workloads.InstanceStatus{{
+				PodName: "demo-db-0", DesiredState: workloads.InstanceDesiredStateActive, CurrentState: workloads.InstanceCurrentStatePresent,
+				UpToDate: true, Ready: true, Available: true,
+			}}},
+		}
+		r := ownerTestReconciler(t, cluster, ops, its)
+		reqCtx := ctrlutil.RequestCtx{Ctx: t.Context()}
+		stalePending := readOpsRequest(t, r, ops)
+		res := &kboperations.OpsResource{Cluster: cluster, OpsRequest: stalePending.DeepCopy(), Recorder: r.Recorder}
+		_, err := r.doOpsRequestAction(reqCtx, res)
+		require.NoError(t, err)
+		creating := readOpsRequest(t, r, ops)
+		require.Equal(t, "5", creating.ResourceVersion)
+		require.Equal(t, opsv1alpha1.OpsCreatingPhase, creating.Status.Phase)
+		t1 := creating.Status.StartTimestamp
+		require.False(t, t1.IsZero())
+
+		// The Cluster watch requeues the request before the Pending cache entry is replaced.
+		time.Sleep(time.Second)
+		res.OpsRequest = stalePending
+		_, err = r.doOpsRequestAction(reqCtx, res)
+		if !apierrors.IsConflict(err) {
+			t.Errorf("stale Pending patch returned %v, want Conflict", err)
+		}
+		stored := readOpsRequest(t, r, ops)
+		if stored.ResourceVersion != creating.ResourceVersion || !stored.Status.StartTimestamp.Equal(&t1) {
+			t.Errorf("stale Pending changed RV%s/T1=%s to RV%s/%s", creating.ResourceVersion, t1, stored.ResourceVersion, stored.Status.StartTimestamp)
+		}
+
+		// The next reconcile sees the original Creating snapshot and writes its timestamp to the Cluster.
+		res.OpsRequest = creating
+		_, err = r.doOpsRequestAction(reqCtx, res)
+		require.NoError(t, err)
+		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cluster), cluster))
+		trigger, err := time.Parse(time.RFC3339, cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey])
+		require.NoError(t, err)
+		require.True(t, t1.Time.Equal(trigger), "restart trigger %s, want T1=%s", trigger, t1)
+		res.OpsRequest = readOpsRequest(t, r, ops)
+		require.Equal(t, opsv1alpha1.OpsRunningPhase, res.OpsRequest.Status.Phase)
+		_, err = r.reconcileStatusDuringRunningOrCanceling(reqCtx, res)
+		require.NoError(t, err)
+		require.Equal(t, opsv1alpha1.OpsSucceedPhase, readOpsRequest(t, r, ops).Status.Phase)
+	})
+}
+
+func TestStaleCreatingRequestPreservesPhase(t *testing.T) {
+	for _, phase := range []opsv1alpha1.OpsPhase{opsv1alpha1.OpsRunningPhase, opsv1alpha1.OpsAbortedPhase, opsv1alpha1.OpsSucceedPhase} {
+		t.Run(string(phase), func(t *testing.T) {
+			cluster, ops := restartActionTestObjects()
+			ops.ResourceVersion = "5"
+			ops.Status = opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsCreatingPhase, StartTimestamp: metav1.Now()}
+			r := ownerTestReconciler(t, cluster, ops)
+			stale := readOpsRequest(t, r, ops)
+			current := stale.DeepCopy()
+			current.Status.Phase = phase
+			require.NoError(t, r.Status().Update(t.Context(), current))
+			require.Equal(t, "6", current.ResourceVersion)
+
+			_, err := r.doOpsRequestAction(ctrlutil.RequestCtx{Ctx: t.Context()}, &kboperations.OpsResource{
+				Cluster: cluster, OpsRequest: stale, Recorder: r.Recorder,
+			})
+			require.True(t, apierrors.IsConflict(err), "stale Creating patch returned %v", err)
+			stored := readOpsRequest(t, r, ops)
+			require.Equal(t, current.ResourceVersion, stored.ResourceVersion)
+			require.Equal(t, phase, stored.Status.Phase)
+		})
+	}
+}
+
+func TestRestoreActionWithLabelPatch(t *testing.T) {
+	reqCtx := ctrlutil.RequestCtx{Ctx: t.Context()}
+	ops := testops.NewOpsRequestObj("restore", "default", "target", opsv1alpha1.RestoreType)
+	ops.Spec.Restore = &opsv1alpha1.Restore{BackupName: "backup"}
+	ops.UID = "restore-uid"
+	ops.Labels = nil
+	ops.ResourceVersion = "5"
+	ops.Status.Phase = opsv1alpha1.OpsCreatingPhase
+	backup := &dpv1alpha1.Backup{
+		ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: ops.Namespace, Annotations: map[string]string{
+			constant.ClusterSnapshotAnnotationKey: `{"spec":{"componentSpecs":[{"name":"db","componentDef":"mysql","replicas":1}]}}`,
+		}},
+		Status: dpv1alpha1.BackupStatus{Phase: dpv1alpha1.BackupPhaseCompleted},
+	}
+	r := ownerTestReconciler(t, ops, backup)
+	creating := readOpsRequest(t, r, ops)
+	res := &kboperations.OpsResource{Cluster: &appsv1.Cluster{}, OpsRequest: creating.DeepCopy(), Recorder: r.Recorder}
+	_, err := r.doOpsRequestAction(reqCtx, res)
+	require.NoError(t, err)
+	running := readOpsRequest(t, r, ops)
+	require.Equal(t, "7", running.ResourceVersion, "both the labels and the Running transition should have been written")
+	require.Equal(t, ops.Spec.ClusterName, running.Labels[constant.AppInstanceLabelKey])
+	require.Equal(t, string(ops.Spec.Type), running.Labels[constant.OpsRequestTypeLabelKey])
+	require.Equal(t, opsv1alpha1.OpsRunningPhase, running.Status.Phase)
+
+	// A retry sees the same target Cluster, but its Creating snapshot predates both the labels and completion.
+	running.Status.Phase = opsv1alpha1.OpsSucceedPhase
+	require.NoError(t, r.Status().Update(t.Context(), running))
+	require.Equal(t, "8", running.ResourceVersion)
+	res.OpsRequest = creating
+	_, err = r.doOpsRequestAction(reqCtx, res)
+	require.True(t, apierrors.IsConflict(err), "stale Restore action returned %v", err)
+	require.Empty(t, creating.Labels)
+	require.Equal(t, "5", creating.ResourceVersion)
+	stored := readOpsRequest(t, r, ops)
+	require.Equal(t, running.ResourceVersion, stored.ResourceVersion)
+	require.Equal(t, opsv1alpha1.OpsSucceedPhase, stored.Status.Phase)
 }
 
 func reconcileOwnerTest(t *testing.T, r *OpsRequestReconciler, ops *opsv1alpha1.OpsRequest) {

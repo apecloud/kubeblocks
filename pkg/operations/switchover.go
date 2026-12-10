@@ -176,7 +176,7 @@ func handleSwitchovers(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes 
 
 	opsRequest := opsRes.OpsRequest
 	oldOpsRequestStatus := opsRequest.Status.DeepCopy()
-	patch := client.MergeFrom(opsRequest.DeepCopy())
+	patch := OpsMergeFrom(opsRequest.DeepCopy())
 
 	for _, switchover := range opsRequest.Spec.SwitchoverList {
 		if err := handleSwitchover(reqCtx, cli, opsRes, &switchover, opsRequest, &completedCount, &failedCount); err != nil {

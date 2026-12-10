@@ -49,6 +49,14 @@ func (e *WaitForClusterPhaseErr) Error() string {
 	return fmt.Sprintf("wait for cluster %s to reach phase %v, current status is :%s", e.clusterName, e.expectedPhase, e.currentPhase)
 }
 
+// OpsMergeFrom guards patches against stale reads when the OpsRequest has a resource version.
+func OpsMergeFrom(ops *opsv1alpha1.OpsRequest) client.Patch {
+	if ops != nil && ops.ResourceVersion != "" {
+		return client.MergeFromWithOptions(ops, client.MergeFromWithOptimisticLock{})
+	}
+	return client.MergeFrom(ops)
+}
+
 // PatchOpsStatusWithOpsDeepCopy patches OpsRequest.status with the deepCopy opsRequest.
 func PatchOpsStatusWithOpsDeepCopy(ctx context.Context,
 	cli client.Client,
@@ -58,31 +66,41 @@ func PatchOpsStatusWithOpsDeepCopy(ctx context.Context,
 	condition ...*metav1.Condition) error {
 
 	opsRequest := opsRes.OpsRequest
-	patch := client.MergeFrom(opsRequestDeepCopy)
+	candidate := opsRequest.DeepCopy()
 	for _, v := range condition {
-		if v == nil {
-			continue
+		if v != nil {
+			candidate.SetStatusCondition(*v)
 		}
-		opsRequest.SetStatusCondition(*v)
-		// emit an event
+	}
+	candidate.Status.Phase = phase
+	if candidate.IsComplete() {
+		candidate.Status.CompletionTimestamp = metav1.Now()
+		// when OpsRequest is completed, remove it from annotation
+		candidateRes := *opsRes
+		candidateRes.OpsRequest = candidate
+		if err := DequeueOpsRequestInClusterAnnotation(ctx, cli, &candidateRes); err != nil {
+			return err
+		}
+	}
+	if phase == opsv1alpha1.OpsCreatingPhase && candidate.Status.StartTimestamp.IsZero() {
+		candidate.Status.StartTimestamp = metav1.Now()
+	}
+	if err := cli.Status().Patch(ctx, candidate, OpsMergeFrom(opsRequestDeepCopy)); err != nil {
+		return err
+	}
+	*opsRequest = *candidate
+	if opsRes.Recorder != nil {
 		eventType := corev1.EventTypeNormal
 		if phase == opsv1alpha1.OpsFailedPhase {
 			eventType = corev1.EventTypeWarning
 		}
-		opsRes.Recorder.Event(opsRequest, eventType, v.Reason, v.Message)
-	}
-	opsRequest.Status.Phase = phase
-	if opsRequest.IsComplete(phase) {
-		opsRequest.Status.CompletionTimestamp = metav1.Time{Time: time.Now()}
-		// when OpsRequest is completed, remove it from annotation
-		if err := DequeueOpsRequestInClusterAnnotation(ctx, cli, opsRes); err != nil {
-			return err
+		for _, v := range condition {
+			if v != nil {
+				opsRes.Recorder.Event(opsRequest, eventType, v.Reason, v.Message)
+			}
 		}
 	}
-	if phase == opsv1alpha1.OpsCreatingPhase && opsRequest.Status.StartTimestamp.IsZero() {
-		opsRequest.Status.StartTimestamp = metav1.Time{Time: time.Now()}
-	}
-	return cli.Status().Patch(ctx, opsRequest, patch)
+	return nil
 }
 
 // PatchOpsStatus patches OpsRequest.status
@@ -256,7 +274,7 @@ func abortEarlierOpsRequestWithSameKind(reqCtx intctrlutil.RequestCtx,
 		}
 		if needAborted {
 			// abort the opsRequest that matches the abort condition.
-			patch := client.MergeFrom(earlierOps.DeepCopy())
+			patch := OpsMergeFrom(earlierOps.DeepCopy())
 			earlierOps.Status.Phase = opsv1alpha1.OpsAbortedPhase
 			abortedCondition := opsv1alpha1.NewAbortedCondition(fmt.Sprintf(`Aborted as a result of the latest opsRequest "%s" being overridden`, earlierOps.Name))
 			earlierOps.SetStatusCondition(*abortedCondition)

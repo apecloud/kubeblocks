@@ -379,7 +379,7 @@ func patchCurrentProgress(reqCtx intctrlutil.RequestCtx, cli client.Client, opsR
 	if reflect.DeepEqual(opsRes.OpsRequest.Status, oldOpsRequest.Status) {
 		return nil
 	}
-	return cli.Status().Patch(reqCtx.Ctx, opsRes.OpsRequest, client.MergeFrom(oldOpsRequest))
+	return cli.Status().Patch(reqCtx.Ctx, opsRes.OpsRequest, OpsMergeFrom(oldOpsRequest))
 }
 
 func rollingActionGenerationPending(opsRes *OpsResource) bool {

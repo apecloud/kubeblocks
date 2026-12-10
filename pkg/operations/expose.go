@@ -133,7 +133,7 @@ func (e ExposeOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli cli
 	if err := validateExposeTargets(opsRequest.Spec.ExposeList); err != nil {
 		return opsRequestPhase, 0, err
 	}
-	patch := client.MergeFrom(opsRequest.DeepCopy())
+	patch := OpsMergeFrom(opsRequest.DeepCopy())
 
 	// update component status
 	if opsRequest.Status.Components == nil {

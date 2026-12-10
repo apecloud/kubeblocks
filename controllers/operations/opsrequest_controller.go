@@ -376,8 +376,8 @@ func (r *OpsRequestReconciler) doOpsRequestAction(reqCtx intctrlutil.RequestCtx,
 		if !apierrors.IsConflict(err) {
 			r.Recorder.Eventf(opsRequest, corev1.EventTypeWarning, reasonOpsDoActionFailed, "Failed to process the operation of OpsRequest: %s", err.Error())
 		}
-		if !reflect.DeepEqual(opsRequest.Status, opsDeepCopy.Status) {
-			if patchErr := r.Client.Status().Patch(reqCtx.Ctx, opsRequest, client.MergeFrom(opsDeepCopy)); patchErr != nil {
+		if !apierrors.IsConflict(err) && !reflect.DeepEqual(opsRequest.Status, opsDeepCopy.Status) {
+			if patchErr := r.Client.Status().Patch(reqCtx.Ctx, opsRequest, operations.OpsMergeFrom(opsDeepCopy)); patchErr != nil {
 				return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
 			}
 		}
@@ -387,9 +387,13 @@ func (r *OpsRequestReconciler) doOpsRequestAction(reqCtx intctrlutil.RequestCtx,
 	if res != nil {
 		return res, nil
 	}
+	// Restore may have updated the request's labels while it was still Creating.
+	if opsRequest.Status.Phase == opsDeepCopy.Status.Phase {
+		opsDeepCopy.ResourceVersion = opsRequest.ResourceVersion
+	}
 	opsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
 	opsRequest.Status.ClusterGeneration = opsRes.Cluster.Generation
-	if err = r.Client.Status().Patch(reqCtx.Ctx, opsRequest, client.MergeFrom(opsDeepCopy)); err != nil {
+	if err = r.Client.Status().Patch(reqCtx.Ctx, opsRequest, operations.OpsMergeFrom(opsDeepCopy)); err != nil {
 		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
 	}
 	return intctrlutil.ResultToP(intctrlutil.Reconciled())

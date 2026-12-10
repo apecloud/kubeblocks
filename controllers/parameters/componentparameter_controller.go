@@ -146,14 +146,15 @@ func (r *ComponentParameterReconciler) reconcile(reqCtx intctrlutil.RequestCtx, 
 		return intctrlutil.Reconciled()
 	}
 
+	if compParam.Status.DesiredValidation != nil {
+		patch := client.MergeFromWithOptions(compParam.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		compParam.Status.DesiredValidation = nil
+		return intctrlutil.CheckedRequeueWithError(r.Client.Status().Patch(reqCtx.Ctx, compParam, patch), reqCtx.Log, "")
+	}
+
 	tasks := generateReconcileTasks(reqCtx, compParam, fetcherTask.ComponentObj.Generation)
 	if len(tasks) == 0 {
 		reqCtx.Log.Info("nothing to reconcile")
-		if compParam.Status.DesiredValidation != nil {
-			patch := client.MergeFromWithOptions(compParam.DeepCopy(), client.MergeFromWithOptimisticLock{})
-			compParam.Status.DesiredValidation = nil
-			return intctrlutil.CheckedRequeueWithError(r.Client.Status().Patch(reqCtx.Ctx, compParam, patch), reqCtx.Log, "")
-		}
 		return intctrlutil.Reconciled()
 	}
 	taskCtx, err := newTaskContext(reqCtx.Ctx, r.Client, compParam, fetcherTask)
@@ -266,7 +267,6 @@ func (r *ComponentParameterReconciler) updateCompParamStatus(status *parametersv
 	}
 
 	status.ObservedGeneration = generation
-	status.DesiredValidation = nil
 	status.Message = ""
 	status.Phase = aggregatePhase(status.ConfigurationItemStatus)
 	if len(errs) > 0 {

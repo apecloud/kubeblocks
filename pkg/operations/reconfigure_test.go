@@ -227,6 +227,9 @@ parameter: {
 			Expect(testapps.GetAndChangeObjStatus(&testCtx, client.ObjectKeyFromObject(componentParameter), func(cp *parametersv1alpha1.ComponentParameter) {
 				cp.Status.ObservedGeneration = cp.Generation
 				cp.Status.Phase = parametersv1alpha1.CFinishedPhase
+				cp.Status.ConfigurationItemStatus = []parametersv1alpha1.ConfigTemplateItemDetailStatus{{
+					Name: "mysql-config", Phase: parametersv1alpha1.CFinishedPhase,
+				}}
 			})()).Should(Succeed())
 
 			By("create a reconfigure opsRequest")

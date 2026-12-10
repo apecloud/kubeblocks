@@ -1130,6 +1130,10 @@ type ActionTask struct {
 
 // LastComponentConfiguration can be used to track and compare the desired state of the Component over time.
 type LastComponentConfiguration struct {
+	// Reconfigure records the parameter changes made by this operation for the component.
+	// +optional
+	Reconfigure *LastReconfigureConfiguration `json:"reconfigure,omitempty"`
+
 	// Records the `replicas` of the Component prior to any changes.
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
@@ -1170,6 +1174,26 @@ type LastComponentConfiguration struct {
 	// Records the name of the ComponentDefinition prior to any changes.
 	// +optional
 	ComponentDefinitionName string `json:"componentDefinitionName,omitempty"`
+}
+
+// LastReconfigureConfiguration records the parameter state needed to recover a reconfiguration.
+type LastReconfigureConfiguration struct {
+	// PreviousDesired records the managed overrides for parameters changed by this operation.
+	// +optional
+	PreviousDesired *parametersv1alpha1.ParameterInputs `json:"previousDesired,omitempty"`
+
+	// BaseGeneration is the ComponentParameter generation before the parameter write.
+	// +optional
+	BaseGeneration int64 `json:"baseGeneration,omitempty"`
+
+	// SubmittedGeneration is the generation returned by the parameter write or the earliest
+	// possible generation when the submitted values are observed after an interrupted write.
+	// +optional
+	SubmittedGeneration int64 `json:"submittedGeneration,omitempty"`
+
+	// FailureMessage records a submission or validation failure before any overrides are restored.
+	// +optional
+	FailureMessage string `json:"failureMessage,omitempty"`
 }
 
 // LastInstanceConfiguration records an instance before an operation.

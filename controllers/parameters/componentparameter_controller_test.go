@@ -544,6 +544,117 @@ var _ = Describe("ComponentParameter Controller", func() {
 			waitForValues(map[string]any{"gtid_mode": "OFF", "report_host": nil, "slow_query_log": nil, "general_log": "0"})
 		})
 
+		It("restores rejected overrides on all reconfigure targets", func() {
+			_, cluster, comp, _, its := mockReconcileResource()
+			Expect(testapps.GetAndChangeObjStatus(&testCtx, client.ObjectKeyFromObject(cluster), func(cluster *appsv1.Cluster) {
+				cluster.Status.Phase = appsv1.RunningClusterPhase
+			})()).To(Succeed())
+
+			names := []string{defaultCompName, shardingCompName + "-0", shardingCompName + "-1"}
+			for _, name := range names[1:] {
+				fullName := constant.GenerateClusterComponentName(cluster.Name, name)
+				testapps.NewComponentFactory(cluster.Namespace, fullName, comp.Spec.CompDef).
+					AddAnnotations(constant.KBAppClusterUIDKey, comp.Annotations[constant.KBAppClusterUIDKey]).
+					AddLabels(constant.AppInstanceLabelKey, cluster.Name).
+					AddLabels(constant.KBAppShardingNameLabelKey, shardingCompName).
+					SetReplicas(1).
+					Create(&testCtx)
+				mockCreateITSObject(cluster.Namespace, fullName, cluster.Name, name)
+			}
+
+			parameterKey := func(name string) client.ObjectKey {
+				return client.ObjectKey{Namespace: cluster.Namespace, Name: core.GenerateComponentConfigurationName(cluster.Name, name)}
+			}
+			waitConfig := func(name, entry string) string {
+				GinkgoHelper()
+				key := client.ObjectKey{Namespace: cluster.Namespace, Name: core.GetComponentCfgName(cluster.Name, name, configSpecName)}
+				var hash string
+				Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, cm *corev1.ConfigMap) {
+					g.Expect(cm.Data[testparameters.MysqlConfigFile]).To(ContainSubstring(entry))
+					configHash := computeTargetConfigHash(nil, cm.Data)
+					g.Expect(configHash).NotTo(BeNil())
+					hash = *configHash
+				})).Should(Succeed())
+				return hash
+			}
+			reconciler := &opscontroller.OpsRequestReconciler{
+				Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: record.NewFakeRecorder(100),
+			}
+			newRequest := func(name string, reconfigures ...opsv1alpha1.Reconfigure) client.ObjectKey {
+				GinkgoHelper()
+				request := &opsv1alpha1.OpsRequest{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: cluster.Namespace},
+					Spec: opsv1alpha1.OpsRequestSpec{
+						ClusterName: cluster.Name, Type: opsv1alpha1.ReconfiguringType,
+						SpecificOpsRequest: opsv1alpha1.SpecificOpsRequest{Reconfigures: reconfigures},
+					},
+				}
+				Expect(k8sClient.Create(ctx, request)).To(Succeed())
+				key := client.ObjectKeyFromObject(request)
+				DeferCleanup(func() {
+					Expect(k8sClient.Get(ctx, key, request)).To(Succeed())
+					request.Finalizers = nil
+					Expect(k8sClient.Update(ctx, request)).To(Succeed())
+					Expect(k8sClient.Delete(ctx, request)).To(Succeed())
+				})
+				return key
+			}
+			advance := func(key client.ObjectKey, phase opsv1alpha1.OpsPhase) *opsv1alpha1.OpsRequest {
+				GinkgoHelper()
+				request := &opsv1alpha1.OpsRequest{}
+				Eventually(func(g Gomega) {
+					_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(k8sClient.Get(ctx, key, request)).To(Succeed())
+					g.Expect(request.Status.Phase).To(Equal(phase), "conditions: %v", request.Status.Conditions)
+				}).Should(Succeed())
+				return request
+			}
+			set := func(component, parameter, value string) opsv1alpha1.Reconfigure {
+				return opsv1alpha1.Reconfigure{
+					ComponentOps: opsv1alpha1.ComponentOps{ComponentName: component},
+					Parameters:   []opsv1alpha1.ParameterPair{{Key: parameter, Value: cfgutil.ToPointer(value)}},
+				}
+			}
+			for _, name := range names {
+				hash := waitConfig(name, "general_log=0")
+				mockReconfigureDone(cluster.Namespace, constant.GenerateClusterComponentName(cluster.Name, name), configSpecName, hash)
+				Eventually(testapps.CheckObj(&testCtx, parameterKey(name), func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
+					g.Expect(cp.Status.Phase).To(Equal(parametersv1alpha1.CFinishedPhase))
+				})).Should(Succeed())
+			}
+
+			By("applying a valid override before submitting the invalid request")
+			previous := newRequest("previous-override", set(defaultCompName, "max_connections", "2000"))
+			advance(previous, opsv1alpha1.OpsRunningPhase)
+			previousHash := waitConfig(defaultCompName, "max_connections=2000")
+			mockReconfigureDone(its.Namespace, its.Name, configSpecName, previousHash)
+			advance(previous, opsv1alpha1.OpsSucceedPhase)
+
+			By("rejecting and restoring the ordinary component and every shard")
+			bad := newRequest("invalid-override", set(defaultCompName, "max_connections", "0"), set(shardingCompName, "max_connections", "0"))
+			advance(bad, opsv1alpha1.OpsRunningPhase)
+			result := advance(bad, opsv1alpha1.OpsFailedPhase)
+			Expect(result.Status.Conditions).To(ContainElement(HaveField("Message", ContainSubstring("max_connections"))))
+			Expect(waitConfig(defaultCompName, "max_connections=2000")).To(Equal(previousHash))
+			for _, name := range names {
+				cp := &parametersv1alpha1.ComponentParameter{}
+				Expect(k8sClient.Get(ctx, parameterKey(name), cp)).To(Succeed())
+				if name == defaultCompName {
+					Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("2000")))
+				} else {
+					Expect(cp.Spec.Desired).To(BeNil())
+				}
+			}
+
+			By("successfully applying another parameter after the rejected request")
+			next := newRequest("valid-after-rejection", set(defaultCompName, "general_log", "1"))
+			advance(next, opsv1alpha1.OpsRunningPhase)
+			nextHash := waitConfig(defaultCompName, "general_log=1")
+			mockReconfigureDone(its.Namespace, its.Name, configSpecName, nextHash)
+			advance(next, opsv1alpha1.OpsSucceedPhase)
+		})
+
 		It("should let explicit desired remove override assignments", func() {
 			_, _, comp, _, _ := mockReconcileResource()
 

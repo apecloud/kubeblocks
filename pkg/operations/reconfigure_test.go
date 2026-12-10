@@ -43,6 +43,7 @@ import (
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	"github.com/apecloud/kubeblocks/pkg/generics"
 	opsutil "github.com/apecloud/kubeblocks/pkg/operations/util"
+	"github.com/apecloud/kubeblocks/pkg/parameters"
 	parameterscore "github.com/apecloud/kubeblocks/pkg/parameters/core"
 	testapps "github.com/apecloud/kubeblocks/pkg/testutil/apps"
 	testops "github.com/apecloud/kubeblocks/pkg/testutil/operations"
@@ -354,15 +355,14 @@ func TestReconfigurePersistsSetRemoveAndReset(t *testing.T) {
 				Spec:       parametersv1alpha1.ComponentParameterSpec{ClusterName: "cluster", ComponentName: "component", Desired: tt.initial},
 			}
 			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cp).Build()
-			cluster := &appsv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: "default"}}
-			action := &reconfigureAction{}
 			reconfigure := opsv1alpha1.Reconfigure{Parameters: tt.pairs, Updates: tt.updates}
 			if err := validateReconfigure(reconfigure); err != nil {
 				t.Fatal(err)
 			}
 			assignments, resetKeys := reconfigureParameterInputs(reconfigure)
 			for range 2 {
-				if err := action.applyReconfigureToParameters(intctrlutil.RequestCtx{Ctx: context.Background()}, cli, cluster, "component", assignments, resetKeys); err != nil {
+				desired := parameters.MergeManagedParameterInputs(cp.Spec.Desired, assignments, resetKeys...)
+				if err := patchReconfigureDesired(context.Background(), cli, cp, desired); err != nil {
 					t.Fatal(err)
 				}
 				if err := cli.Get(context.Background(), client.ObjectKeyFromObject(cp), cp); err != nil {

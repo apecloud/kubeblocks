@@ -22,7 +22,9 @@ package operations
 import (
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,7 +36,6 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	"github.com/apecloud/kubeblocks/pkg/controller/sharding"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
-	"github.com/apecloud/kubeblocks/pkg/parameters"
 	parameterscore "github.com/apecloud/kubeblocks/pkg/parameters/core"
 )
 
@@ -68,7 +69,7 @@ func (r *reconfigureAction) SaveLastConfiguration(reqCtx intctrlutil.RequestCtx,
 
 func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli client.Client, resource *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error) {
 	opsDeepCopy := resource.OpsRequest.DeepCopy()
-	phase, msg, err := r.aggregatePhase(reqCtx, cli, resource)
+	phase, msg, err := r.reconcileTargets(reqCtx, cli, resource)
 	if err != nil {
 		return "", noRequeueAfter, err
 	}
@@ -78,7 +79,7 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 	if phase == opsv1alpha1.OpsSucceedPhase {
 		return r.syncReconfigureForOps(reqCtx, cli, resource, opsDeepCopy, opsv1alpha1.OpsSucceedPhase)
 	}
-	return opsv1alpha1.OpsFailedPhase, 0, intctrlutil.NewFatalError(fmt.Sprintf("reconfigure failed: %s", msg))
+	return phase, 0, intctrlutil.NewFatalError(fmt.Sprintf("reconfigure failed: %s", msg))
 }
 
 func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Client, resource *OpsResource) (err error) {
@@ -91,16 +92,14 @@ func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Cli
 			return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "invalid reconfigure request for component %s: %v", reconfigure.ComponentName, err)
 		}
 	}
-	for _, reconfigure := range reconfigures {
-		compNames, err := r.resolveReconfigureComponents(reqCtx.Ctx, cli, resource.Cluster, reconfigure.ComponentName)
-		if err != nil {
+	targets, err := r.resolveTargets(reqCtx.Ctx, cli, resource)
+	if err != nil {
+		return err
+	}
+	for _, name := range slices.Sorted(maps.Keys(targets)) {
+		target := targets[name]
+		if err := r.submitTarget(reqCtx.Ctx, cli, resource, name, target); err != nil {
 			return err
-		}
-		assignments, resetKeys := reconfigureParameterInputs(reconfigure)
-		for _, compName := range compNames {
-			if err := r.applyReconfigureToParameters(reqCtx, cli, resource.Cluster, compName, assignments, resetKeys); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -191,19 +190,13 @@ func reconfigureParameterInputs(reconfigure opsv1alpha1.Reconfigure) (map[string
 	return assignments, resetKeys
 }
 
-func (r *reconfigureAction) applyReconfigureToParameters(reqCtx intctrlutil.RequestCtx, cli client.Client,
-	cluster *appsv1.Cluster, compName string, assignments map[string]*string, resetKeys []string) error {
-	compParam, err := r.getRunningComponentParameter(reqCtx.Ctx, cli, cluster.Namespace, cluster.Name, compName)
-	if err != nil {
-		return err
-	}
-	desired := parameters.MergeManagedParameterInputs(compParam.Spec.Desired, assignments, resetKeys...)
+func patchReconfigureDesired(ctx context.Context, cli client.Client, compParam *parametersv1alpha1.ComponentParameter, desired *parametersv1alpha1.ParameterInputs) error {
 	if reflect.DeepEqual(compParam.Spec.Desired, desired) {
 		return nil
 	}
 	patch := client.MergeFromWithOptions(compParam.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	compParam.Spec.Desired = desired
-	return cli.Patch(reqCtx.Ctx, compParam, patch)
+	return cli.Patch(ctx, compParam, patch)
 }
 
 func (r *reconfigureAction) resolveReconfigureComponents(ctx context.Context, reader client.Reader, cluster *appsv1.Cluster, compName string) ([]string, error) {

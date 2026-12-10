@@ -1504,6 +1504,20 @@ string
 <tbody>
 <tr>
 <td>
+<code>reconfigure</code><br/>
+<em>
+<a href="#operations.kubeblocks.io/v1alpha1.LastReconfigureConfiguration">
+LastReconfigureConfiguration
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Reconfigure records the parameter changes made by this operation for the component.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>replicas</code><br/>
 <em>
 int32
@@ -1705,6 +1719,75 @@ string
 <td>
 <em>(Optional)</em>
 <p>TemplateName identifies its instance template. An empty name denotes the default template.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<h3 id="operations.kubeblocks.io/v1alpha1.LastReconfigureConfiguration">LastReconfigureConfiguration
+</h3>
+<p>
+(<em>Appears on:</em><a href="#operations.kubeblocks.io/v1alpha1.LastComponentConfiguration">LastComponentConfiguration</a>)
+</p>
+<div>
+<p>LastReconfigureConfiguration records the parameter state needed to recover a reconfiguration.</p>
+</div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>previousDesired</code><br/>
+<em>
+<a href="parameters.md#parameters.kubeblocks.io/v1alpha1.ParameterInputs">
+github.com/apecloud/kubeblocks/apis/parameters/v1alpha1.ParameterInputs
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>PreviousDesired records the managed overrides for parameters changed by this operation.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>baseGeneration</code><br/>
+<em>
+int64
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>BaseGeneration is the ComponentParameter generation before the parameter write.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>submittedGeneration</code><br/>
+<em>
+int64
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>SubmittedGeneration is the generation returned by the parameter write or the earliest
+possible generation when the submitted values are observed after an interrupted write.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>failureMessage</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>FailureMessage records a submission or validation failure before any overrides are restored.</p>
 </td>
 </tr>
 </tbody>

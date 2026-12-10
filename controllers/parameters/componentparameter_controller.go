@@ -138,20 +138,11 @@ func (r *ComponentParameterReconciler) reconcile(reqCtx intctrlutil.RequestCtx, 
 		return intctrlutil.Reconciled()
 	}
 
-	specUpdated, handled, err := r.reconcileParameterValues(reqCtx, compParam, fetcherTask)
+	handled, err := r.reconcileParameterValuesIntoSpec(reqCtx, compParam, fetcherTask)
 	if err != nil {
 		return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, errors.Wrap(err, "failed to reconcile parameter values").Error())
 	}
-	if handled || specUpdated {
-		return intctrlutil.Reconciled()
-	}
-
-	if compParam.Status.DesiredValidation != nil {
-		patch := client.MergeFromWithOptions(compParam.DeepCopy(), client.MergeFromWithOptimisticLock{})
-		compParam.Status.DesiredValidation = nil
-		if err := r.Client.Status().Patch(reqCtx.Ctx, compParam, patch); err != nil {
-			return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "")
-		}
+	if handled {
 		return intctrlutil.Reconciled()
 	}
 
@@ -173,20 +164,6 @@ func (r *ComponentParameterReconciler) reconcile(reqCtx intctrlutil.RequestCtx, 
 
 func (r *ComponentParameterReconciler) reconcileConfigItemDetails(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter, fetchTask *Task) (bool, error) {
 	return reconcileConfigItemDetailsIntoSpec(reqCtx.Ctx, r.Client, compParam, fetchTask)
-}
-
-func (r *ComponentParameterReconciler) reconcileParameterValues(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter, fetchTask *Task) (bool, bool, error) {
-	if compParam.Spec.Initial == nil && compParam.Spec.Desired == nil && !hasManagedParameterOverlays(&compParam.Spec) {
-		return false, false, nil
-	}
-	patched, validationErrors, err := reconcileParameterValuesIntoSpec(reqCtx.Ctx, r.Client, compParam, fetchTask)
-	if err == nil {
-		return patched, patched, nil
-	}
-	if statusErr := r.failWithParameterValues(reqCtx, compParam, validationErrors, err); statusErr != nil {
-		return false, false, statusErr
-	}
-	return false, true, nil
 }
 
 func (r *ComponentParameterReconciler) failWithInvalidComponent(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter) (ctrl.Result, error) {
@@ -265,6 +242,7 @@ func (r *ComponentParameterReconciler) updateCompParamStatus(status *parametersv
 	}
 
 	status.ObservedGeneration = generation
+	status.DesiredValidation = nil
 	status.Message = ""
 	status.Phase = aggregatePhase(status.ConfigurationItemStatus)
 	if len(errs) > 0 {

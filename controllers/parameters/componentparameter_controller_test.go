@@ -1016,6 +1016,7 @@ func TestComponentParameterReconcileRetriesMissingService(t *testing.T) {
 	paramsDef := testparameters.NewParametersDefinitionFactory(paramsDefName).
 		SetComponentDefinition(compDef.Name).
 		SetTemplateName(configSpecName).
+		Schema(mockSchemaData()).
 		GetObject()
 	paramsDef.Status.Phase = parametersv1alpha1.PDAvailablePhase
 	serviceRef := appsv1.ServiceRef{
@@ -1043,7 +1044,13 @@ func TestComponentParameterReconcileRetriesMissingService(t *testing.T) {
 			UID:        "parameter-uid",
 			Generation: 1,
 		},
-		Spec: parametersv1alpha1.ComponentParameterSpec{ClusterName: clusterName, ComponentName: defaultCompName},
+		Spec: parametersv1alpha1.ComponentParameterSpec{
+			ClusterName:   clusterName,
+			ComponentName: defaultCompName,
+			Desired: &parametersv1alpha1.ParameterInputs{
+				Assignments: map[string]*string{"unknown_parameter": cfgutil.ToPointer("1")},
+			},
+		},
 	}
 	reconciler := newComponentParameterRetryReconciler(t, template, compDef, paramsDef, cluster, comp, compParam)
 	ctx := context.Background()
@@ -1057,9 +1064,32 @@ func TestComponentParameterReconcileRetriesMissingService(t *testing.T) {
 	if len(compParam.Spec.ConfigItemDetails) != 1 {
 		t.Fatalf("expected initialized config item, got %#v", compParam.Spec.ConfigItemDetails)
 	}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("validate desired parameters: %v", err)
+	}
+	if err := reconciler.Get(ctx, req.NamespacedName, compParam); err != nil {
+		t.Fatal(err)
+	}
+	observedGeneration := compParam.Status.ObservedGeneration
+	if validation := compParam.Status.DesiredValidation; validation == nil || validation.ObservedGeneration != observedGeneration {
+		t.Fatalf("expected schema errors for generation %d, got %#v", observedGeneration, validation)
+	}
+
+	compParam.Spec.Desired = nil
+	compParam.Generation++
+	if err := reconciler.Update(ctx, compParam); err != nil {
+		t.Fatal(err)
+	}
 	_, err := reconciler.Reconcile(ctx, req)
 	if !apierrors.IsNotFound(err) {
 		t.Errorf("expected missing referenced Service to return a retryable NotFound error, got %v", err)
+	}
+	if err := reconciler.Get(ctx, req.NamespacedName, compParam); err != nil {
+		t.Fatal(err)
+	}
+	if status := compParam.Status; status.ObservedGeneration != observedGeneration ||
+		status.DesiredValidation == nil || status.DesiredValidation.ObservedGeneration != observedGeneration {
+		t.Fatalf("expected schema errors to remain with the previous observed generation, got %#v", status)
 	}
 	configKey := client.ObjectKey{Namespace: namespace, Name: core.GetComponentCfgName(clusterName, defaultCompName, configSpecName)}
 	if err := reconciler.Get(ctx, configKey, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
@@ -1074,6 +1104,12 @@ func TestComponentParameterReconcileRetriesMissingService(t *testing.T) {
 	}
 	if _, err := reconciler.Reconcile(ctx, req); err != nil {
 		t.Fatalf("retry after referenced Service creation: %v", err)
+	}
+	if err := reconciler.Get(ctx, req.NamespacedName, compParam); err != nil {
+		t.Fatal(err)
+	}
+	if status := compParam.Status; status.ObservedGeneration != compParam.Generation || status.DesiredValidation != nil {
+		t.Fatalf("expected published generation %d with cleared diagnostics, got %#v", compParam.Generation, status)
 	}
 	rendered := &corev1.ConfigMap{}
 	if err := reconciler.Get(ctx, configKey, rendered); err != nil {

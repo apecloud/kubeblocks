@@ -307,8 +307,6 @@ type ComponentParameterStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
 	// DesiredValidation reports parameters in spec.desired that fail schema validation.
-	// Compare desiredValidation.observedGeneration with metadata.generation to find errors for the current inputs.
-	// Use status.phase with status.observedGeneration to check whether the current configuration was applied.
 	// +optional
 	DesiredValidation *DesiredParameterValidationStatus `json:"desiredValidation,omitempty"`
 

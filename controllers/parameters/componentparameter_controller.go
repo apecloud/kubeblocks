@@ -223,10 +223,12 @@ func (r *ComponentParameterReconciler) reconcileParameterValues(reqCtx intctrlut
 }
 
 func (r *ComponentParameterReconciler) failWithParameterValues(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter, cause error) error {
-	msg := cause.Error()
+	fullMessage := cause.Error()
+	msg := fullMessage
 	var validation *parametersv1alpha1.ParameterValidationStatus
 	var validationErrors parameters.ParameterValidationErrors
 	if errors.As(cause, &validationErrors) {
+		msg = intctrlutil.TruncateConditionMessage(fullMessage)
 		validation = &parametersv1alpha1.ParameterValidationStatus{
 			ObservedGeneration: compParam.Generation,
 			Errors:             validationErrors,
@@ -237,6 +239,9 @@ func (r *ComponentParameterReconciler) failWithParameterValues(reqCtx intctrluti
 		compParam.Status.Message == msg &&
 		reflect.DeepEqual(compParam.Status.Validation, validation) {
 		return nil
+	}
+	if msg != fullMessage {
+		reqCtx.Log.Info("Full parameter validation error", "message", fullMessage)
 	}
 	patch := client.MergeFromWithOptions(compParam.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	compParam.Status.ObservedGeneration = compParam.Generation

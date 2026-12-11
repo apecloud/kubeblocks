@@ -259,6 +259,35 @@ var _ = Describe("ComponentParameter Controller", func() {
 			})).Should(Succeed())
 		})
 
+		It("reports merge failure for a large invalid parameter value", func() {
+			_, _, comp, _, _ := mockReconcileResource()
+			cfgKey := client.ObjectKey{
+				Namespace: comp.Namespace,
+				Name:      core.GenerateComponentConfigurationName(clusterName, defaultCompName),
+			}
+			Eventually(testapps.CheckObj(&testCtx, cfgKey, func(g Gomega, cfg *parametersv1alpha1.ComponentParameter) {
+				g.Expect(cfg.Status.Phase).Should(Equal(parametersv1alpha1.CFinishedPhase))
+			})).Should(Succeed())
+
+			value := strings.Repeat("x", 400*1024)
+			Expect(testapps.GetAndChangeObj(&testCtx, cfgKey, func(cfg *parametersv1alpha1.ComponentParameter) {
+				cfg.Spec.Desired = &parametersv1alpha1.ParameterInputs{
+					Assignments: map[string]*string{"max_connections": cfgutil.ToPointer(value)},
+				}
+			})()).Should(Succeed())
+
+			Eventually(testapps.CheckObj(&testCtx, cfgKey, func(g Gomega, cfg *parametersv1alpha1.ComponentParameter) {
+				g.Expect(cfg.Status.ObservedGeneration).Should(Equal(cfg.Generation))
+				g.Expect(cfg.Status.Phase).Should(Equal(parametersv1alpha1.CMergeFailedPhase))
+				g.Expect(cfg.Status.Validation).ShouldNot(BeNil())
+				g.Expect(cfg.Status.Validation.Errors).Should(ConsistOf(MatchFields(IgnoreExtras, Fields{
+					"Parameter": Equal("max_connections"),
+					"Reason":    Equal(parametersv1alpha1.ParameterValidationReasonInvalidValue),
+					"Message":   ContainSubstring("max_connections is invalid"),
+				})))
+			})).Should(Succeed())
+		})
+
 		It("should apply desired updates per key over initial parameters in the same file", func() {
 			_, _, comp, _, its := mockReconcileResourceWithInitial(&parametersv1alpha1.ParameterInputs{
 				Assignments: map[string]*string{"gtid_mode": cfgutil.ToPointer("ON"), "general_log": cfgutil.ToPointer("1")},

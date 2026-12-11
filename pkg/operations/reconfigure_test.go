@@ -388,7 +388,7 @@ func TestReconfigurePersistsSetRemoveAndReset(t *testing.T) {
 	}
 }
 
-func TestReconfigureRestoresOwnedChangesAfterInterruptedSubmissionAndConflict(t *testing.T) {
+func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{opsv1alpha1.AddToScheme, parametersv1alpha1.AddToScheme} {
@@ -411,14 +411,17 @@ func TestReconfigureRestoresOwnedChangesAfterInterruptedSubmissionAndConflict(t 
 				},
 			}},
 		}},
-		Status: opsv1alpha1.OpsRequestStatus{LastConfiguration: opsv1alpha1.LastConfiguration{
-			Components: map[string]opsv1alpha1.LastComponentConfiguration{"mysql": {ParameterOverrides: &opsv1alpha1.LastParameterOverrides{
-				Generation: 10,
-				Assignments: map[string]*string{
-					"max_connections": ptr.To("500"), "general_log": ptr.To("0"),
-				},
-			}}},
-		}},
+		Status: opsv1alpha1.OpsRequestStatus{
+			Components: map[string]opsv1alpha1.OpsRequestComponentStatus{"mysql": {ParameterGeneration: 11}},
+			LastConfiguration: opsv1alpha1.LastConfiguration{
+				Components: map[string]opsv1alpha1.LastComponentConfiguration{"mysql": {ParameterOverrides: &opsv1alpha1.LastParameterOverrides{
+					Generation: 10,
+					Assignments: map[string]*string{
+						"max_connections": ptr.To("500"), "general_log": ptr.To("0"),
+					},
+				}}},
+			},
+		},
 	}
 	cp := &parametersv1alpha1.ComponentParameter{
 		ObjectMeta: metav1.ObjectMeta{
@@ -434,7 +437,7 @@ func TestReconfigureRestoresOwnedChangesAfterInterruptedSubmissionAndConflict(t 
 			DesiredValidation: &parametersv1alpha1.DesiredParameterValidationStatus{
 				ObservedGeneration: 11,
 				Errors: []parametersv1alpha1.DesiredParameterValidationError{{
-					Parameter: "max_connections", Reason: parametersv1alpha1.ParameterValidationReasonInvalidValue, Message: "max_connections is invalid: " + strings.Repeat("界", 15000),
+					Parameter: "max_connections", Reason: parametersv1alpha1.ParameterValidationReasonInvalidValue, Message: "max_connections is invalid: " + strings.Repeat("\u754c", 15000),
 				}},
 			},
 		},
@@ -462,12 +465,6 @@ func TestReconfigureRestoresOwnedChangesAfterInterruptedSubmissionAndConflict(t 
 		}}).Build()
 	resource := &OpsResource{OpsRequest: ops, Cluster: cluster}
 	reqCtx := intctrlutil.RequestCtx{Ctx: ctx}
-	if err := (&reconfigureAction{}).Action(reqCtx, cli, resource); err != nil {
-		t.Fatal(err)
-	}
-	if result := resource.OpsRequest.Status.Components["mysql"]; result.ParameterGeneration != 0 || result.Reason != parameterGenerationUnconfirmed {
-		t.Fatalf("interrupted submission reports an unconfirmed generation: %#v", result)
-	}
 	if _, _, err := (&reconfigureAction{}).ReconcileAction(reqCtx, cli, resource); !apierrors.IsConflict(err) {
 		t.Fatalf("rollback error = %v, want conflict", err)
 	}

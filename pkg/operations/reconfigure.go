@@ -314,9 +314,19 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 		return saveParameterResult(ctx, cli, ops, name, 0, parameterConflict,
 			fmt.Sprintf("could not confirm parameter submission for component %s after its configuration changed", name))
 	}
-	if failures := parameterValidationMessages(cp.Status.DesiredValidation, keys); len(failures) > 0 {
-		return saveParameterResult(ctx, cli, ops, name, 0, parameterConflict,
-			fmt.Sprintf("cannot submit parameters for component %s: %s", name, strings.Join(failures, "; ")))
+	if validation := cp.Status.DesiredValidation; validation != nil {
+		var failures []string
+		for _, failure := range validation.Errors {
+			// A reset-only request can clear an invalid override without writing a new value.
+			if len(target.assignments) == 0 && keys[failure.Parameter] {
+				continue
+			}
+			failures = append(failures, failure.Message)
+		}
+		if len(failures) > 0 {
+			return saveParameterResult(ctx, cli, ops, name, 0, parameterConflict,
+				fmt.Sprintf("cannot submit parameters for component %s: %s", name, strings.Join(failures, "; ")))
+		}
 	}
 	if snapshot == nil {
 		snapshot = &opsv1alpha1.LastParameterOverrides{Generation: cp.Generation}
@@ -429,7 +439,7 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 			failures = append(failures, fmt.Sprintf("%s: %s", name, message))
 		case opsv1alpha1.OpsAbortedPhase:
 			result := resource.OpsRequest.Status.Components[name]
-			if result.Reason != parameterConflict {
+			if result.Reason != parameterConflict && result.Reason != parameterGenerationUnconfirmed {
 				if err := saveParameterResult(reqCtx.Ctx, cli, resource.OpsRequest, name, result.ParameterGeneration, parameterConflict, message); err != nil {
 					return "", "", err
 				}
@@ -452,16 +462,12 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Client, resource *OpsResource, name string, target reconfigureTarget) (opsv1alpha1.OpsPhase, string, error) {
 	ops := resource.OpsRequest
 	result := ops.Status.Components[name]
-	if result.Reason == parameterConflict {
+	if result.Reason == parameterConflict || result.Reason == parameterGenerationUnconfirmed {
 		return opsv1alpha1.OpsAbortedPhase, result.Message, nil
 	}
 	snapshot := ops.Status.LastConfiguration.Components[name].ParameterOverrides
-	if snapshot == nil || !hasParameterResult(result) {
+	if snapshot == nil || result.ParameterGeneration == 0 {
 		return opsv1alpha1.OpsRunningPhase, "", nil
-	}
-	submittedGeneration := result.ParameterGeneration
-	if submittedGeneration == 0 {
-		submittedGeneration = snapshot.Generation + 1
 	}
 	before := parameterOverrides(snapshot)
 	failureMessage := ""
@@ -490,7 +496,7 @@ func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Clie
 		return opsv1alpha1.OpsRunningPhase, "", nil
 	}
 	validation := cp.Status.DesiredValidation
-	if validation != nil && validation.ObservedGeneration >= submittedGeneration &&
+	if validation != nil && validation.ObservedGeneration >= result.ParameterGeneration &&
 		validation.ObservedGeneration <= cp.Status.ObservedGeneration {
 		if failures := parameterValidationMessages(validation, owned); len(failures) > 0 {
 			if failureMessage == "" {

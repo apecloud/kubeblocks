@@ -22,6 +22,7 @@ package parameters
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -53,6 +54,18 @@ import (
 	testapps "github.com/apecloud/kubeblocks/pkg/testutil/apps"
 	testparameters "github.com/apecloud/kubeblocks/pkg/testutil/parameters"
 )
+
+type componentParameterPatchClient struct {
+	client.Client
+	patchParameter func() error
+}
+
+func (c componentParameterPatchClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if _, ok := obj.(*parametersv1alpha1.ComponentParameter); ok {
+		return c.patchParameter()
+	}
+	return c.Client.Patch(ctx, obj, patch, opts...)
+}
 
 var _ = Describe("ComponentParameter Controller", func() {
 	BeforeEach(cleanEnv)
@@ -667,6 +680,53 @@ var _ = Describe("ComponentParameter Controller", func() {
 			nextHash := waitConfig(defaultCompName, "general_log=1")
 			mockReconfigureDone(its.Namespace, its.Name, configSpecName, nextHash)
 			advance(next, opsv1alpha1.OpsSucceedPhase)
+
+			By("preserving an override written by someone else after an interrupted submission")
+			interrupted := newRequest("interrupted-before-write", set(defaultCompName, "max_connectionz", "1"))
+			advance(interrupted, opsv1alpha1.OpsCreatingPhase)
+			writeInterrupted := errors.New("interrupted before sending parameter patch")
+			reconciler.Client = componentParameterPatchClient{
+				Client: k8sClient,
+				patchParameter: func() error {
+					Expect(testapps.GetAndChangeObj(&testCtx, parameterKey(defaultCompName), func(cp *parametersv1alpha1.ComponentParameter) {
+						cp.Spec.Desired.Assignments["max_connectionz"] = cfgutil.ToPointer("1")
+					})()).To(Succeed())
+					return writeInterrupted
+				},
+			}
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: interrupted})
+			Expect(err).To(MatchError(writeInterrupted))
+			reconciler.Client = k8sClient
+			Eventually(testapps.CheckObj(&testCtx, parameterKey(defaultCompName), func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
+				g.Expect(cp.Status.ObservedGeneration).To(Equal(cp.Generation))
+				g.Expect(cp.Status.DesiredValidation).NotTo(BeNil())
+				g.Expect(cp.Status.DesiredValidation.Errors).To(ContainElement(HaveField("Parameter", "max_connectionz")))
+			})).Should(Succeed())
+			interruptedResult := advance(interrupted, opsv1alpha1.OpsAbortedPhase).Status.Components[defaultCompName]
+			Expect(interruptedResult.Reason).To(Equal("ParameterGenerationUnconfirmed"))
+			Expect(interruptedResult.ParameterGeneration).To(BeZero())
+
+			By("rejecting an unrelated update before it writes new overrides")
+			blocked := newRequest("blocked-by-existing-error", set(defaultCompName, "general_log", "0"))
+			blockedResult := advance(blocked, opsv1alpha1.OpsAbortedPhase).Status.Components[defaultCompName]
+			Expect(blockedResult.Message).To(ContainSubstring("max_connectionz"))
+			cp := &parametersv1alpha1.ComponentParameter{}
+			Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
+			Expect(cp.Spec.Desired.Assignments).To(And(
+				HaveKeyWithValue("max_connectionz", cfgutil.ToPointer("1")),
+				HaveKeyWithValue("general_log", cfgutil.ToPointer("1")),
+			))
+
+			By("clearing the invalid override with a reset")
+			reset := newRequest("clear-rejected-override", opsv1alpha1.Reconfigure{
+				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: defaultCompName},
+				Parameters:   []opsv1alpha1.ParameterPair{{Key: "max_connectionz"}},
+			})
+			advance(reset, opsv1alpha1.OpsSucceedPhase)
+			Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
+			Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("max_connectionz"))
+			Expect(cp.Status.DesiredValidation).To(BeNil())
+			Expect(waitConfig(defaultCompName, "general_log=1")).To(Equal(nextHash))
 		})
 
 		It("should let explicit desired remove override assignments", func() {

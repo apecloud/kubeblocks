@@ -96,9 +96,12 @@ func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Cli
 			return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "invalid reconfigure request for component %s: %v", reconfigure.ComponentName, err)
 		}
 	}
-	targets, err := r.resolveTargets(reqCtx.Ctx, cli, resource)
+	targets, missing, err := r.resolveTargets(reqCtx.Ctx, cli, resource)
 	if err != nil {
 		return err
+	}
+	if len(missing) > 0 {
+		return stopSubmissionsAfterTargetRemoval(reqCtx.Ctx, cli, resource.OpsRequest, missing)
 	}
 	pending := make(map[string]*parametersv1alpha1.ComponentParameter)
 	names := slices.Sorted(maps.Keys(targets))
@@ -115,7 +118,8 @@ func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Cli
 		if err != nil {
 			return err
 		}
-		if (previous == nil || previous.Generation == cp.Generation) && cp.Generation != cp.Status.ObservedGeneration {
+		if cp.Generation != cp.Status.ObservedGeneration &&
+			(previous == nil || previous.Generation == cp.Generation || canRetryParameterSubmission(cp, previous, targets[name].keys())) {
 			if len(resource.OpsRequest.Status.LastConfiguration.Components) > 0 {
 				if _, _, err := r.reconcileTargets(reqCtx, cli, resource); err != nil {
 					return err
@@ -136,6 +140,32 @@ func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Cli
 	return nil
 }
 
+// Stop submitting new changes and let the running phase finish any confirmed work.
+func stopSubmissionsAfterTargetRemoval(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest, missing []string) error {
+	status := &ops.Status
+	if len(status.LastConfiguration.Components) == 0 && len(status.Components) == 0 {
+		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "component not found: %s", missing[0])
+	}
+	for _, name := range missing {
+		result := status.Components[name]
+		if result.Reason != parameterConflict {
+			if err := saveParameterResult(ctx, cli, ops, name, result.ParameterGeneration,
+				parameterConflict, fmt.Sprintf("component %s is no longer targeted", name)); err != nil {
+				return err
+			}
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(status.LastConfiguration.Components)) {
+		if status.LastConfiguration.Components[name].ParameterOverrides != nil && !hasParameterResult(status.Components[name]) {
+			if err := saveParameterResult(ctx, cli, ops, name, 0, parameterGenerationUnconfirmed,
+				"Submission could not be confirmed before a target was removed."); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (r *reconfigureAction) syncReconfigureForOps(reqCtx intctrlutil.RequestCtx, cli client.Client, resource *OpsResource, opsDeepCopy *opsv1alpha1.OpsRequest, phase opsv1alpha1.OpsPhase) (opsv1alpha1.OpsPhase, time.Duration, error) {
 	if err := PatchOpsStatusWithOpsDeepCopy(reqCtx.Ctx, cli, resource, opsDeepCopy, phase); err != nil {
 		return "", noRequeueAfter, err
@@ -148,6 +178,9 @@ func (r *reconfigureAction) aggregatePhase(reqCtx intctrlutil.RequestCtx, cli cl
 		compNames, err := r.resolveReconfigureComponents(reqCtx.Ctx, cli, resource.Cluster, reconfigure.ComponentName)
 		if err != nil {
 			return "", "", err
+		}
+		if compNames == nil {
+			return "", "", intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "component not found: %s", reconfigure.ComponentName)
 		}
 		for _, compName := range compNames {
 			compParam, err := r.getRunningComponentParameter(reqCtx.Ctx, cli, resource.Cluster.Namespace, resource.Cluster.Name, compName)
@@ -236,7 +269,7 @@ func (r *reconfigureAction) resolveReconfigureComponents(ctx context.Context, re
 	}
 	shardingComp := cluster.Spec.GetShardingByName(compName)
 	if shardingComp == nil {
-		return nil, intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "component not found: %s", compName)
+		return nil, nil
 	}
 	comps, err := sharding.ListShardingComponents(ctx, reader, cluster, compName)
 	if err != nil {
@@ -270,19 +303,24 @@ type reconfigureTarget struct {
 	resetKeys   []string
 }
 
-func (r *reconfigureAction) resolveTargets(ctx context.Context, cli client.Reader, resource *OpsResource) (map[string]reconfigureTarget, error) {
+func (r *reconfigureAction) resolveTargets(ctx context.Context, cli client.Reader, resource *OpsResource) (map[string]reconfigureTarget, []string, error) {
 	targets := make(map[string]reconfigureTarget)
+	var missing []string
 	for _, reconfigure := range resource.OpsRequest.Spec.Reconfigures {
 		names, err := r.resolveReconfigureComponents(ctx, cli, resource.Cluster, reconfigure.ComponentName)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		if names == nil {
+			missing = append(missing, reconfigure.ComponentName)
+			continue
 		}
 		assignments, resetKeys := reconfigureParameterInputs(reconfigure)
 		for _, name := range names {
 			targets[name] = reconfigureTarget{assignments: assignments, resetKeys: resetKeys}
 		}
 	}
-	return targets, nil
+	return targets, missing, nil
 }
 
 const (
@@ -304,6 +342,9 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 			fmt.Sprintf("component %s parameter configuration disappeared during submission", name))
 	}
 	keys := target.keys()
+	if snapshot != nil && canRetryParameterSubmission(cp, snapshot, keys) {
+		snapshot = nil
+	}
 	if snapshot != nil && snapshot.Generation != cp.Generation {
 		previous := parameterOverrides(snapshot)
 		expected := parameters.MergeManagedParameterInputs(previous, target.assignments, target.resetKeys...)
@@ -314,19 +355,12 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 		return saveParameterResult(ctx, cli, ops, name, 0, parameterConflict,
 			fmt.Sprintf("could not confirm parameter submission for component %s after its configuration changed", name))
 	}
-	if validation := cp.Status.DesiredValidation; validation != nil {
-		var failures []string
-		for _, failure := range validation.Errors {
-			// A reset-only request can clear an invalid override without writing a new value.
-			if len(target.assignments) == 0 && keys[failure.Parameter] {
-				continue
-			}
-			failures = append(failures, failure.Message)
-		}
-		if len(failures) > 0 {
-			return saveParameterResult(ctx, cli, ops, name, 0, parameterConflict,
-				fmt.Sprintf("cannot submit parameters for component %s: %s", name, strings.Join(failures, "; ")))
-		}
+	validation := cp.Status.DesiredValidation
+	// A reset-only request can clear an invalid override without writing a new value.
+	clearsInvalidOverride := len(target.assignments) == 0 && len(parameterValidationMessages(validation, keys)) > 0
+	if failures := parameterValidationMessages(validation, nil); len(failures) > 0 && !clearsInvalidOverride {
+		return saveParameterResult(ctx, cli, ops, name, 0, parameterConflict,
+			fmt.Sprintf("cannot submit parameters for component %s: %s", name, strings.Join(failures, "; ")))
 	}
 	if snapshot == nil {
 		snapshot = &opsv1alpha1.LastParameterOverrides{Generation: cp.Generation}
@@ -356,6 +390,11 @@ func parameterOverrides(snapshot *opsv1alpha1.LastParameterOverrides) *parameter
 		return nil
 	}
 	return &parametersv1alpha1.ParameterInputs{Assignments: snapshot.Assignments, Updates: snapshot.Updates}
+}
+
+func canRetryParameterSubmission(cp *parametersv1alpha1.ComponentParameter, snapshot *opsv1alpha1.LastParameterOverrides, keys map[string]bool) bool {
+	return cp.Generation > snapshot.Generation &&
+		reflect.DeepEqual(selectParameterOverrides(cp.Spec.Desired, keys), parameterOverrides(snapshot))
 }
 
 func saveParameterOverrides(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest, name string, overrides *opsv1alpha1.LastParameterOverrides) error {
@@ -417,12 +456,17 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 		return r.aggregatePhase(reqCtx, cli, resource)
 	}
 
-	targets, err := r.resolveTargets(reqCtx.Ctx, cli, resource)
+	targets, missing, err := r.resolveTargets(reqCtx.Ctx, cli, resource)
 	if err != nil {
 		return "", "", err
 	}
 	var failures, conflicts []string
-	waiting := false
+	for _, name := range missing {
+		if _, found := tracked[name]; !found {
+			conflicts = append(conflicts, fmt.Sprintf("component %s is no longer targeted", name))
+		}
+	}
+	waiting, blocked := false, false
 	for _, name := range slices.Sorted(maps.Keys(tracked)) {
 		phase := opsv1alpha1.OpsAbortedPhase
 		message := fmt.Sprintf("component %s is no longer targeted", name)
@@ -434,7 +478,11 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 		}
 		switch phase {
 		case opsv1alpha1.OpsRunningPhase:
-			waiting = true
+			if message == "" {
+				waiting = true
+			} else {
+				blocked = true
+			}
 		case opsv1alpha1.OpsFailedPhase:
 			failures = append(failures, fmt.Sprintf("%s: %s", name, message))
 		case opsv1alpha1.OpsAbortedPhase:
@@ -455,6 +503,9 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 	}
 	if len(conflicts) > 0 {
 		return opsv1alpha1.OpsAbortedPhase, strings.Join(conflicts, "; "), nil
+	}
+	if blocked {
+		return opsv1alpha1.OpsRunningPhase, "", nil
 	}
 	return opsv1alpha1.OpsSucceedPhase, "", nil
 }
@@ -520,7 +571,12 @@ func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Clie
 		if failures := parameterValidationMessages(validation, keys); len(failures) > 0 && reflect.DeepEqual(current, before) {
 			return opsv1alpha1.OpsFailedPhase, strings.Join(failures, "; "), nil
 		}
-		return opsv1alpha1.OpsRunningPhase, "", nil
+		message := strings.Join(parameterValidationMessages(validation, nil), "; ")
+		if len(target.assignments) == 0 && len(owned) > 0 {
+			return opsv1alpha1.OpsFailedPhase, message, nil
+		}
+		// A message on a running target identifies errors outside its submission.
+		return opsv1alpha1.OpsRunningPhase, message, nil
 	}
 	if failureMessage != "" {
 		return opsv1alpha1.OpsFailedPhase, failureMessage, nil
@@ -541,7 +597,7 @@ func parameterValidationMessages(validation *parametersv1alpha1.DesiredParameter
 	}
 	var messages []string
 	for _, failure := range validation.Errors {
-		if keys[failure.Parameter] {
+		if keys == nil || keys[failure.Parameter] {
 			messages = append(messages, failure.Message)
 		}
 	}

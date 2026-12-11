@@ -21,6 +21,7 @@ package operations
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -601,5 +602,92 @@ func TestReconfigureDoesNotSubmitBeforeObservingCurrentParameterValidation(t *te
 	}
 	if !reflect.DeepEqual(cp.Spec.Desired, before) {
 		t.Fatalf("blocked submission changed desired: got %#v, want %#v", cp.Spec.Desired, before)
+	}
+}
+
+func TestReconfigureStopsNewSubmissionsAfterTargetRemoval(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{opsv1alpha1.AddToScheme, parametersv1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cluster := &appsv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: "default"}}
+	ops := &opsv1alpha1.OpsRequest{ObjectMeta: metav1.ObjectMeta{Name: "reconfigure", Namespace: cluster.Namespace}}
+	targets := make(map[string]*parametersv1alpha1.ComponentParameter)
+	objects := []client.Object{ops}
+	for _, name := range []string{"applied", "interrupted", "removed", "untouched"} {
+		cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: name})
+		ops.Spec.Reconfigures = append(ops.Spec.Reconfigures, opsv1alpha1.Reconfigure{
+			ComponentOps: opsv1alpha1.ComponentOps{ComponentName: name},
+			Parameters:   []opsv1alpha1.ParameterPair{{Key: "max_connections", Value: ptr.To("0")}},
+		})
+		cp := &parametersv1alpha1.ComponentParameter{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: parameterscore.GenerateComponentConfigurationName(cluster.Name, name), Namespace: cluster.Namespace, Generation: 1,
+			},
+			Status: parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: 1, Phase: parametersv1alpha1.CFinishedPhase},
+		}
+		targets[name] = cp
+		objects = append(objects, cp)
+	}
+	stopped := errors.New("interrupted before submitting the second target")
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(objects...).
+		WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if obj.GetName() == targets["interrupted"].Name {
+				return stopped
+			}
+			return cli.Patch(ctx, obj, patch, opts...)
+		}}).Build()
+	action := &reconfigureAction{}
+	reqCtx := intctrlutil.RequestCtx{Ctx: ctx}
+	resource := &OpsResource{OpsRequest: ops, Cluster: cluster}
+	if err := action.Action(reqCtx, cli, resource); !errors.Is(err, stopped) {
+		t.Fatalf("first submission error = %v, want interruption", err)
+	}
+	cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs[:2], cluster.Spec.ComponentSpecs[3:]...)
+	if err := action.Action(reqCtx, cli, resource); err != nil {
+		t.Fatal(err)
+	}
+	if reason := ops.Status.Components["interrupted"].Reason; reason != parameterGenerationUnconfirmed {
+		t.Fatalf("interrupted target reason = %q, want %q", reason, parameterGenerationUnconfirmed)
+	}
+	if reason := ops.Status.Components["removed"].Reason; reason != parameterConflict {
+		t.Fatalf("removed target reason = %q, want %q", reason, parameterConflict)
+	}
+	untouched := targets["untouched"]
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(untouched), untouched); err != nil {
+		t.Fatal(err)
+	}
+	if untouched.Spec.Desired != nil {
+		t.Fatalf("submitted to a new target after removal: %#v", untouched.Spec.Desired)
+	}
+
+	applied := targets["applied"]
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(applied), applied); err != nil {
+		t.Fatal(err)
+	}
+	if applied.Spec.Desired == nil || ptr.Deref(applied.Spec.Desired.Assignments["max_connections"], "") != "0" {
+		t.Fatalf("expected the first target to have been submitted: %#v", applied.Spec.Desired)
+	}
+	applied.Status.Phase = parametersv1alpha1.CMergeFailedPhase
+	applied.Status.DesiredValidation = &parametersv1alpha1.DesiredParameterValidationStatus{
+		ObservedGeneration: applied.Generation,
+		Errors: []parametersv1alpha1.DesiredParameterValidationError{{
+			Parameter: "max_connections", Reason: parametersv1alpha1.ParameterValidationReasonInvalidValue, Message: "max_connections is invalid",
+		}},
+	}
+	if err := cli.Status().Update(ctx, applied); err != nil {
+		t.Fatal(err)
+	}
+	if phase, _, err := action.ReconcileAction(reqCtx, cli, resource); phase != opsv1alpha1.OpsFailedPhase || err == nil {
+		t.Fatalf("phase = %q, error = %v, want a terminal validation failure", phase, err)
+	}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(applied), applied); err != nil {
+		t.Fatal(err)
+	}
+	if applied.Spec.Desired != nil {
+		t.Fatalf("confirmed target was not restored: %#v", applied.Spec.Desired)
 	}
 }

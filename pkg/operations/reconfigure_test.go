@@ -25,7 +25,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -571,30 +570,6 @@ func TestReconfigureDoesNotSubmitBeforeObservingCurrentParameterValidation(t *te
 	}
 	if db.Spec.Desired != nil {
 		t.Fatalf("submitted db before all targets were observed: %#v", db.Spec.Desired)
-	}
-
-	timedOut := ops.DeepCopy()
-	timedOut.ObjectMeta = metav1.ObjectMeta{Name: "reconfigure-timeout", Namespace: cluster.Namespace}
-	timedOut.Spec.TimeoutSeconds = ptr.To(int32(1))
-	if err := cli.Create(ctx, timedOut); err != nil {
-		t.Fatal(err)
-	}
-	timedOut.Status.Phase = opsv1alpha1.OpsCreatingPhase
-	timedOut.Status.StartTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
-	if err := cli.Status().Update(ctx, timedOut); err != nil {
-		t.Fatal(err)
-	}
-	timedResource := &OpsResource{
-		OpsRequest: timedOut, Cluster: cluster, Recorder: record.NewFakeRecorder(10), Runtimes: map[string]OpsRuntime{},
-	}
-	if _, err := GetOpsManager().Do(reqCtx, cli, timedResource); err != nil {
-		t.Fatal(err)
-	}
-	if err := cli.Get(ctx, client.ObjectKeyFromObject(timedOut), timedOut); err != nil {
-		t.Fatal(err)
-	}
-	if timedOut.Status.Phase != opsv1alpha1.OpsAbortedPhase || timedOut.Status.CompletionTimestamp.IsZero() {
-		t.Fatalf("timed-out request status: %#v", timedOut.Status)
 	}
 
 	if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {

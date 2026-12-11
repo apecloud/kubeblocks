@@ -1171,22 +1171,21 @@ type LastComponentConfiguration struct {
 	// +optional
 	ComponentDefinitionName string `json:"componentDefinitionName,omitempty"`
 
-	// ParameterOverrides contains the previous overrides for the parameters targeted by this operation.
+	// ParameterOverrides records the targeted overrides from ComponentParameter.spec.desired before submission.
 	// +optional
 	ParameterOverrides *LastParameterOverrides `json:"parameterOverrides,omitempty"`
 }
 
-// LastParameterOverrides describes the affected parameter overrides before a Reconfiguring operation.
+// LastParameterOverrides records the ComponentParameter generation even when the targeted parameters had no overrides.
 type LastParameterOverrides struct {
-	// Generation identifies the ComponentParameter revision from which these overrides were read.
+	// Generation is the ComponentParameter generation when the overrides were read.
 	Generation int64 `json:"generation"`
 
-	// Assignments lists the parameter values explicitly set before the operation.
+	// Assignments contains the explicitly assigned values.
 	// +optional
 	Assignments map[string]*string `json:"assignments,omitempty"`
 
-	// Updates lists the explicit Set and Remove updates in their original order.
-	// An update takes precedence over an assignment for the same parameter.
+	// Updates records Set and Remove entries in their original order.
 	// +optional
 	Updates []parametersv1alpha1.ParameterUpdate `json:"updates,omitempty"`
 }
@@ -1235,10 +1234,10 @@ type OpsRequestComponentStatus struct {
 	// +optional
 	ProgressDetails []ProgressStatusDetail `json:"progressDetails,omitempty"`
 
-	// Provides an explanation for the Component being in its current state.
-	// For Reconfiguring, ParameterConflict means the change could not proceed against the current parameter configuration.
-	// ParameterValidationFailed means one or more requested parameters failed validation.
-	// ParameterGenerationUnconfirmed indicates that the exact parameter generation is unavailable.
+	// Reason describes the operation's status for this component.
+	// For Reconfiguring, ParameterConflict means the target or its configuration blocked the change.
+	// ParameterValidationFailed means a submitted parameter failed validation.
+	// ParameterGenerationUnconfirmed means the submission's generation could not be confirmed.
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Reason string `json:"reason,omitempty" protobuf:"bytes,5,opt,name=reason"`
@@ -1248,9 +1247,8 @@ type OpsRequestComponentStatus struct {
 	// +optional
 	Message string `json:"message,omitempty" protobuf:"bytes,6,opt,name=message"`
 
-	// ParameterGeneration identifies the ComponentParameter generation associated with the requested parameter change.
-	// The field is set when the operation can confirm that generation. A request that leaves the values
-	// unchanged uses the existing generation.
+	// ParameterGeneration is the ComponentParameter generation of a confirmed submission.
+	// A submission that leaves the overrides unchanged records the existing generation.
 	// +optional
 	ParameterGeneration int64 `json:"parameterGeneration,omitempty"`
 }

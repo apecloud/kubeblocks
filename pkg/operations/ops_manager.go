@@ -98,18 +98,7 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 			return &ctrl.Result{}, patchFatalFailErrorCondition(reqCtx.Ctx, cli, opsRes, err)
 		}
 		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeNeedWaiting) {
-			delay := time.Second
-			if opsRequest.Spec.Type == opsv1alpha1.ReconfiguringType {
-				var timeoutErr error
-				delay, timeoutErr = opsMgr.checkAndHandleOpsTimeout(reqCtx, cli, opsRes, delay)
-				if timeoutErr != nil {
-					return nil, timeoutErr
-				}
-				if opsRequest.IsComplete() {
-					return intctrlutil.ResultToP(intctrlutil.Reconciled())
-				}
-			}
-			return intctrlutil.ResultToP(intctrlutil.RequeueAfter(delay, reqCtx.Log, err.Error()))
+			return intctrlutil.ResultToP(intctrlutil.RequeueAfter(time.Second, reqCtx.Log, err.Error()))
 		}
 		return nil, err
 	}

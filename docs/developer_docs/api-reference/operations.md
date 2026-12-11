@@ -1646,7 +1646,7 @@ LastParameterOverrides
 </td>
 <td>
 <em>(Optional)</em>
-<p>ParameterOverrides contains the previous overrides for the parameters targeted by this operation.</p>
+<p>ParameterOverrides records the targeted overrides from ComponentParameter.spec.desired before submission.</p>
 </td>
 </tr>
 </tbody>
@@ -1729,7 +1729,7 @@ string
 (<em>Appears on:</em><a href="#operations.kubeblocks.io/v1alpha1.LastComponentConfiguration">LastComponentConfiguration</a>)
 </p>
 <div>
-<p>LastParameterOverrides describes the affected parameter overrides before a Reconfiguring operation.</p>
+<p>LastParameterOverrides records the ComponentParameter generation even when the targeted parameters had no overrides.</p>
 </div>
 <table>
 <thead>
@@ -1747,7 +1747,7 @@ int64
 </em>
 </td>
 <td>
-<p>Generation identifies the ComponentParameter revision from which these overrides were read.</p>
+<p>Generation is the ComponentParameter generation when the overrides were read.</p>
 </td>
 </tr>
 <tr>
@@ -1759,7 +1759,7 @@ map[string]*string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Assignments lists the parameter values explicitly set before the operation.</p>
+<p>Assignments contains the explicitly assigned values.</p>
 </td>
 </tr>
 <tr>
@@ -1773,8 +1773,7 @@ map[string]*string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Updates lists the explicit Set and Remove updates in their original order.
-An update takes precedence over an assignment for the same parameter.</p>
+<p>Updates records Set and Remove entries in their original order.</p>
 </td>
 </tr>
 </tbody>
@@ -2429,10 +2428,10 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Provides an explanation for the Component being in its current state.
-For Reconfiguring, ParameterConflict means the change could not proceed against the current parameter configuration.
-ParameterValidationFailed means one or more requested parameters failed validation.
-ParameterGenerationUnconfirmed indicates that the exact parameter generation is unavailable.</p>
+<p>Reason describes the operation&rsquo;s status for this component.
+For Reconfiguring, ParameterConflict means the target or its configuration blocked the change.
+ParameterValidationFailed means a submitted parameter failed validation.
+ParameterGenerationUnconfirmed means the submission&rsquo;s generation could not be confirmed.</p>
 </td>
 </tr>
 <tr>
@@ -2456,9 +2455,8 @@ int64
 </td>
 <td>
 <em>(Optional)</em>
-<p>ParameterGeneration identifies the ComponentParameter generation associated with the requested parameter change.
-The field is set when the operation can confirm that generation. A request that leaves the values
-unchanged uses the existing generation.</p>
+<p>ParameterGeneration is the ComponentParameter generation of a confirmed submission.
+A submission that leaves the overrides unchanged records the existing generation.</p>
 </td>
 </tr>
 </tbody>

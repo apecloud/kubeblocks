@@ -435,7 +435,7 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 		Status: parametersv1alpha1.ComponentParameterStatus{
 			ObservedGeneration: 11,
 			Phase:              parametersv1alpha1.CMergeFailedPhase,
-			ParameterValidation: &parametersv1alpha1.ParameterValidationStatus{
+			Validation: &parametersv1alpha1.ParameterValidationStatus{
 				ObservedGeneration: 11,
 				Errors: []parametersv1alpha1.ParameterValidationError{{
 					Parameter: "max_connections", Reason: parametersv1alpha1.ParameterValidationReasonInvalidValue, Message: "max_connections is invalid: " + strings.Repeat("\u754c", 15000),
@@ -603,7 +603,7 @@ func TestReconfigureDoesNotSubmitBeforeObservingCurrentParameterValidation(t *te
 	cp.Status.ObservedGeneration = cp.Generation
 	cp.Status.Phase = parametersv1alpha1.CMergeFailedPhase
 	cp.Status.Message = "max_connections is invalid"
-	cp.Status.ParameterValidation = &parametersv1alpha1.ParameterValidationStatus{
+	cp.Status.Validation = &parametersv1alpha1.ParameterValidationStatus{
 		ObservedGeneration: cp.Generation,
 		Errors: []parametersv1alpha1.ParameterValidationError{{
 			Parameter: "max_connections", Reason: parametersv1alpha1.ParameterValidationReasonInvalidValue, Message: "max_connections is invalid",
@@ -627,7 +627,7 @@ func TestReconfigureDoesNotSubmitBeforeObservingCurrentParameterValidation(t *te
 		t.Fatalf("blocked submission changed desired: got %#v, want %#v", cp.Spec.Desired, before)
 	}
 
-	cp.Status.ParameterValidation = nil
+	cp.Status.Validation = nil
 	if err := cli.Status().Update(ctx, cp); err != nil {
 		t.Fatal(err)
 	}
@@ -827,7 +827,7 @@ func testReconfigureStopsNewSubmissionsAfterTargetRemoval(t *testing.T, removeSh
 		t.Fatalf("expected the first target to have been submitted: %#v", applied.Spec.Desired)
 	}
 	applied.Status.Phase = parametersv1alpha1.CMergeFailedPhase
-	applied.Status.ParameterValidation = &parametersv1alpha1.ParameterValidationStatus{
+	applied.Status.Validation = &parametersv1alpha1.ParameterValidationStatus{
 		ObservedGeneration: applied.Generation,
 		Errors: []parametersv1alpha1.ParameterValidationError{{
 			Parameter: "max_connections", Reason: parametersv1alpha1.ParameterValidationReasonInvalidValue, Message: "max_connections is invalid",

@@ -362,7 +362,7 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 		return saveParameterResult(ctx, cli, ops, name, 0, parameterConflict,
 			fmt.Sprintf("could not confirm parameter submission for component %s after its configuration changed", name))
 	}
-	validation := cp.Status.ParameterValidation
+	validation := cp.Status.Validation
 	// A reset can clear a rejected override or recover from merged-configuration validation.
 	canReset := len(target.assignments) == 0 && (validation == nil || len(parameterValidationMessages(validation, keys)) > 0)
 	if cp.Status.Phase == parametersv1alpha1.CMergeFailedPhase && !canReset {
@@ -562,7 +562,7 @@ func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Clie
 	if cp.Generation != cp.Status.ObservedGeneration {
 		return opsv1alpha1.OpsRunningPhase, "", nil
 	}
-	validation := cp.Status.ParameterValidation
+	validation := cp.Status.Validation
 	if len(target.assignments) > 0 && validation != nil && validation.ObservedGeneration >= result.ParameterGeneration &&
 		validation.ObservedGeneration <= cp.Status.ObservedGeneration {
 		if failures := parameterValidationMessages(validation, owned); len(failures) > 0 {

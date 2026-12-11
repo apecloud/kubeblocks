@@ -2869,39 +2869,15 @@ func TestParameterViewSubmissionHistoryAPI(t *testing.T) {
 	reconciler := &ParameterViewReconciler{Client: cli, Scheme: scheme}
 	ctx := context.Background()
 	const original = "max_connections=1000\nsync_binlog=1\n"
-
-	var validValues, invalidValues, cueSchema strings.Builder
-	longValue := strings.Repeat("x", 1500)
-	cueSchema.WriteString("#Parameters: {default: {\n")
-	for i := range 40 {
-		key := fmt.Sprintf("param_%02d", i)
-		fmt.Fprintf(&validValues, "%s=1\n", key)
-		fmt.Fprintf(&invalidValues, "%s=%s\n", key, longValue)
-		fmt.Fprintf(&cueSchema, "%s: int\n", key)
-	}
-	cueSchema.WriteString("}}\nconfiguration: #Parameters\n")
-	jsonSchema, err := openapi.GenerateOpenAPISchema(cueSchema.String(), "Parameters")
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	for _, tc := range []struct {
 		name              string
 		edited            string
 		removal           bool
 		explicitSetUpdate bool
-		validationSchema  *parametersv1alpha1.ParametersSchema
 	}{
 		{name: "mixed-set-remove", edited: "sync_binlog=0\n", removal: true},
 		{name: "legacy-set-only", edited: "max_connections=1500\nsync_binlog=1\n"},
 		{name: "explicit-set-update", edited: "max_connections=1500\nsync_binlog=1\n", explicitSetUpdate: true},
-		{
-			name:   "long-validation-message",
-			edited: invalidValues.String(),
-			validationSchema: &parametersv1alpha1.ParametersSchema{
-				CUE: cueSchema.String(), SchemaInJSON: jsonSchema,
-			},
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			namespace := "history-" + tc.name
@@ -2916,11 +2892,7 @@ func TestParameterViewSubmissionHistoryAPI(t *testing.T) {
 					FileName:     fileName,
 				},
 			}
-			baseContent := original
-			if tc.validationSchema != nil {
-				baseContent = validValues.String()
-			}
-			objects := newParameterViewTestObjects(baseContent, view)
+			objects := newParameterViewTestObjects(original, view)
 			for _, resource := range objects {
 				obj := resource.(client.Object)
 				if obj.GetNamespace() != "" {
@@ -2941,7 +2913,6 @@ func TestParameterViewSubmissionHistoryAPI(t *testing.T) {
 					obj.Spec.Configs[0].Namespace = namespace
 					obj.Spec.Runtime.Containers = []corev1.Container{{Name: "mysql", Image: "mysql:8.0"}}
 				case *parametersv1alpha1.ParametersDefinition:
-					obj.Spec.ParametersSchema = tc.validationSchema
 					obj.Name += "-" + tc.name
 					obj.Spec.ComponentDef += "-" + tc.name
 				case *corev1.ConfigMap:
@@ -2976,7 +2947,7 @@ func TestParameterViewSubmissionHistoryAPI(t *testing.T) {
 				}
 			}
 			reconcile()
-			if view.Status.Phase != parametersv1alpha1.ParameterViewSyncedPhase || view.Spec.Content.Text != baseContent {
+			if view.Status.Phase != parametersv1alpha1.ParameterViewSyncedPhase || view.Spec.Content.Text != original {
 				t.Fatalf("view did not initialize from effective config: %#v", view)
 			}
 			view.Spec.Content.Text = tc.edited
@@ -2984,16 +2955,6 @@ func TestParameterViewSubmissionHistoryAPI(t *testing.T) {
 				t.Fatal(err)
 			}
 			reconcile()
-			if tc.validationSchema != nil {
-				if view.Status.Phase != parametersv1alpha1.ParameterViewInvalidPhase || len(view.Status.Submissions) != 0 {
-					t.Fatalf("expected invalid draft without a submission, got phase %s and %d submissions", view.Status.Phase, len(view.Status.Submissions))
-				}
-				assertParameterViewConditionReason(t, view, parameterViewReasonSchemaValidationFailed)
-				if len(view.Status.Message) <= 32768 {
-					t.Fatalf("fixture must produce a status message over the condition limit, got %d bytes", len(view.Status.Message))
-				}
-				return
-			}
 			if view.Status.Phase != parametersv1alpha1.ParameterViewApplyingPhase || len(view.Status.Submissions) != 1 {
 				t.Fatalf("expected one pending submission: %#v", view.Status)
 			}

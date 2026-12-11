@@ -1027,15 +1027,11 @@ func (r *ParameterViewReconciler) patchStatus(reqCtx intctrlutil.RequestCtx,
 	view.Status.ObservedGeneration = view.Generation
 	view.Status.Phase = phase
 	view.Status.Message = message
-	summary := intctrlutil.TruncateConditionMessage(conditionMessage)
-	if summary != conditionMessage {
-		reqCtx.Log.Info("Full parameter view condition message", "message", conditionMessage)
-	}
 	meta.SetStatusCondition(&view.Status.Conditions, metav1.Condition{
 		Type:               parameterViewSyncedCondition,
 		Status:             conditionStatus,
 		Reason:             reason,
-		Message:            summary,
+		Message:            conditionMessage,
 		ObservedGeneration: view.Generation,
 		LastTransitionTime: metav1.Now(),
 	})

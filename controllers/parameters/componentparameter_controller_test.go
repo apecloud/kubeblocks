@@ -47,6 +47,7 @@ import (
 	parametersv1alpha1 "github.com/apecloud/kubeblocks/apis/parameters/v1alpha1"
 	opscontroller "github.com/apecloud/kubeblocks/controllers/operations"
 	"github.com/apecloud/kubeblocks/pkg/constant"
+	opsutil "github.com/apecloud/kubeblocks/pkg/operations/util"
 	"github.com/apecloud/kubeblocks/pkg/parameters"
 	"github.com/apecloud/kubeblocks/pkg/parameters/core"
 	"github.com/apecloud/kubeblocks/pkg/parameters/unstructured"
@@ -795,17 +796,56 @@ var _ = Describe("ComponentParameter Controller", func() {
 			Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("3000")))
 			Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("max_connectionz"))
 
-			By("waiting for an unrelated error after a reset that changed nothing")
-			noop := reset("reset-absent-override", "report_host")
-			advance(noop, opsv1alpha1.OpsRunningPhase)
-			Expect(testapps.GetAndChangeObj(&testCtx, parameterKey(defaultCompName), func(cp *parametersv1alpha1.ComponentParameter) {
-				cp.Spec.Desired.Assignments["max_connectionz"] = cfgutil.ToPointer("1")
+			By("letting a queued reset clear an unrelated validation error")
+			waitConfig(defaultCompName, "general_log=0")
+			head := newRequest("blocked-after-submit", set(defaultCompName, "general_log", "1"))
+			advance(head, opsv1alpha1.OpsRunningPhase)
+			cpKey := parameterKey(defaultCompName)
+			Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
+			Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", cfgutil.ToPointer("1")))
+			Expect(testapps.GetAndChangeObj(&testCtx, cpKey, func(cp *parametersv1alpha1.ComponentParameter) {
+				cp.Spec.Desired.Assignments["max_connections"] = cfgutil.ToPointer("0")
 			})()).To(Succeed())
-			Eventually(testapps.CheckObj(&testCtx, parameterKey(defaultCompName), func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
+			Eventually(testapps.CheckObj(&testCtx, cpKey, func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
 				g.Expect(cp.Status.ObservedGeneration).To(Equal(cp.Generation))
+				g.Expect(cp.Status.Phase).To(Equal(parametersv1alpha1.CMergeFailedPhase))
 				g.Expect(cp.Status.DesiredValidation).NotTo(BeNil())
+				g.Expect(cp.Status.DesiredValidation.Errors).To(ConsistOf(HaveField("Parameter", "max_connections")))
 			})).Should(Succeed())
-			advance(noop, opsv1alpha1.OpsRunningPhase)
+
+			queuedReset := reset("reset-queued-behind-blocked-request", "max_connections")
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: queuedReset})
+				g.Expect(err).NotTo(HaveOccurred())
+				currentCluster := &appsv1.Cluster{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), currentCluster)).To(Succeed())
+				queue, err := opsutil.GetOpsRequestSliceFromCluster(currentCluster)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(queue).To(ConsistOf(
+					And(HaveField("Name", head.Name), HaveField("InQueue", false)),
+					And(HaveField("Name", queuedReset.Name), HaveField("InQueue", true)),
+				))
+			}).Should(Succeed())
+
+			aborted := advance(head, opsv1alpha1.OpsAbortedPhase)
+			Expect(aborted.Status.Conditions).To(ContainElement(And(
+				HaveField("Type", opsv1alpha1.ConditionTypeAborted),
+				HaveField("Message", ContainSubstring("max_connections")),
+			)))
+			Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
+			Expect(cp.Spec.Desired.Assignments).To(And(
+				HaveKeyWithValue("general_log", cfgutil.ToPointer("1")),
+				HaveKeyWithValue("max_connections", cfgutil.ToPointer("0")),
+			))
+
+			advance(queuedReset, opsv1alpha1.OpsRunningPhase)
+			resetHash := waitConfig(defaultCompName, "general_log=1")
+			mockReconfigureDone(its.Namespace, its.Name, configSpecName, resetHash)
+			advance(queuedReset, opsv1alpha1.OpsSucceedPhase)
+			Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
+			Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", cfgutil.ToPointer("1")))
+			Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("max_connections"))
+			Expect(cp.Status.DesiredValidation).To(BeNil())
 		})
 
 		It("should let explicit desired remove override assignments", func() {

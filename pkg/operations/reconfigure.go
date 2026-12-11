@@ -476,13 +476,13 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 	if err != nil {
 		return "", "", err
 	}
-	var failures, conflicts []string
+	var failures, conflicts, blocked []string
 	for _, name := range missing {
 		if _, found := tracked[name]; !found {
 			conflicts = append(conflicts, fmt.Sprintf("component %s is no longer targeted", name))
 		}
 	}
-	waiting, blocked := false, false
+	waiting := false
 	for _, name := range slices.Sorted(maps.Keys(tracked)) {
 		phase := opsv1alpha1.OpsAbortedPhase
 		message := fmt.Sprintf("component %s is no longer targeted", name)
@@ -497,7 +497,7 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 			if message == "" {
 				waiting = true
 			} else {
-				blocked = true
+				blocked = append(blocked, fmt.Sprintf("component %s is blocked by unrelated parameter errors: %s", name, message))
 			}
 		case opsv1alpha1.OpsFailedPhase:
 			failures = append(failures, fmt.Sprintf("%s: %s", name, message))
@@ -517,11 +517,8 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 	if len(failures) > 0 {
 		return opsv1alpha1.OpsFailedPhase, strings.Join(append(failures, conflicts...), "; "), nil
 	}
-	if len(conflicts) > 0 {
-		return opsv1alpha1.OpsAbortedPhase, strings.Join(conflicts, "; "), nil
-	}
-	if blocked {
-		return opsv1alpha1.OpsRunningPhase, "", nil
+	if len(conflicts) > 0 || len(blocked) > 0 {
+		return opsv1alpha1.OpsAbortedPhase, strings.Join(append(conflicts, blocked...), "; "), nil
 	}
 	return opsv1alpha1.OpsSucceedPhase, "", nil
 }

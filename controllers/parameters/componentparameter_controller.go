@@ -191,27 +191,25 @@ func (r *ComponentParameterReconciler) reconcileParameterValues(reqCtx intctrlut
 	specCopy := compParam.Spec.DeepCopy()
 	configmaps, err := resolveComponentRefConfigMap(ctx, cli, compParam.Namespace, compParam.Spec.ClusterName, compParam.Spec.ComponentName)
 	if err != nil {
-		return true, r.failWithParameterValues(reqCtx, compParam, nil, err)
+		return true, r.failWithParameterValues(reqCtx, compParam, err)
 	}
 	configDescs, paramsDefs, err := parameters.ResolveCmpdParametersDefs(ctx, cli, fetchTask.ComponentDefObj)
 	if err != nil {
-		return true, r.failWithParameterValues(reqCtx, compParam, nil, err)
+		return true, r.failWithParameterValues(reqCtx, compParam, err)
 	}
 	initialParameters, err := classifyManagedParameterInputs(compParam.Spec.Initial, fetchTask.ComponentDefObj, configmaps, configDescs, paramsDefs)
 	if err != nil {
-		return true, r.failWithParameterValues(reqCtx, compParam, nil, err)
+		return true, r.failWithParameterValues(reqCtx, compParam, err)
 	}
 
 	// Rebuild managed overlays even when Desired has been removed.
 	clearManagedParameterOverlays(specCopy)
 
 	if err := applyParameterInputs(specCopy, compParam.Spec.Initial, initialParameters, false, ctx, cli, fetchTask, configmaps, configDescs, paramsDefs); err != nil {
-		return true, r.failWithParameterValues(reqCtx, compParam, nil, err)
+		return true, r.failWithParameterValues(reqCtx, compParam, err)
 	}
 	if err := applyParameterInputs(specCopy, compParam.Spec.Desired, nil, true, ctx, cli, fetchTask, configmaps, configDescs, paramsDefs); err != nil {
-		var validationErrors parameters.ParameterValidationErrors
-		errors.As(err, &validationErrors)
-		return true, r.failWithParameterValues(reqCtx, compParam, validationErrors, err)
+		return true, r.failWithParameterValues(reqCtx, compParam, err)
 	}
 
 	if reflect.DeepEqual(compParam.Spec, *specCopy) {
@@ -219,16 +217,17 @@ func (r *ComponentParameterReconciler) reconcileParameterValues(reqCtx intctrlut
 	}
 	compParam.Spec = *specCopy
 	if err := cli.Update(ctx, compParam); err != nil {
-		return true, r.failWithParameterValues(reqCtx, compParam, nil, err)
+		return true, r.failWithParameterValues(reqCtx, compParam, err)
 	}
 	return true, nil
 }
 
-func (r *ComponentParameterReconciler) failWithParameterValues(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter, validationErrors parameters.ParameterValidationErrors, cause error) error {
+func (r *ComponentParameterReconciler) failWithParameterValues(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter, cause error) error {
 	msg := cause.Error()
-	var validation *parametersv1alpha1.DesiredParameterValidationStatus
-	if len(validationErrors) > 0 {
-		validation = &parametersv1alpha1.DesiredParameterValidationStatus{
+	var validation *parametersv1alpha1.ParameterValidationStatus
+	var validationErrors parameters.ParameterValidationErrors
+	if errors.As(cause, &validationErrors) {
+		validation = &parametersv1alpha1.ParameterValidationStatus{
 			ObservedGeneration: compParam.Generation,
 			Errors:             validationErrors,
 		}
@@ -236,14 +235,17 @@ func (r *ComponentParameterReconciler) failWithParameterValues(reqCtx intctrluti
 	if compParam.Status.ObservedGeneration == compParam.Generation &&
 		compParam.Status.Phase == parametersv1alpha1.CMergeFailedPhase &&
 		compParam.Status.Message == msg &&
-		reflect.DeepEqual(compParam.Status.DesiredValidation, validation) {
+		reflect.DeepEqual(compParam.Status.ParameterValidation, validation) {
 		return nil
 	}
 	patch := client.MergeFromWithOptions(compParam.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	compParam.Status.ObservedGeneration = compParam.Generation
 	compParam.Status.Phase = parametersv1alpha1.CMergeFailedPhase
 	compParam.Status.Message = msg
-	compParam.Status.DesiredValidation = validation
+	compParam.Status.ParameterValidation = validation
+	if compParam.Status.ConfigurationItemStatus == nil {
+		compParam.Status.ConfigurationItemStatus = []parametersv1alpha1.ConfigTemplateItemDetailStatus{}
+	}
 	return r.Client.Status().Patch(reqCtx.Ctx, compParam, patch)
 }
 
@@ -292,7 +294,7 @@ func (r *ComponentParameterReconciler) updateCompParamStatus(status *parametersv
 	if len(errs) > 0 {
 		status.Message = utilerrors.NewAggregate(errs).Error()
 	}
-	status.DesiredValidation = nil
+	status.ParameterValidation = nil
 }
 
 func (r *ComponentParameterReconciler) deletionHandler(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter) func() (*ctrl.Result, error) {

@@ -55,7 +55,7 @@ type EventReconciler struct {
 	Recorder         record.EventRecorder
 	AppsEnabled      bool
 	WorkloadsEnabled bool
-	roleEventHandler workloads.RoleEventHandler
+	apiReader        client.Reader
 }
 
 // events API only allows ready-only, create, patch
@@ -109,7 +109,7 @@ func (r *EventReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *EventReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	r.roleEventHandler.PodReader = mgr.GetAPIReader()
+	r.apiReader = mgr.GetAPIReader()
 	return intctrlutil.NewControllerManagedBy(mgr).
 		For(&corev1.Event{}).
 		WithOptions(controller.Options{
@@ -127,7 +127,7 @@ func (r *EventReconciler) handlers() []eventHandler {
 		)
 	}
 	if r.WorkloadsEnabled {
-		handlers = append(handlers, &r.roleEventHandler)
+		handlers = append(handlers, &workloads.RoleEventHandler{PodReader: r.apiReader})
 	}
 	return handlers
 }

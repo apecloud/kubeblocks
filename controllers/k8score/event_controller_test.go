@@ -238,7 +238,7 @@ func TestRoleProbeSwitchover(t *testing.T) {
 					return c.Update(ctx, obj, opts...)
 				}}).Build()
 			reconciler.Client = apiClient
-			reconciler.roleEventHandler.PodReader = apiClient
+			reconciler.apiReader = apiClient
 			if tc.staleHolderList {
 				reconciler.Client = interceptor.NewClient(apiClient, interceptor.Funcs{
 					List: func(ctx context.Context, cli client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {

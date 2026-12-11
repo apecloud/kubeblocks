@@ -989,10 +989,15 @@ func TestLogRoleProbeEventErrorPath(t *testing.T) {
 
 func handleRoleEvent(t *testing.T, ctx context.Context, cli client.Client, event *corev1.Event) bool {
 	t.Helper()
-	handled, err := (&RoleEventHandler{}).Handle(cli, intctrlutil.RequestCtx{
+	reqCtx := intctrlutil.RequestCtx{
 		Ctx: ctx,
 		Log: logr.Discard(),
-	}, nil, event)
+	}
+	handler := &RoleEventHandler{}
+	handled, err := handler.Handle(cli, reqCtx, nil, event)
+	if intctrlutil.IsRequeueError(err) {
+		handled, err = handler.Handle(cli, reqCtx, nil, event)
+	}
 	if err != nil {
 		t.Fatalf("handle event failed: %v", err)
 	}

@@ -85,9 +85,7 @@ type roleEventResult struct {
 	parsed         roleProbeOutput
 }
 
-type RoleEventHandler struct {
-	PodReader client.Reader
-}
+type RoleEventHandler struct{}
 
 func (h *RoleEventHandler) Handle(cli client.Client, reqCtx intctrlutil.RequestCtx, recorder record.EventRecorder, event *corev1.Event) (bool, error) {
 	if !isRoleProbeEvent(event) {
@@ -299,74 +297,42 @@ func (h *RoleEventHandler) handleInstanceSetRoleProbe(ctx context.Context, cli c
 }
 
 func (h *RoleEventHandler) reconcileSingleTokenExclusiveRole(ctx context.Context, cli client.Client, pod *corev1.Pod, its workloads.InstanceSet, result *roleEventResult, newObservation bool) (bool, error) {
-	reader := h.PodReader
-	if reader == nil {
-		reader = cli
-	}
-	if !newObservation {
-		// A replay can finish interrupted cleanup only while it still holds
-		// the role that this event published.
-		var current corev1.Pod
-		if err := reader.Get(ctx, client.ObjectKeyFromObject(pod), &current); err != nil {
-			if apierrors.IsNotFound(err) {
-				result.Result = "skipped"
-				result.Reason = "podNotFound"
-				return true, nil
-			}
-			result.Result = "failed"
-			result.Reason = "getPodError"
-			return false, err
-		}
-		if current.UID != pod.UID || !matchesSingleTokenRoleObservation(&current, result) {
-			result.Result = "skipped"
-			result.Reason = "staleRoleEventVersion"
-			return true, nil
-		}
-	}
-	// A cached holder list can miss a primary that another Event already published.
-	peers, err := listExclusiveRolePods(ctx, reader, its, result.Role)
+	peers, err := listExclusiveRolePods(ctx, cli, its, result.Role)
 	if err != nil {
 		result.Result = "failed"
 		result.Reason = "checkPeerRoleVersionError"
 		return false, err
 	}
-	tied := false
-	for i := range peers {
-		peer := &peers[i]
-		if peer.Name == pod.Name || acceptRoleProbeEvent(peer, result.Version, result.parsed) {
-			continue
-		}
-		if podAnnotation(peer, constant.LastRoleAuthoritativeVersionAnnotationKey) != "" {
-			result.Result = "skipped"
-			result.Reason = "versionedPeerHeldExclusiveRole"
-			return true, nil
-		}
-		if podAnnotation(peer, constant.LastRoleEventVersionAnnotationKey) == result.Version {
-			tied = true
-			continue
-		}
-		result.Result = "skipped"
-		result.Reason = "stalePeerRoleVersion"
-		return true, nil
-	}
-	if tied {
+	peerConflict := singleTokenExclusiveRoleConflict(peers, pod.Name, result)
+	if peerConflict == "tiedPeerRoleVersion" {
 		result.Result = "deferred"
-		result.Reason = "tiedPeerRoleVersion"
+		result.Reason = peerConflict
 		return false, intctrlutil.NewRequeueError(time.Second, result.Reason)
 	}
-
+	if peerConflict != "" {
+		if !newObservation {
+			// The claim was published before the newer holder was observed.
+			if err := clearPodRoleLabel(ctx, cli, pod); err != nil {
+				result.Result = "failed"
+				result.Reason = "removeOwnRoleLabelError"
+				return false, err
+			}
+		}
+		result.Result = "skipped"
+		result.Reason = peerConflict
+		return true, nil
+	}
 	if newObservation {
 		if err := updatePodRoleLabel(ctx, cli, pod, result.Role, true, result.Version, result.parsed); err != nil {
 			result.Result = "failed"
 			result.Reason = "updatePodRoleLabelError"
 			return false, err
 		}
-		peers, err = listExclusiveRolePods(ctx, reader, its, result.Role)
-		if err != nil {
-			result.Result = "failed"
-			result.Reason = "removeExclusiveRoleLabelsError"
-			return false, err
-		}
+		// Keep the event pending until a later reconcile observes this claim.
+		// That reconcile can re-evaluate the other holders before acknowledging it.
+		result.Result = "deferred"
+		result.Reason = "observeExclusiveRoleClaim"
+		return false, intctrlutil.NewRequeueError(0, result.Reason)
 	}
 	result.ExclusiveClean = true
 	if err := stripExclusiveRoleLabels(ctx, cli, peers, pod.Name, result.Version, result.parsed); err != nil {
@@ -377,6 +343,24 @@ func (h *RoleEventHandler) reconcileSingleTokenExclusiveRole(ctx context.Context
 	result.Result = "handled"
 	result.Reason = "updated"
 	return true, nil
+}
+
+func singleTokenExclusiveRoleConflict(peers []corev1.Pod, selfName string, result *roleEventResult) string {
+	var conflict string
+	for i := range peers {
+		peer := &peers[i]
+		if peer.Name == selfName || acceptRoleProbeEvent(peer, result.Version, result.parsed) {
+			continue
+		}
+		if podAnnotation(peer, constant.LastRoleAuthoritativeVersionAnnotationKey) != "" {
+			return "versionedPeerHeldExclusiveRole"
+		}
+		if podAnnotation(peer, constant.LastRoleEventVersionAnnotationKey) != result.Version {
+			return "stalePeerRoleVersion"
+		}
+		conflict = "tiedPeerRoleVersion"
+	}
+	return conflict
 }
 
 func matchesSingleTokenRoleObservation(pod *corev1.Pod, result *roleEventResult) bool {
@@ -597,13 +581,17 @@ func stripExclusiveRoleLabels(ctx context.Context, cli client.Client, pods []cor
 		if pod.Name == newPodName || !acceptRoleProbeEvent(pod, eventVersion, parsed) {
 			continue
 		}
-		newPod := pod.DeepCopy()
-		delete(newPod.Labels, constant.RoleLabelKey)
-		if err := client.IgnoreNotFound(cli.Update(ctx, newPod)); err != nil {
+		if err := clearPodRoleLabel(ctx, cli, pod); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func clearPodRoleLabel(ctx context.Context, cli client.Client, pod *corev1.Pod) error {
+	newPod := pod.DeepCopy()
+	delete(newPod.Labels, constant.RoleLabelKey)
+	return client.IgnoreNotFound(cli.Update(ctx, newPod))
 }
 
 func podAnnotation(pod *corev1.Pod, key string) string {

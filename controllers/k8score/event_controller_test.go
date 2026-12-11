@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -123,6 +124,7 @@ func TestRoleProbeSwitchover(t *testing.T) {
 		tiedPrimary       bool
 		pendingOldPrimary bool
 		staleHolderList   bool
+		observeOldFirst   bool
 	}{
 		{name: "promotion processed first"},
 		{name: "equal report times", sameTime: true},
@@ -132,7 +134,8 @@ func TestRoleProbeSwitchover(t *testing.T) {
 		{name: "cleanup replay stops after claimant demotes", cleanupConflict: true, demoteBeforeRetry: true},
 		{name: "equal primary claims wait for demotion", tiedPrimary: true},
 		{name: "old primary report still queued", pendingOldPrimary: true},
-		{name: "old primary report still queued and cache misses new holder", pendingOldPrimary: true, staleHolderList: true},
+		{name: "overlapping claims converge when cached observations catch up", pendingOldPrimary: true, staleHolderList: true},
+		{name: "newer claim converges when the older claim was observed and acknowledged first", staleHolderList: true, observeOldFirst: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -208,6 +211,19 @@ func TestRoleProbeSwitchover(t *testing.T) {
 				return ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
 			}
 			reconciler := &EventReconciler{WorkloadsEnabled: true}
+			reconcile := func(ev *corev1.Event) {
+				t.Helper()
+				for attempt := 0; attempt < 2; attempt++ {
+					result, err := reconciler.Reconcile(ctx, request(ev))
+					if err != nil {
+						t.Fatalf("reconcile %s: %v", ev.Name, err)
+					}
+					if !result.Requeue && result.RequeueAfter == 0 {
+						return
+					}
+				}
+				t.Fatalf("%s did not settle after its role was observed", ev.Name)
+			}
 			promoteOnUpdate := false
 			conflictOnPromotion := false
 			conflictOnCleanup := false
@@ -217,9 +233,7 @@ func TestRoleProbeSwitchover(t *testing.T) {
 					if p, ok := obj.(*corev1.Pod); ok {
 						if p.Name == oldPrimary.Name && promoteOnUpdate {
 							promoteOnUpdate = false
-							if _, err := reconciler.Reconcile(ctx, request(promotion)); err != nil {
-								t.Fatalf("process promotion during demotion update: %v", err)
-							}
+							reconcile(promotion)
 						}
 						if p.Name == newPrimary.Name && conflictOnPromotion ||
 							p.Name == oldPrimary.Name && conflictOnCleanup {
@@ -238,28 +252,10 @@ func TestRoleProbeSwitchover(t *testing.T) {
 					return c.Update(ctx, obj, opts...)
 				}}).Build()
 			reconciler.Client = apiClient
-			reconciler.apiReader = apiClient
-			if tc.staleHolderList {
-				reconciler.Client = interceptor.NewClient(apiClient, interceptor.Funcs{
-					List: func(ctx context.Context, cli client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-						if _, ok := list.(*corev1.PodList); ok {
-							return nil
-						}
-						return cli.List(ctx, list, opts...)
-					},
-				})
-			}
-
-			reconcile := func(ev *corev1.Event) {
-				t.Helper()
-				if _, err := reconciler.Reconcile(ctx, request(ev)); err != nil {
-					t.Fatalf("reconcile %s: %v", ev.Name, err)
-				}
-			}
 			assertRole := func(pod *corev1.Pod, want string) {
 				t.Helper()
 				var stored corev1.Pod
-				if err := reconciler.Get(ctx, client.ObjectKeyFromObject(pod), &stored); err != nil {
+				if err := apiClient.Get(ctx, client.ObjectKeyFromObject(pod), &stored); err != nil {
 					t.Fatal(err)
 				}
 				if got := stored.Labels[constant.RoleLabelKey]; got != want {
@@ -277,6 +273,65 @@ func TestRoleProbeSwitchover(t *testing.T) {
 				}
 			}
 			reconcile(initialSecondary)
+			if tc.staleHolderList {
+				// The cache still exposes the Pod observations from before either promotion.
+				stalePods := make(map[client.ObjectKey]*corev1.Pod, 2)
+				for _, p := range []*corev1.Pod{oldPrimary, newPrimary} {
+					key := client.ObjectKeyFromObject(p)
+					stored := &corev1.Pod{}
+					if err := apiClient.Get(ctx, key, stored); err != nil {
+						t.Fatal(err)
+					}
+					stalePods[key] = stored
+				}
+				reconciler.Client = interceptor.NewClient(apiClient, interceptor.Funcs{
+					Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if p, ok := obj.(*corev1.Pod); ok {
+							if stored := stalePods[key]; stored != nil {
+								stored.DeepCopyInto(p)
+								return nil
+							}
+						}
+						return cli.Get(ctx, key, obj, opts...)
+					},
+					List: func(ctx context.Context, cli client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if err := cli.List(ctx, list, opts...); err != nil {
+							return err
+						}
+						if pods, ok := list.(*corev1.PodList); ok {
+							pods.Items = slices.DeleteFunc(pods.Items, func(p corev1.Pod) bool {
+								return stalePods[client.ObjectKeyFromObject(&p)] != nil
+							})
+						}
+						return nil
+					},
+				})
+				for _, pending := range []*corev1.Event{promotion, initialPrimary} {
+					result, err := reconciler.Reconcile(ctx, request(pending))
+					if err != nil || !result.Requeue {
+						t.Fatalf("%s: expected to wait for role observation, got %v, %v", pending.Name, result, err)
+					}
+					assertPending(pending)
+				}
+				assertRole(oldPrimary, "primary")
+				assertRole(newPrimary, "primary")
+
+				delete(stalePods, client.ObjectKeyFromObject(oldPrimary))
+				if tc.observeOldFirst {
+					reconcile(initialPrimary)
+					assertPending(promotion)
+					assertRole(oldPrimary, "primary")
+					delete(stalePods, client.ObjectKeyFromObject(newPrimary))
+					reconcile(promotion)
+				} else {
+					delete(stalePods, client.ObjectKeyFromObject(newPrimary))
+					reconcile(initialPrimary)
+					reconcile(promotion)
+				}
+				assertRole(oldPrimary, "")
+				assertRole(newPrimary, "primary")
+				return
+			}
 			if tc.pendingOldPrimary {
 				reconcile(promotion)
 				reconcile(initialPrimary)
@@ -329,6 +384,11 @@ func TestRoleProbeSwitchover(t *testing.T) {
 				reconciler = &EventReconciler{Client: apiClient, WorkloadsEnabled: true}
 				reconcile(promotion)
 			case tc.cleanupConflict:
+				res, err := reconciler.Reconcile(ctx, request(promotion))
+				if err != nil || !res.Requeue {
+					t.Fatalf("first promotion update: expected to wait for role observation, got %v, %v", res, err)
+				}
+				assertPending(promotion)
 				conflictOnCleanup = true
 				if _, err := reconciler.Reconcile(ctx, request(promotion)); !apierrors.IsConflict(err) {
 					t.Fatalf("first cleanup update: expected conflict, got %v", err)

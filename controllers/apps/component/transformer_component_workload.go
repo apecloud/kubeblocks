@@ -45,6 +45,7 @@ import (
 // componentWorkloadTransformer handles component workload generation
 type componentWorkloadTransformer struct {
 	client.Client
+	APIReader client.Reader
 }
 
 var _ graph.Transformer = &componentWorkloadTransformer{}
@@ -237,10 +238,8 @@ func (t *componentWorkloadTransformer) handleWorkloadUpdate(transCtx *componentT
 	if err != nil {
 		return err
 	}
-	if err := cwo.horizontalScale(); err != nil {
-		return err
-	}
-	return nil
+	cwo.apiReader = t.APIReader
+	return cwo.horizontalScale()
 }
 
 // copyAndMergeITS merges two ITS objects for updating:

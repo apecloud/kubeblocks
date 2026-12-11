@@ -45,8 +45,9 @@ import (
 // ComponentReconciler reconciles a Component object
 type ComponentReconciler struct {
 	client.Client
-	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
+	APIReader client.Reader
+	Scheme    *runtime.Scheme
+	Recorder  record.EventRecorder
 }
 
 // +kubebuilder:rbac:groups=apps.kubeblocks.io,resources=components,verbs=get;list;watch;create;update;patch;delete
@@ -165,7 +166,7 @@ func (r *ComponentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			// it should be put before workload transformer, because we modify podSpec's serviceaccount in it
 			&componentRBACTransformer{},
 			// handle the component workload
-			&componentWorkloadTransformer{Client: r.Client},
+			r.workloadTransformer(),
 			// handle component postProvision lifecycle action
 			&componentPostProvisionTransformer{},
 			// update component status
@@ -184,6 +185,10 @@ func (r *ComponentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return requeueError(errBuild)
 	}
 	return intctrlutil.Reconciled()
+}
+
+func (r *ComponentReconciler) workloadTransformer() *componentWorkloadTransformer {
+	return &componentWorkloadTransformer{Client: r.Client, APIReader: r.APIReader}
 }
 
 // SetupWithManager sets up the controller with the Manager.

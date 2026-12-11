@@ -23,13 +23,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -62,19 +65,27 @@ type ReplicaStatus struct {
 	Provisioned       bool       `json:"provisioned,omitempty"`
 	DataLoaded        *bool      `json:"dataLoaded,omitempty"`
 	MemberJoined      *bool      `json:"memberJoined,omitempty"`
+	MemberLeft        *bool      `json:"memberLeft,omitempty"`
 	Reconfigured      *string    `json:"reconfigured,omitempty"` // TODO: component status
+}
+
+// Find returns the existing entry for a replica.
+func (s *ReplicasStatus) Find(name string) *ReplicaStatus {
+	for i := range s.Status {
+		if s.Status[i].Name == name {
+			return &s.Status[i]
+		}
+	}
+	return nil
 }
 
 func BuildReplicasStatus(running, proto *workloads.InstanceSet) {
 	if running == nil || proto == nil {
 		return
 	}
-	annotations := running.Annotations
-	if annotations == nil {
-		return
-	}
-	message, ok := annotations[replicaStatusAnnotationKey]
+	message, ok := running.Annotations[replicaStatusAnnotationKey]
 	if !ok {
+		delete(proto.Annotations, replicaStatusAnnotationKey)
 		return
 	}
 	if proto.Annotations == nil {
@@ -180,7 +191,7 @@ func UpdateReplicasStatusFunc(its *workloads.InstanceSet, f func(status *Replica
 		return nil
 	}
 
-	status, err := getReplicasStatus(its)
+	status, err := GetReplicasStatus(its)
 	if err != nil {
 		return err
 	}
@@ -192,11 +203,67 @@ func UpdateReplicasStatusFunc(its *workloads.InstanceSet, f func(status *Replica
 	return setReplicasStatus(its, status)
 }
 
+// ReplicasStatusPatchResult identifies the snapshot read or returned by the API server.
+// BaseRV is set only for the attempt whose patch succeeded.
+type ReplicasStatusPatchResult struct {
+	LatestITS *workloads.InstanceSet
+	Patched   bool
+	BaseRV    string
+}
+
+// PatchReplicasStatusFunc applies a delta to the latest replicas-status annotation.
+// mutate can run again after a conflict and must have no external side effects.
+func PatchReplicasStatusFunc(ctx context.Context, cli client.Client, reader client.Reader, key client.ObjectKey,
+	mutate func(*ReplicasStatus) (bool, error)) (ReplicasStatusPatchResult, error) {
+	if reader == nil {
+		reader = cli
+	}
+	var result ReplicasStatusPatchResult
+	attempts := 0
+	backoff := wait.Backoff{Steps: 5, Duration: 50 * time.Millisecond, Factor: 2.0, Jitter: 0.1}
+	err := wait.ExponentialBackoffWithContext(ctx, backoff, func(ctx context.Context) (bool, error) {
+		attempts++
+		latest := &workloads.InstanceSet{}
+		if err := reader.Get(ctx, key, latest); err != nil {
+			return false, err
+		}
+		if latest.ResourceVersion == "" {
+			return false, fmt.Errorf("cannot patch replicas status of %s without a resourceVersion", key)
+		}
+		status, err := GetReplicasStatus(latest)
+		if err != nil {
+			return false, err
+		}
+		changed, err := mutate(&status)
+		if err != nil {
+			return false, err
+		}
+		if !changed {
+			result.LatestITS = latest
+			return true, nil
+		}
+		base := latest.DeepCopy()
+		if err := setReplicasStatus(latest, status); err != nil {
+			return false, err
+		}
+		patch := client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})
+		if err := cli.Patch(ctx, latest, patch); err != nil {
+			if apierrors.IsConflict(err) && attempts < backoff.Steps {
+				return false, nil
+			}
+			return false, err
+		}
+		result = ReplicasStatusPatchResult{LatestITS: latest, Patched: true, BaseRV: base.ResourceVersion}
+		return true, nil
+	})
+	return result, err
+}
+
 func GetReplicasStatusFunc(its *workloads.InstanceSet, f func(ReplicaStatus) bool) ([]string, error) {
 	if f == nil {
 		return nil, nil
 	}
-	status, err := getReplicasStatus(its)
+	status, err := GetReplicasStatus(its)
 	if err != nil {
 		return nil, err
 	}
@@ -241,7 +308,8 @@ func compGenerationFromITS(its *workloads.InstanceSet) string {
 	return annotations[constant.KubeBlocksGenerationKey]
 }
 
-func getReplicasStatus(its *workloads.InstanceSet) (ReplicasStatus, error) {
+// GetReplicasStatus reads the replica count and ordered entries from an InstanceSet.
+func GetReplicasStatus(its *workloads.InstanceSet) (ReplicasStatus, error) {
 	if its == nil {
 		return ReplicasStatus{}, nil
 	}
@@ -278,27 +346,20 @@ func setReplicasStatus(its *workloads.InstanceSet, status ReplicasStatus) error 
 	return nil
 }
 
-func handleNewReplicaTaskEvent(logger logr.Logger, ctx context.Context, cli client.Client, namespace string, event proto.TaskEvent) error {
+func handleNewReplicaTaskEvent(logger logr.Logger, ctx context.Context, cli client.Client, reader client.Reader, namespace string, event proto.TaskEvent) error {
 	key := types.NamespacedName{
 		Namespace: namespace,
 		Name:      event.Instance,
 	}
-	its := &workloads.InstanceSet{}
-	if err := cli.Get(ctx, key, its); err != nil {
-		logger.Error(err, "get ITS failed when handle new replica task event",
-			"code", event.Code, "finished", !event.EndTime.IsZero(), "message", event.Message)
-		return err
-	}
-
 	var err error
 	finished := !event.EndTime.IsZero()
 	switch {
 	case finished && event.Code == 0:
-		err = handleNewReplicaTaskEvent4Finished(ctx, cli, its, event)
+		err = handleNewReplicaTaskEvent4Finished(ctx, cli, reader, key, event)
 	case finished:
-		err = handleNewReplicaTaskEvent4Failed(ctx, cli, its, event)
+		err = handleNewReplicaTaskEvent4Failed(ctx, cli, reader, key, event)
 	default:
-		err = handleNewReplicaTaskEvent4Unfinished(ctx, cli, its, event)
+		err = handleNewReplicaTaskEvent4Unfinished(ctx, cli, reader, key, event)
 	}
 	if err != nil {
 		logger.Error(err, "handle new replica task event failed",
@@ -310,11 +371,18 @@ func handleNewReplicaTaskEvent(logger logr.Logger, ctx context.Context, cli clie
 	return err
 }
 
-func handleNewReplicaTaskEvent4Finished(ctx context.Context, cli client.Client, its *workloads.InstanceSet, event proto.TaskEvent) error {
+func handleNewReplicaTaskEvent4Finished(ctx context.Context, cli client.Client, reader client.Reader, key client.ObjectKey, event proto.TaskEvent) error {
+	// A late event for a deleted workload must not change the task ConfigMap.
+	if reader == nil {
+		reader = cli
+	}
+	if err := reader.Get(ctx, key, &workloads.InstanceSet{}); err != nil {
+		return err
+	}
 	if err := func() error {
 		envKey := types.NamespacedName{
-			Namespace: its.Namespace,
-			Name:      constant.GetCompEnvCMName(its.Name),
+			Namespace: key.Namespace,
+			Name:      constant.GetCompEnvCMName(key.Name),
 		}
 		obj := &corev1.ConfigMap{}
 		err := cli.Get(ctx, envKey, obj)
@@ -355,7 +423,7 @@ func handleNewReplicaTaskEvent4Finished(ctx context.Context, cli client.Client, 
 	}(); err != nil {
 		return err
 	}
-	return updateReplicaStatusFunc(ctx, cli, its, event.Replica, func(status *ReplicaStatus) error {
+	return updateReplicaStatusFunc(ctx, cli, reader, key, event.Replica, func(status *ReplicaStatus) error {
 		status.Message = ""
 		status.Provisioned = true
 		status.DataLoaded = ptr.To(true)
@@ -363,8 +431,8 @@ func handleNewReplicaTaskEvent4Finished(ctx context.Context, cli client.Client, 
 	})
 }
 
-func handleNewReplicaTaskEvent4Unfinished(ctx context.Context, cli client.Client, its *workloads.InstanceSet, event proto.TaskEvent) error {
-	return updateReplicaStatusFunc(ctx, cli, its, event.Replica, func(status *ReplicaStatus) error {
+func handleNewReplicaTaskEvent4Unfinished(ctx context.Context, cli client.Client, reader client.Reader, key client.ObjectKey, event proto.TaskEvent) error {
+	return updateReplicaStatusFunc(ctx, cli, reader, key, event.Replica, func(status *ReplicaStatus) error {
 		status.Message = event.Message
 		status.Provisioned = true
 		status.DataLoaded = ptr.To(false)
@@ -372,28 +440,45 @@ func handleNewReplicaTaskEvent4Unfinished(ctx context.Context, cli client.Client
 	})
 }
 
-func handleNewReplicaTaskEvent4Failed(ctx context.Context, cli client.Client, its *workloads.InstanceSet, event proto.TaskEvent) error {
-	return updateReplicaStatusFunc(ctx, cli, its, event.Replica, func(status *ReplicaStatus) error {
+func handleNewReplicaTaskEvent4Failed(ctx context.Context, cli client.Client, reader client.Reader, key client.ObjectKey, event proto.TaskEvent) error {
+	return updateReplicaStatusFunc(ctx, cli, reader, key, event.Replica, func(status *ReplicaStatus) error {
 		status.Message = event.Message
 		status.Provisioned = true
 		return nil
 	})
 }
 
-func updateReplicaStatusFunc(ctx context.Context, cli client.Client,
-	its *workloads.InstanceSet, replicaName string, f func(*ReplicaStatus) error) error {
-	if err := UpdateReplicasStatusFunc(its, func(status *ReplicasStatus) error {
-		for i := range status.Status {
-			if status.Status[i].Name == replicaName {
-				if f != nil {
-					return f(&status.Status[i])
-				}
-				return nil
-			}
+func updateReplicaStatusFunc(ctx context.Context, cli client.Client, reader client.Reader, key client.ObjectKey,
+	replicaName string, f func(*ReplicaStatus) error) error {
+	_, err := PatchReplicasStatusFunc(ctx, cli, reader, key, func(status *ReplicasStatus) (bool, error) {
+		replica := status.Find(replicaName)
+		if replica == nil {
+			return false, fmt.Errorf("replica %s not found", replicaName)
 		}
-		return fmt.Errorf("replica %s not found", replicaName)
-	}); err != nil {
-		return err
+		if f == nil {
+			return false, nil
+		}
+		before := replica.deepCopy()
+		if err := f(replica); err != nil {
+			return false, err
+		}
+		return !reflect.DeepEqual(before, *replica), nil
+	})
+	return err
+}
+
+func (s ReplicaStatus) deepCopy() ReplicaStatus {
+	s.DeletionTimestamp = clonePointer(s.DeletionTimestamp)
+	s.DataLoaded = clonePointer(s.DataLoaded)
+	s.MemberJoined = clonePointer(s.MemberJoined)
+	s.MemberLeft = clonePointer(s.MemberLeft)
+	s.Reconfigured = clonePointer(s.Reconfigured)
+	return s
+}
+
+func clonePointer[T any](p *T) *T {
+	if p == nil {
+		return nil
 	}
-	return cli.Update(ctx, its)
+	return ptr.To(*p)
 }

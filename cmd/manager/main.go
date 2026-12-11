@@ -404,9 +404,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	var componentAPIReader client.Reader
 	client := mgr.GetClient()
 	if multiClusterMgr != nil {
 		client = multiClusterMgr.GetClient()
+	} else {
+		componentAPIReader = mgr.GetAPIReader()
 	}
 
 	if err := intctrlutil.InitDefaultHostPortManager(mgr.GetClient()); err != nil {
@@ -419,6 +422,7 @@ func main() {
 	if appsEnabled || workloadsEnabled {
 		if err = (&k8scorecontrollers.EventReconciler{
 			Client:           mgr.GetClient(),
+			APIReader:        mgr.GetAPIReader(),
 			Scheme:           mgr.GetScheme(),
 			Recorder:         mgr.GetEventRecorderFor("event-controller"),
 			AppsEnabled:      appsEnabled,
@@ -486,9 +490,10 @@ func main() {
 		}
 
 		if err = (&component.ComponentReconciler{
-			Client:   client,
-			Scheme:   mgr.GetScheme(),
-			Recorder: mgr.GetEventRecorderFor("component-controller"),
+			Client:    client,
+			APIReader: componentAPIReader,
+			Scheme:    mgr.GetScheme(),
+			Recorder:  mgr.GetEventRecorderFor("component-controller"),
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "Component")
 			os.Exit(1)

@@ -48,6 +48,7 @@ const (
 type componentWorkloadOps struct {
 	transCtx       *componentTransformContext
 	cli            client.Client
+	apiReader      client.Reader
 	component      *appsv1.Component
 	synthesizeComp *component.SynthesizedComponent
 	dag            *graph.DAG
@@ -129,7 +130,7 @@ func (r *componentWorkloadOps) scaleIn() error {
 	joinedReplicas := make([]string, 0)
 	err := component.DeleteReplicasStatus(r.protoITS, deleteReplicas, func(s component.ReplicaStatus) {
 		// has no member join defined or has joined successfully
-		if s.Provisioned && (s.MemberJoined == nil || *s.MemberJoined) {
+		if needsMemberLeave(s) {
 			joinedReplicas = append(joinedReplicas, s.Name)
 		}
 	})
@@ -145,6 +146,10 @@ func (r *componentWorkloadOps) scaleIn() error {
 	return nil
 }
 
+func needsMemberLeave(s component.ReplicaStatus) bool {
+	return s.Provisioned && ptr.Deref(s.MemberJoined, true) && !ptr.Deref(s.MemberLeft, false)
+}
+
 func (r *componentWorkloadOps) leaveMember4ScaleIn(deleteReplicas, joinedReplicas []string) error {
 	pods, err := component.ListOwnedInstances(r.transCtx.Context, r.cli,
 		r.component, r.runningITS, r.protoITS)
@@ -152,22 +157,30 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(deleteReplicas, joinedReplica
 		return err
 	}
 
-	deleteReplicasSet := sets.New(deleteReplicas...)
-	joinedReplicasSet := sets.New(joinedReplicas...)
-	hasMemberLeaveDefined := r.synthesizeComp.LifecycleActions.ComponentLifecycleActions != nil && r.synthesizeComp.LifecycleActions.MemberLeave != nil
+	joinedReplicasSet := sets.New(joinedReplicas...).Intersection(sets.New(deleteReplicas...))
+	actions := r.synthesizeComp.LifecycleActions.ComponentLifecycleActions
+	hasMemberLeaveDefined := actions != nil && actions.MemberLeave != nil
+	if actions != nil && (actions.MemberLeave.Defined() || actions.Switchover.Defined()) {
+		if err := r.recheckMemberCandidates(pods, joinedReplicasSet, nil, needsMemberLeave); err != nil {
+			return err
+		}
+	}
 	r.transCtx.Logger.Info("leave member at scaling-in", "delete replicas", deleteReplicas,
 		"joined replicas", joinedReplicas, "has member-leave action defined", hasMemberLeaveDefined)
 
 	leaveErrors := make([]error, 0)
 	for _, pod := range pods {
-		if deleteReplicasSet.Has(pod.Name) {
-			if joinedReplicasSet.Has(pod.Name) { // else: hasn't joined yet, no need to leave
-				if err = r.leaveMemberForPod(pod, pods); err != nil {
-					leaveErrors = append(leaveErrors, err)
-				}
-				joinedReplicasSet.Delete(pod.Name)
+		if !joinedReplicasSet.Has(pod.Name) {
+			continue
+		}
+		joinedReplicasSet.Delete(pod.Name)
+		if err := r.leaveMemberForPod(pod, pods); err != nil {
+			leaveErrors = append(leaveErrors, err)
+		} else if hasMemberLeaveDefined {
+			// A successful patch can also reveal that another candidate already left.
+			if err := retainMemberCandidates(joinedReplicasSet, r.runningITS, needsMemberLeave); err != nil {
+				return err
 			}
-			deleteReplicasSet.Delete(pod.Name)
 		}
 	}
 
@@ -216,6 +229,16 @@ func (r *componentWorkloadOps) leaveMemberForPod(pod *corev1.Pod, pods []*corev1
 		}
 		r.clearMemberActionFailureFingerprint(pod, memberLeaveFailureFingerprintAnnotationKey)
 		r.transCtx.Logger.Info("succeed to call leave member action", "pod", pod.Name)
+		// scaleIn already removed the entries from protoITS for the pending spec update.
+		if err := r.persistMemberStatus(pod.Name, nil, func(s *component.ReplicaStatus) bool {
+			if ptr.Deref(s.MemberLeft, false) {
+				return false
+			}
+			s.MemberLeft = ptr.To(true)
+			return true
+		}); err != nil {
+			return fmt.Errorf("persist memberLeft for pod %s: %w", pod.Name, err)
+		}
 		return nil
 	}
 
@@ -336,61 +359,188 @@ func (r *componentWorkloadOps) postScaleOut() error {
 	return nil
 }
 
+func needsMemberJoin(s component.ReplicaStatus) bool {
+	return s.MemberJoined != nil && !*s.MemberJoined
+}
+
+func markMemberJoined(s *component.ReplicaStatus) bool {
+	if s.Provisioned && ptr.Deref(s.MemberJoined, false) {
+		return false
+	}
+	s.Provisioned = true
+	s.MemberJoined = ptr.To(true)
+	return true
+}
+
 func (r *componentWorkloadOps) joinMember4ScaleOut() error {
+	notJoined, err := component.GetReplicasStatusFunc(r.protoITS, needsMemberJoin)
+	if err != nil || len(notJoined) == 0 {
+		return err
+	}
 	pods, err := component.ListOwnedInstances(r.transCtx.Context, r.cli,
 		r.component, r.runningITS, r.protoITS)
 	if err != nil {
 		return err
 	}
 
-	joinErrors := make([]error, 0)
-	if err = component.UpdateReplicasStatusFunc(r.protoITS, func(replicas *component.ReplicasStatus) error {
-		for _, pod := range pods {
-			i := slices.IndexFunc(replicas.Status, func(r component.ReplicaStatus) bool {
-				return r.Name == pod.Name
-			})
-			if i < 0 {
-				continue // the pod is not in the replicas status?
-			}
-
-			status := replicas.Status[i]
-			if status.MemberJoined == nil || *status.MemberJoined {
-				continue // no need to join or already joined
-			}
-
-			// TODO: should wait for the data to be loaded before joining the member?
-
-			if err := r.joinMemberForPod(pod, pods); err != nil {
-				joinErrors = append(joinErrors, fmt.Errorf("pod %s: %w", pod.Name, err))
-			} else {
-				replicas.Status[i].MemberJoined = ptr.To(true)
-			}
+	candidates := sets.New(notJoined...)
+	actions := r.synthesizeComp.LifecycleActions.ComponentLifecycleActions
+	if actions != nil && actions.MemberJoin.Defined() {
+		if err := r.recheckMemberCandidates(pods, candidates, r.protoITS, needsMemberJoin); err != nil {
+			return err
 		}
-
-		notJoinedReplicas := make([]string, 0)
-		for _, r := range replicas.Status {
-			if r.MemberJoined != nil && !*r.MemberJoined {
-				notJoinedReplicas = append(notJoinedReplicas, r.Name)
-			}
-		}
-		if len(notJoinedReplicas) > 0 {
-			joinErrors = append(joinErrors, fmt.Errorf("some replicas have not joined: %v", notJoinedReplicas))
-		}
-		return nil
-	}); err != nil {
-		return err
 	}
 
+	var joinErrors []error
+	var unpersisted []string
+	for _, pod := range pods {
+		if !candidates.Has(pod.Name) {
+			continue
+		}
+		// Only the annotation delta is retried after a conflict.
+		if err := r.joinMemberForPod(pod, pods); err != nil {
+			joinErrors = append(joinErrors, fmt.Errorf("pod %s: %w", pod.Name, err))
+			continue
+		}
+		if err := r.persistMemberStatus(pod.Name, r.protoITS, markMemberJoined); err != nil {
+			r.transCtx.Logger.Error(err, "failed to persist memberJoined", "pod", pod.Name)
+			joinErrors = append(joinErrors, fmt.Errorf("persist memberJoined for pod %s: %w", pod.Name, err))
+			unpersisted = append(unpersisted, pod.Name)
+			continue
+		}
+		if err := retainMemberCandidates(candidates, r.runningITS, needsMemberJoin); err != nil {
+			return err
+		}
+	}
+
+	// Keep the persistence diagnostic distinct from waiting for a Pod to join.
+	// Apply these in-memory marks after the last sync, which could otherwise undo them.
+	if len(unpersisted) > 0 {
+		if err := component.UpdateReplicasStatusFunc(r.protoITS, func(s *component.ReplicasStatus) error {
+			for _, name := range unpersisted {
+				if replica := s.Find(name); replica != nil {
+					markMemberJoined(replica)
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	notJoined, err = component.GetReplicasStatusFunc(r.protoITS, needsMemberJoin)
+	if err != nil {
+		return err
+	}
+	if len(notJoined) > 0 {
+		joinErrors = append(joinErrors, fmt.Errorf("some replicas have not joined: %v", notJoined))
+	}
 	if len(joinErrors) > 0 {
 		return intctrlutil.NewRequeueError(time.Second, fmt.Sprintf("%v", joinErrors))
 	}
 	return nil
 }
 
+// recheckMemberCandidates reads through the API server once before issuing any external
+// actions. A cache snapshot may predate the preceding reconcile's successful patch.
+func (r *componentWorkloadOps) recheckMemberCandidates(pods []*corev1.Pod, candidates sets.Set[string],
+	proto *workloads.InstanceSet, eligible func(component.ReplicaStatus) bool) error {
+	if r.apiReader == nil || !slices.ContainsFunc(pods, func(pod *corev1.Pod) bool { return candidates.Has(pod.Name) }) {
+		return nil
+	}
+	latest := &workloads.InstanceSet{}
+	if err := r.apiReader.Get(r.transCtx.Context, client.ObjectKeyFromObject(r.runningITS), latest); err != nil {
+		return err
+	}
+	if err := syncReplicasStatusAfterPatch(r.runningITS, proto, component.ReplicasStatusPatchResult{LatestITS: latest}); err != nil {
+		return err
+	}
+	return retainMemberCandidates(candidates, latest, eligible)
+}
+
+func retainMemberCandidates(candidates sets.Set[string], latest *workloads.InstanceSet, eligible func(component.ReplicaStatus) bool) error {
+	names, err := component.GetReplicasStatusFunc(latest, eligible)
+	if err != nil {
+		return err
+	}
+	stillEligible := sets.New(names...)
+	for name := range candidates {
+		if !stillEligible.Has(name) {
+			candidates.Delete(name)
+		}
+	}
+	return nil
+}
+
+func (r *componentWorkloadOps) persistMemberStatus(name string, proto *workloads.InstanceSet, mark func(*component.ReplicaStatus) bool) error {
+	result, err := component.PatchReplicasStatusFunc(r.transCtx.Context, r.cli, r.apiReader,
+		client.ObjectKeyFromObject(r.runningITS), func(s *component.ReplicasStatus) (bool, error) {
+			replica := s.Find(name)
+			if replica == nil {
+				return false, nil // removed while the action was running
+			}
+			return mark(replica), nil
+		})
+	if err != nil {
+		return err
+	}
+	return syncReplicasStatusAfterPatch(r.runningITS, proto, result)
+}
+
+func syncReplicasStatusAfterPatch(running, proto *workloads.InstanceSet, result component.ReplicasStatusPatchResult) error {
+	oldRunningRV := running.ResourceVersion
+	if proto != nil {
+		before, err := component.GetReplicasStatus(running)
+		if err != nil {
+			return err
+		}
+		latest, err := component.GetReplicasStatus(result.LatestITS)
+		if err != nil {
+			return err
+		}
+		persistedNames := sets.New[string]()
+		for _, s := range before.Status {
+			persistedNames.Insert(s.Name)
+		}
+		if err := component.UpdateReplicasStatusFunc(proto, func(local *component.ReplicasStatus) error {
+			provisioned := make(map[string]bool, len(local.Status))
+			for _, s := range local.Status {
+				provisioned[s.Name] = s.Provisioned
+			}
+			merged := latest.Status
+			for i := range merged {
+				name := merged[i].Name
+				merged[i].Provisioned = merged[i].Provisioned || provisioned[name]
+				persistedNames.Insert(name)
+			}
+			for _, s := range local.Status {
+				// An entry absent from latest survives only if created locally this round.
+				if !persistedNames.Has(s.Name) {
+					merged = append(merged, s)
+				}
+			}
+			local.Status = merged
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	component.BuildReplicasStatus(result.LatestITS, running)
+	// Only our own write can advance the RV of the full object used by the DAG.
+	if result.Patched && result.BaseRV != "" && result.BaseRV == oldRunningRV {
+		running.ResourceVersion = result.LatestITS.ResourceVersion
+	}
+	return nil
+}
+
 func (r *componentWorkloadOps) joinMemberForPod(pod *corev1.Pod, pods []*corev1.Pod) error {
 	synthesizedComp := r.synthesizeComp
+	actions := synthesizedComp.LifecycleActions.ComponentLifecycleActions
+	if actions == nil {
+		r.clearMemberActionFailureFingerprint(pod, memberJoinFailureFingerprintAnnotationKey)
+		return nil
+	}
 	lfa, err := lifecycle.New(synthesizedComp.Namespace, synthesizedComp.ClusterName, synthesizedComp.Name,
-		synthesizedComp.LifecycleActions.ComponentLifecycleActions, synthesizedComp.TemplateVars, pod, pods)
+		actions, synthesizedComp.TemplateVars, pod, pods)
 	if err != nil {
 		return err
 	}

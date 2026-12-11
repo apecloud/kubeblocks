@@ -199,9 +199,9 @@ var _ = Describe("ComponentParameter Controller", func() {
 			Eventually(testapps.CheckObj(&testCtx, cfgKey, func(g Gomega, cfg *parametersv1alpha1.ComponentParameter) {
 				g.Expect(cfg.Status.ObservedGeneration).Should(Equal(cfg.Generation))
 				g.Expect(cfg.Status.Phase).Should(Equal(parametersv1alpha1.CMergeFailedPhase))
-				g.Expect(cfg.Status.ParameterValidation).ShouldNot(BeNil())
-				g.Expect(cfg.Status.ParameterValidation.ObservedGeneration).Should(Equal(cfg.Generation))
-				g.Expect(cfg.Status.ParameterValidation.Errors).Should(ConsistOf(MatchFields(IgnoreExtras, Fields{
+				g.Expect(cfg.Status.Validation).ShouldNot(BeNil())
+				g.Expect(cfg.Status.Validation.ObservedGeneration).Should(Equal(cfg.Generation))
+				g.Expect(cfg.Status.Validation.Errors).Should(ConsistOf(MatchFields(IgnoreExtras, Fields{
 					"Parameter": Equal("max_connections"),
 					"Reason":    Equal(parametersv1alpha1.ParameterValidationReasonInvalidValue),
 				})))
@@ -235,9 +235,9 @@ var _ = Describe("ComponentParameter Controller", func() {
 				g.Expect(cfg.Status.ObservedGeneration).Should(Equal(cfg.Generation))
 				g.Expect(cfg.Status.Phase).Should(BeEquivalentTo(parametersv1alpha1.CMergeFailedPhase))
 				g.Expect(cfg.Status.Message).Should(And(ContainSubstring("gtid_mod"), ContainSubstring("max_connections")))
-				g.Expect(cfg.Status.ParameterValidation).ShouldNot(BeNil())
-				g.Expect(cfg.Status.ParameterValidation.ObservedGeneration).Should(Equal(cfg.Generation))
-				g.Expect(cfg.Status.ParameterValidation.Errors).Should(ConsistOf(
+				g.Expect(cfg.Status.Validation).ShouldNot(BeNil())
+				g.Expect(cfg.Status.Validation.ObservedGeneration).Should(Equal(cfg.Generation))
+				g.Expect(cfg.Status.Validation.Errors).Should(ConsistOf(
 					MatchFields(IgnoreExtras, Fields{
 						"Parameter": Equal("gtid_mod"),
 						"Reason":    Equal(parametersv1alpha1.ParameterValidationReasonUnknownParameter),
@@ -255,7 +255,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 			Eventually(testapps.CheckObj(&testCtx, cfgKey, func(g Gomega, cfg *parametersv1alpha1.ComponentParameter) {
 				g.Expect(cfg.Status.ObservedGeneration).Should(Equal(cfg.Generation))
 				g.Expect(cfg.Status.Phase).Should(Equal(parametersv1alpha1.CFinishedPhase))
-				g.Expect(cfg.Status.ParameterValidation).Should(BeNil())
+				g.Expect(cfg.Status.Validation).Should(BeNil())
 			})).Should(Succeed())
 		})
 
@@ -971,7 +971,7 @@ func TestComponentParameterReconcileRetriesMissingService(t *testing.T) {
 		t.Fatal(err)
 	}
 	observedGeneration := compParam.Status.ObservedGeneration
-	if validation := compParam.Status.ParameterValidation; validation == nil || validation.ObservedGeneration != observedGeneration {
+	if validation := compParam.Status.Validation; validation == nil || validation.ObservedGeneration != observedGeneration {
 		t.Fatalf("expected schema errors for generation %d, got %#v", observedGeneration, validation)
 	}
 
@@ -988,7 +988,7 @@ func TestComponentParameterReconcileRetriesMissingService(t *testing.T) {
 		t.Fatal(err)
 	}
 	if status := compParam.Status; status.ObservedGeneration != observedGeneration ||
-		status.ParameterValidation == nil || status.ParameterValidation.ObservedGeneration != observedGeneration {
+		status.Validation == nil || status.Validation.ObservedGeneration != observedGeneration {
 		t.Fatalf("expected schema errors to remain with the previous observed generation, got %#v", status)
 	}
 	configKey := client.ObjectKey{Namespace: namespace, Name: core.GetComponentCfgName(clusterName, defaultCompName, configSpecName)}
@@ -1008,7 +1008,7 @@ func TestComponentParameterReconcileRetriesMissingService(t *testing.T) {
 	if err := reconciler.Get(ctx, req.NamespacedName, compParam); err != nil {
 		t.Fatal(err)
 	}
-	if status := compParam.Status; status.ObservedGeneration != compParam.Generation || status.ParameterValidation != nil {
+	if status := compParam.Status; status.ObservedGeneration != compParam.Generation || status.Validation != nil {
 		t.Fatalf("expected published generation %d with cleared diagnostics, got %#v", compParam.Generation, status)
 	}
 	rendered := &corev1.ConfigMap{}

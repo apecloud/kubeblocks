@@ -306,9 +306,9 @@ type ComponentParameterStatus struct {
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
-	// ParameterValidation reports validation errors for individual parameter names and values.
+	// Validation reports errors in individual parameter names and values.
 	// +optional
-	ParameterValidation *ParameterValidationStatus `json:"parameterValidation,omitempty"`
+	Validation *ParameterValidationStatus `json:"validation,omitempty"`
 
 	// ConfigurationItemStatus reports updates to each shared Component config.
 	//

@@ -1208,16 +1208,16 @@ string
 </tr>
 <tr>
 <td>
-<code>desiredValidation</code><br/>
+<code>parameterValidation</code><br/>
 <em>
-<a href="#parameters.kubeblocks.io/v1alpha1.DesiredParameterValidationStatus">
-DesiredParameterValidationStatus
+<a href="#parameters.kubeblocks.io/v1alpha1.ParameterValidationStatus">
+ParameterValidationStatus
 </a>
 </em>
 </td>
 <td>
 <em>(Optional)</em>
-<p>DesiredValidation reports errors from validating individual parameter names and values in spec.desired.</p>
+<p>ParameterValidation reports validation errors for individual parameter names and values.</p>
 </td>
 </tr>
 <tr>
@@ -1616,100 +1616,6 @@ ReconcileDetail
 <td>
 <em>(Optional)</em>
 <p>Provides detailed information about the execution of the configuration change. This field is optional.</p>
-</td>
-</tr>
-</tbody>
-</table>
-<h3 id="parameters.kubeblocks.io/v1alpha1.DesiredParameterValidationError">DesiredParameterValidationError
-</h3>
-<p>
-(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.DesiredParameterValidationStatus">DesiredParameterValidationStatus</a>)
-</p>
-<div>
-<p>DesiredParameterValidationError describes a rejected parameter name or value.</p>
-</div>
-<table>
-<thead>
-<tr>
-<th>Field</th>
-<th>Description</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>
-<code>parameter</code><br/>
-<em>
-string
-</em>
-</td>
-<td>
-<p>Parameter is the name supplied in spec.desired, without any array assignment prefix.</p>
-</td>
-</tr>
-<tr>
-<td>
-<code>reason</code><br/>
-<em>
-string
-</em>
-</td>
-<td>
-<p>Reason identifies why the input failed validation. UnknownParameter means the parameter is absent
-from the schema. InvalidValue means the value violates the parameter&rsquo;s schema.</p>
-</td>
-</tr>
-<tr>
-<td>
-<code>message</code><br/>
-<em>
-string
-</em>
-</td>
-<td>
-<p>Message describes the rejected input and the validation error.</p>
-</td>
-</tr>
-</tbody>
-</table>
-<h3 id="parameters.kubeblocks.io/v1alpha1.DesiredParameterValidationStatus">DesiredParameterValidationStatus
-</h3>
-<p>
-(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus</a>)
-</p>
-<div>
-<p>DesiredParameterValidationStatus describes individual desired parameter validation errors for a ComponentParameter generation.</p>
-</div>
-<table>
-<thead>
-<tr>
-<th>Field</th>
-<th>Description</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>
-<code>observedGeneration</code><br/>
-<em>
-int64
-</em>
-</td>
-<td>
-<p>ObservedGeneration identifies the ComponentParameter generation described by these errors.</p>
-</td>
-</tr>
-<tr>
-<td>
-<code>errors</code><br/>
-<em>
-<a href="#parameters.kubeblocks.io/v1alpha1.DesiredParameterValidationError">
-[]DesiredParameterValidationError
-</a>
-</em>
-</td>
-<td>
-<p>Errors lists the rejected parameter names or values for the observed generation.</p>
 </td>
 </tr>
 </tbody>
@@ -2522,6 +2428,100 @@ string
 <td><p>ParameterUpdateSet assigns the supplied value to the key in the rendered configuration. A value is required.</p>
 </td>
 </tr></tbody>
+</table>
+<h3 id="parameters.kubeblocks.io/v1alpha1.ParameterValidationError">ParameterValidationError
+</h3>
+<p>
+(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ParameterValidationStatus">ParameterValidationStatus</a>)
+</p>
+<div>
+<p>ParameterValidationError describes a rejected parameter name or value.</p>
+</div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>parameter</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Parameter is the parameter name, without any array assignment prefix.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>reason</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Reason identifies why the input failed validation. UnknownParameter means the parameter is absent
+from the schema. InvalidValue means the value violates the parameter&rsquo;s schema.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>message</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Message describes the rejected input and the validation error.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<h3 id="parameters.kubeblocks.io/v1alpha1.ParameterValidationStatus">ParameterValidationStatus
+</h3>
+<p>
+(<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus</a>)
+</p>
+<div>
+<p>ParameterValidationStatus describes individual parameter validation errors for a ComponentParameter generation.</p>
+</div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>observedGeneration</code><br/>
+<em>
+int64
+</em>
+</td>
+<td>
+<p>ObservedGeneration identifies the ComponentParameter generation described by these errors.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>errors</code><br/>
+<em>
+<a href="#parameters.kubeblocks.io/v1alpha1.ParameterValidationError">
+[]ParameterValidationError
+</a>
+</em>
+</td>
+<td>
+<p>Errors lists the rejected parameter names or values for the observed generation.</p>
+</td>
+</tr>
+</tbody>
 </table>
 <h3 id="parameters.kubeblocks.io/v1alpha1.ParameterViewContent">ParameterViewContent
 </h3>

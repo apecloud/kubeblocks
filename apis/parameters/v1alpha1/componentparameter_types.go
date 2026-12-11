@@ -306,9 +306,9 @@ type ComponentParameterStatus struct {
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
-	// DesiredValidation reports errors from validating individual parameter names and values in spec.desired.
+	// ParameterValidation reports validation errors for individual parameter names and values.
 	// +optional
-	DesiredValidation *DesiredParameterValidationStatus `json:"desiredValidation,omitempty"`
+	ParameterValidation *ParameterValidationStatus `json:"parameterValidation,omitempty"`
 
 	// ConfigurationItemStatus reports updates to each shared Component config.
 	//
@@ -329,18 +329,18 @@ type ComponentParameterStatus struct {
 	Instances []InstanceTemplateParameterStatus `json:"instances,omitempty"`
 }
 
-// DesiredParameterValidationStatus describes individual desired parameter validation errors for a ComponentParameter generation.
-type DesiredParameterValidationStatus struct {
+// ParameterValidationStatus describes individual parameter validation errors for a ComponentParameter generation.
+type ParameterValidationStatus struct {
 	// ObservedGeneration identifies the ComponentParameter generation described by these errors.
 	ObservedGeneration int64 `json:"observedGeneration"`
 
 	// Errors lists the rejected parameter names or values for the observed generation.
-	Errors []DesiredParameterValidationError `json:"errors"`
+	Errors []ParameterValidationError `json:"errors"`
 }
 
-// DesiredParameterValidationError describes a rejected parameter name or value.
-type DesiredParameterValidationError struct {
-	// Parameter is the name supplied in spec.desired, without any array assignment prefix.
+// ParameterValidationError describes a rejected parameter name or value.
+type ParameterValidationError struct {
+	// Parameter is the parameter name, without any array assignment prefix.
 	Parameter string `json:"parameter"`
 
 	// Reason identifies why the input failed validation. UnknownParameter means the parameter is absent

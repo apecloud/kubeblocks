@@ -34,7 +34,7 @@ import (
 )
 
 // ParameterValidationErrors lists assignments rejected by the parameter schema.
-type ParameterValidationErrors []parametersv1alpha1.DesiredParameterValidationError
+type ParameterValidationErrors []parametersv1alpha1.ParameterValidationError
 
 func (errs ParameterValidationErrors) Error() string {
 	messages := make([]string, 0, len(errs))
@@ -57,7 +57,7 @@ func ValidateComponentParameterAssignments(assignments parametersv1alpha1.Compon
 		field := parameterscore.GetValidFieldName(key)
 		paramSchema, ok := findParameterSchema(paramsDefs, field)
 		if !ok {
-			validationErrors = append(validationErrors, parametersv1alpha1.DesiredParameterValidationError{
+			validationErrors = append(validationErrors, parametersv1alpha1.ParameterValidationError{
 				Parameter: field,
 				Reason:    parametersv1alpha1.ParameterValidationReasonUnknownParameter,
 				Message:   fmt.Sprintf("parameter %s not found in parameters schema", field),
@@ -81,7 +81,7 @@ func ValidateComponentParameterAssignments(assignments parametersv1alpha1.Compon
 			err = common.ValidateDataWithSchema(schema, map[string]any{field: typedValue})
 		}
 		if err != nil {
-			validationErrors = append(validationErrors, parametersv1alpha1.DesiredParameterValidationError{
+			validationErrors = append(validationErrors, parametersv1alpha1.ParameterValidationError{
 				Parameter: field,
 				Reason:    parametersv1alpha1.ParameterValidationReasonInvalidValue,
 				Message:   fmt.Sprintf("parameter %s value %q is invalid: %v", field, *value, err),

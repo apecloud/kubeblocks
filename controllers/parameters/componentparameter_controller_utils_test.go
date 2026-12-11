@@ -88,9 +88,9 @@ func TestReconcileInitialImmutableArray(t *testing.T) {
 	reconciler := &ComponentParameterReconciler{Client: cli}
 	projectAndApply := func(wantMode string) *corev1.ConfigMap {
 		t.Helper()
-		changed, err := reconciler.reconcileParameterValuesIntoSpec(intctrlutil.RequestCtx{Ctx: ctx}, compParam, fetchTask)
-		if err != nil || !changed {
-			t.Fatalf("reconcile parameter values: changed=%v, error=%v", changed, err)
+		stop, err := reconciler.reconcileParameterValues(intctrlutil.RequestCtx{Ctx: ctx}, compParam, fetchTask)
+		if err != nil || !stop {
+			t.Fatalf("reconcile parameter values: stop=%v, error=%v", stop, err)
 		}
 		if err := cli.Get(ctx, client.ObjectKeyFromObject(compParam), compParam); err != nil {
 			t.Fatal(err)

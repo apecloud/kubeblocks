@@ -138,11 +138,11 @@ func (r *ComponentParameterReconciler) reconcile(reqCtx intctrlutil.RequestCtx, 
 		return intctrlutil.Reconciled()
 	}
 
-	handled, err := r.reconcileParameterValuesIntoSpec(reqCtx, compParam, fetcherTask)
+	stop, err := r.reconcileParameterValues(reqCtx, compParam, fetcherTask)
 	if err != nil {
 		return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, errors.Wrap(err, "failed to reconcile parameter values").Error())
 	}
-	if handled {
+	if stop {
 		return intctrlutil.Reconciled()
 	}
 
@@ -177,6 +177,50 @@ func (r *ComponentParameterReconciler) failWithInvalidComponent(reqCtx intctrlut
 			errors.Wrap(err, "failed to update componentParameter status").Error())
 	}
 	return intctrlutil.Reconciled()
+}
+
+// reconcileParameterValues reports whether to stop this reconcile before rendering.
+// Stop after updating the spec or rejecting the parameter inputs.
+func (r *ComponentParameterReconciler) reconcileParameterValues(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter, fetchTask *Task) (stop bool, err error) {
+	if compParam.Spec.Initial == nil && compParam.Spec.Desired == nil && !hasManagedParameterOverlays(&compParam.Spec) {
+		return false, nil
+	}
+
+	ctx, cli := reqCtx.Ctx, r.Client
+	specCopy := compParam.Spec.DeepCopy()
+	configmaps, err := resolveComponentRefConfigMap(ctx, cli, compParam.Namespace, compParam.Spec.ClusterName, compParam.Spec.ComponentName)
+	if err != nil {
+		return true, r.failWithParameterValues(reqCtx, compParam, nil, err)
+	}
+	configDescs, paramsDefs, err := parameters.ResolveCmpdParametersDefs(ctx, cli, fetchTask.ComponentDefObj)
+	if err != nil {
+		return true, r.failWithParameterValues(reqCtx, compParam, nil, err)
+	}
+	initialParameters, err := classifyManagedParameterInputs(compParam.Spec.Initial, fetchTask.ComponentDefObj, configmaps, configDescs, paramsDefs)
+	if err != nil {
+		return true, r.failWithParameterValues(reqCtx, compParam, nil, err)
+	}
+
+	// Rebuild managed overlays even when Desired has been removed.
+	clearManagedParameterOverlays(specCopy)
+
+	if err := applyParameterInputs(specCopy, compParam.Spec.Initial, initialParameters, false, ctx, cli, fetchTask, configmaps, configDescs, paramsDefs); err != nil {
+		return true, r.failWithParameterValues(reqCtx, compParam, nil, err)
+	}
+	if err := applyParameterInputs(specCopy, compParam.Spec.Desired, nil, true, ctx, cli, fetchTask, configmaps, configDescs, paramsDefs); err != nil {
+		var validationErrors parameters.ParameterValidationErrors
+		errors.As(err, &validationErrors)
+		return true, r.failWithParameterValues(reqCtx, compParam, validationErrors, err)
+	}
+
+	if reflect.DeepEqual(compParam.Spec, *specCopy) {
+		return false, nil
+	}
+	compParam.Spec = *specCopy
+	if err := cli.Update(ctx, compParam); err != nil {
+		return true, r.failWithParameterValues(reqCtx, compParam, nil, err)
+	}
+	return true, nil
 }
 
 func (r *ComponentParameterReconciler) failWithParameterValues(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter, validationErrors parameters.ParameterValidationErrors, cause error) error {
@@ -242,12 +286,12 @@ func (r *ComponentParameterReconciler) updateCompParamStatus(status *parametersv
 	}
 
 	status.ObservedGeneration = generation
-	status.DesiredValidation = nil
-	status.Message = ""
 	status.Phase = aggregatePhase(status.ConfigurationItemStatus)
+	status.Message = ""
 	if len(errs) > 0 {
 		status.Message = utilerrors.NewAggregate(errs).Error()
 	}
+	status.DesiredValidation = nil
 }
 
 func (r *ComponentParameterReconciler) deletionHandler(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter) func() (*ctrl.Result, error) {

@@ -1171,16 +1171,14 @@ type LastComponentConfiguration struct {
 	// +optional
 	ComponentDefinitionName string `json:"componentDefinitionName,omitempty"`
 
-	// ParameterOverrides records the targeted overrides from ComponentParameter.spec.desired before submission.
+	// Parameters records the previous assignments and updates for the parameters targeted by the request.
+	// An empty object means none of the targeted parameters had an assignment or update.
 	// +optional
-	ParameterOverrides *LastParameterOverrides `json:"parameterOverrides,omitempty"`
+	Parameters *LastParameters `json:"parameters,omitempty"`
 }
 
-// LastParameterOverrides records the ComponentParameter generation even when the targeted parameters had no overrides.
-type LastParameterOverrides struct {
-	// Generation is the ComponentParameter generation when the overrides were read.
-	Generation int64 `json:"generation"`
-
+// LastParameters records previous parameter settings.
+type LastParameters struct {
 	// Assignments contains the explicitly assigned values.
 	// +optional
 	Assignments map[string]*string `json:"assignments,omitempty"`
@@ -1235,9 +1233,6 @@ type OpsRequestComponentStatus struct {
 	ProgressDetails []ProgressStatusDetail `json:"progressDetails,omitempty"`
 
 	// Reason describes the operation's status for this component.
-	// For Reconfiguring, ParameterConflict means the target or its configuration blocked the change.
-	// ParameterValidationFailed means a submitted parameter failed validation.
-	// ParameterGenerationUnconfirmed means the submission's generation could not be confirmed.
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Reason string `json:"reason,omitempty" protobuf:"bytes,5,opt,name=reason"`
@@ -1247,10 +1242,15 @@ type OpsRequestComponentStatus struct {
 	// +optional
 	Message string `json:"message,omitempty" protobuf:"bytes,6,opt,name=message"`
 
-	// ParameterGeneration is the ComponentParameter generation of a confirmed submission.
-	// A submission that leaves the overrides unchanged records the existing generation.
+	// Reconfigure records a confirmed parameter submission for this component.
 	// +optional
-	ParameterGeneration int64 `json:"parameterGeneration,omitempty"`
+	Reconfigure *ReconfigureComponentStatus `json:"reconfigure,omitempty"`
+}
+
+// ReconfigureComponentStatus describes the parameter submission for a component.
+type ReconfigureComponentStatus struct {
+	// SubmittedGeneration is the ComponentParameter generation of the confirmed submission.
+	SubmittedGeneration int64 `json:"submittedGeneration"`
 }
 
 type PreCheckResult struct {

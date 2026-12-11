@@ -1637,16 +1637,17 @@ string
 </tr>
 <tr>
 <td>
-<code>parameterOverrides</code><br/>
+<code>parameters</code><br/>
 <em>
-<a href="#operations.kubeblocks.io/v1alpha1.LastParameterOverrides">
-LastParameterOverrides
+<a href="#operations.kubeblocks.io/v1alpha1.LastParameters">
+LastParameters
 </a>
 </em>
 </td>
 <td>
 <em>(Optional)</em>
-<p>ParameterOverrides records the targeted overrides from ComponentParameter.spec.desired before submission.</p>
+<p>Parameters records the previous assignments and updates for the parameters targeted by the request.
+An empty object means none of the targeted parameters had an assignment or update.</p>
 </td>
 </tr>
 </tbody>
@@ -1723,13 +1724,13 @@ string
 </tr>
 </tbody>
 </table>
-<h3 id="operations.kubeblocks.io/v1alpha1.LastParameterOverrides">LastParameterOverrides
+<h3 id="operations.kubeblocks.io/v1alpha1.LastParameters">LastParameters
 </h3>
 <p>
 (<em>Appears on:</em><a href="#operations.kubeblocks.io/v1alpha1.LastComponentConfiguration">LastComponentConfiguration</a>)
 </p>
 <div>
-<p>LastParameterOverrides records the ComponentParameter generation even when the targeted parameters had no overrides.</p>
+<p>LastParameters records previous parameter settings.</p>
 </div>
 <table>
 <thead>
@@ -1739,17 +1740,6 @@ string
 </tr>
 </thead>
 <tbody>
-<tr>
-<td>
-<code>generation</code><br/>
-<em>
-int64
-</em>
-</td>
-<td>
-<p>Generation is the ComponentParameter generation when the overrides were read.</p>
-</td>
-</tr>
 <tr>
 <td>
 <code>assignments</code><br/>
@@ -2428,10 +2418,7 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Reason describes the operation&rsquo;s status for this component.
-For Reconfiguring, ParameterConflict means the target or its configuration blocked the change.
-ParameterValidationFailed means a submitted parameter failed validation.
-ParameterGenerationUnconfirmed means the submission&rsquo;s generation could not be confirmed.</p>
+<p>Reason describes the operation&rsquo;s status for this component.</p>
 </td>
 </tr>
 <tr>
@@ -2448,15 +2435,16 @@ string
 </tr>
 <tr>
 <td>
-<code>parameterGeneration</code><br/>
+<code>reconfigure</code><br/>
 <em>
-int64
+<a href="#operations.kubeblocks.io/v1alpha1.ReconfigureComponentStatus">
+ReconfigureComponentStatus
+</a>
 </em>
 </td>
 <td>
 <em>(Optional)</em>
-<p>ParameterGeneration is the ComponentParameter generation of a confirmed submission.
-A submission that leaves the overrides unchanged records the existing generation.</p>
+<p>Reconfigure records a confirmed parameter submission for this component.</p>
 </td>
 </tr>
 </tbody>
@@ -4009,6 +3997,35 @@ Use a null or omitted value to reset a parameter.</p>
 <p>Lists the parameters to set or remove.
 If a parameter also appears in <code>parameters</code>, the update takes precedence.
 If it has multiple updates, the last one takes precedence.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<h3 id="operations.kubeblocks.io/v1alpha1.ReconfigureComponentStatus">ReconfigureComponentStatus
+</h3>
+<p>
+(<em>Appears on:</em><a href="#operations.kubeblocks.io/v1alpha1.OpsRequestComponentStatus">OpsRequestComponentStatus</a>)
+</p>
+<div>
+<p>ReconfigureComponentStatus describes the parameter submission for a component.</p>
+</div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>submittedGeneration</code><br/>
+<em>
+int64
+</em>
+</td>
+<td>
+<p>SubmittedGeneration is the ComponentParameter generation of the confirmed submission.</p>
 </td>
 </tr>
 </tbody>

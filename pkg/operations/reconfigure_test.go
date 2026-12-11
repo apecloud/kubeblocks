@@ -412,10 +412,9 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 			}},
 		}},
 		Status: opsv1alpha1.OpsRequestStatus{
-			Components: map[string]opsv1alpha1.OpsRequestComponentStatus{"mysql": {ParameterGeneration: 11}},
+			Components: map[string]opsv1alpha1.OpsRequestComponentStatus{"mysql": {Reconfigure: &opsv1alpha1.ReconfigureComponentStatus{SubmittedGeneration: 11}}},
 			LastConfiguration: opsv1alpha1.LastConfiguration{
-				Components: map[string]opsv1alpha1.LastComponentConfiguration{"mysql": {ParameterOverrides: &opsv1alpha1.LastParameterOverrides{
-					Generation: 10,
+				Components: map[string]opsv1alpha1.LastComponentConfiguration{"mysql": {Parameters: &opsv1alpha1.LastParameters{
 					Assignments: map[string]*string{
 						"max_connections": ptr.To("500"), "general_log": ptr.To("0"),
 					},
@@ -752,7 +751,7 @@ func testReconfigureStopsNewSubmissionsAfterTargetRemoval(t *testing.T, removeSh
 	cluster.Generation++
 	removedGeneration := cluster.Generation
 	if removeShard {
-		if ops.Status.Components[removedName].ParameterGeneration == 0 {
+		if ops.Status.Components[removedName].Reconfigure == nil {
 			t.Fatal("the removed shard was never submitted")
 		}
 		cluster.Spec.Shardings[0].Shards--

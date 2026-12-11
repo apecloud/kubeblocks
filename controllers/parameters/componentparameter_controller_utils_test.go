@@ -35,6 +35,7 @@ import (
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	parametersv1alpha1 "github.com/apecloud/kubeblocks/apis/parameters/v1alpha1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
+	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	parampkg "github.com/apecloud/kubeblocks/pkg/parameters"
 )
 
@@ -84,11 +85,12 @@ func TestReconcileInitialImmutableArray(t *testing.T) {
 	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(compDef, paramsDef, current, compParam).Build()
 	fetchTask := &Task{}
 	fetchTask.ComponentDefObj = compDef
+	reconciler := &ComponentParameterReconciler{Client: cli}
 	projectAndApply := func(wantMode string) *corev1.ConfigMap {
 		t.Helper()
-		changed, err := reconcileParameterValuesIntoSpec(ctx, cli, compParam, fetchTask)
-		if err != nil || !changed {
-			t.Fatalf("reconcile parameter values: changed=%v, error=%v", changed, err)
+		stop, err := reconciler.reconcileParameterValues(intctrlutil.RequestCtx{Ctx: ctx}, compParam, fetchTask)
+		if err != nil || !stop {
+			t.Fatalf("reconcile parameter values: stop=%v, error=%v", stop, err)
 		}
 		if err := cli.Get(ctx, client.ObjectKeyFromObject(compParam), compParam); err != nil {
 			t.Fatal(err)

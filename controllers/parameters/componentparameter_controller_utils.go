@@ -94,38 +94,6 @@ func mergeMissingConfigFileParams(dest, expected *parametersv1alpha1.ConfigTempl
 	}
 }
 
-func reconcileParameterValuesIntoSpec(ctx context.Context, cli client.Client, compParam *parametersv1alpha1.ComponentParameter, fetchTask *Task) (bool, error) {
-	specCopy := compParam.Spec.DeepCopy()
-	configmaps, err := resolveComponentRefConfigMap(ctx, cli, compParam.Namespace, compParam.Spec.ClusterName, compParam.Spec.ComponentName)
-	if err != nil {
-		return false, err
-	}
-	configDescs, paramsDefs, err := parameters.ResolveCmpdParametersDefs(ctx, cli, fetchTask.ComponentDefObj)
-	if err != nil {
-		return false, err
-	}
-	initialParameters, err := classifyManagedParameterInputs(compParam.Spec.Initial, fetchTask.ComponentDefObj, configmaps, configDescs, paramsDefs)
-	if err != nil {
-		return false, err
-	}
-
-	// Rebuild managed overlays even when Desired has been removed.
-	clearManagedParameterOverlays(specCopy)
-
-	if err := applyParameterInputs(specCopy, compParam.Spec.Initial, initialParameters, false, ctx, cli, fetchTask, configmaps, configDescs, paramsDefs); err != nil {
-		return false, err
-	}
-	if err := applyParameterInputs(specCopy, compParam.Spec.Desired, nil, true, ctx, cli, fetchTask, configmaps, configDescs, paramsDefs); err != nil {
-		return false, err
-	}
-
-	if reflect.DeepEqual(compParam.Spec, *specCopy) {
-		return false, nil
-	}
-	compParam.Spec = *specCopy
-	return true, cli.Update(ctx, compParam)
-}
-
 func applyParameterInputs(spec *parametersv1alpha1.ComponentParameterSpec,
 	inputs *parametersv1alpha1.ParameterInputs,
 	initialParameters map[string]map[string]*parametersv1alpha1.ParametersInFile,
@@ -142,7 +110,7 @@ func applyParameterInputs(spec *parametersv1alpha1.ComponentParameterSpec,
 	}
 	classifiedParameters, err := classifyManagedParameterInputs(inputs, fetchTask.ComponentDefObj, configmaps, configDescs, paramsDefs)
 	if err != nil {
-		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "%s", err.Error())
+		return err
 	}
 	for templateName, paramsInFile := range classifiedParameters {
 		configDescriptions := parameters.GetComponentConfigDescriptions(configDescs, templateName)

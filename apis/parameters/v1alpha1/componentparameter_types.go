@@ -306,7 +306,7 @@ type ComponentParameterStatus struct {
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
-	// DesiredValidation reports parameters in spec.desired that fail schema validation.
+	// DesiredValidation reports errors from validating individual parameter names and values in spec.desired.
 	// +optional
 	DesiredValidation *DesiredParameterValidationStatus `json:"desiredValidation,omitempty"`
 
@@ -329,16 +329,16 @@ type ComponentParameterStatus struct {
 	Instances []InstanceTemplateParameterStatus `json:"instances,omitempty"`
 }
 
-// DesiredParameterValidationStatus reports schema errors in a revision of spec.desired.
+// DesiredParameterValidationStatus describes individual desired parameter validation errors for a ComponentParameter generation.
 type DesiredParameterValidationStatus struct {
 	// ObservedGeneration identifies the ComponentParameter generation described by these errors.
 	ObservedGeneration int64 `json:"observedGeneration"`
 
-	// Errors lists all desired parameter schema errors for the observed generation.
+	// Errors lists the rejected parameter names or values for the observed generation.
 	Errors []DesiredParameterValidationError `json:"errors"`
 }
 
-// DesiredParameterValidationError identifies a desired parameter that failed schema validation.
+// DesiredParameterValidationError describes a rejected parameter name or value.
 type DesiredParameterValidationError struct {
 	// Parameter is the name supplied in spec.desired, without any array assignment prefix.
 	Parameter string `json:"parameter"`

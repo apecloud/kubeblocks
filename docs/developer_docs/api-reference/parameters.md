@@ -1217,7 +1217,7 @@ DesiredParameterValidationStatus
 </td>
 <td>
 <em>(Optional)</em>
-<p>DesiredValidation reports parameters in spec.desired that fail schema validation.</p>
+<p>DesiredValidation reports errors from validating individual parameter names and values in spec.desired.</p>
 </td>
 </tr>
 <tr>
@@ -1626,7 +1626,7 @@ ReconcileDetail
 (<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.DesiredParameterValidationStatus">DesiredParameterValidationStatus</a>)
 </p>
 <div>
-<p>DesiredParameterValidationError identifies a desired parameter that failed schema validation.</p>
+<p>DesiredParameterValidationError describes a rejected parameter name or value.</p>
 </div>
 <table>
 <thead>
@@ -1678,7 +1678,7 @@ string
 (<em>Appears on:</em><a href="#parameters.kubeblocks.io/v1alpha1.ComponentParameterStatus">ComponentParameterStatus</a>)
 </p>
 <div>
-<p>DesiredParameterValidationStatus reports schema errors in a revision of spec.desired.</p>
+<p>DesiredParameterValidationStatus describes individual desired parameter validation errors for a ComponentParameter generation.</p>
 </div>
 <table>
 <thead>
@@ -1709,7 +1709,7 @@ int64
 </em>
 </td>
 <td>
-<p>Errors lists all desired parameter schema errors for the observed generation.</p>
+<p>Errors lists the rejected parameter names or values for the observed generation.</p>
 </td>
 </tr>
 </tbody>

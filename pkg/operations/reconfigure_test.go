@@ -606,23 +606,65 @@ func TestReconfigureDoesNotSubmitBeforeObservingCurrentParameterValidation(t *te
 }
 
 func TestReconfigureStopsNewSubmissionsAfterTargetRemoval(t *testing.T) {
+	t.Run("component removed and re-added before restart", func(t *testing.T) {
+		testReconfigureStopsNewSubmissionsAfterTargetRemoval(t, false)
+	})
+	t.Run("confirmed shard terminating after scale-in", func(t *testing.T) {
+		testReconfigureStopsNewSubmissionsAfterTargetRemoval(t, true)
+	})
+}
+
+func testReconfigureStopsNewSubmissionsAfterTargetRemoval(t *testing.T, removeShard bool) {
+	t.Helper()
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{opsv1alpha1.AddToScheme, parametersv1alpha1.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{appsv1.AddToScheme, opsv1alpha1.AddToScheme, parametersv1alpha1.AddToScheme} {
 		if err := add(scheme); err != nil {
 			t.Fatal(err)
 		}
 	}
-	cluster := &appsv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: "default"}}
-	ops := &opsv1alpha1.OpsRequest{ObjectMeta: metav1.ObjectMeta{Name: "reconfigure", Namespace: cluster.Namespace}}
-	targets := make(map[string]*parametersv1alpha1.ComponentParameter)
+	cluster := &appsv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: "default", Generation: 1}}
+	ops := testops.NewOpsRequestObj("reconfigure", cluster.Namespace, cluster.Name, opsv1alpha1.ReconfiguringType)
+	ops.Status.Phase = opsv1alpha1.OpsCreatingPhase
 	objects := []client.Object{ops}
-	for _, name := range []string{"applied", "interrupted", "removed", "untouched"} {
+	componentNames := []string{"applied", "interrupted", "untouched"}
+	targetNames := append([]string(nil), componentNames...)
+	requestedNames := append([]string(nil), componentNames...)
+	removedName := "removed"
+	var removedShard *appsv1.Component
+	if removeShard {
+		cluster.Spec.Shardings = []appsv1.ClusterSharding{{Name: "batch", Shards: 2}}
+		requestedNames = append(requestedNames, "batch")
+		for _, name := range []string{"batch-0", "batch-1"} {
+			shard := &appsv1.Component{ObjectMeta: metav1.ObjectMeta{
+				Name:      constant.GenerateClusterComponentName(cluster.Name, name),
+				Namespace: cluster.Namespace,
+				Labels:    constant.GetClusterLabels(cluster.Name, map[string]string{constant.KBAppShardingNameLabelKey: "batch"}),
+				Finalizers: []string{
+					constant.DBComponentFinalizerName,
+				},
+			}}
+			objects = append(objects, shard)
+			targetNames = append(targetNames, name)
+			removedShard = shard
+			removedName = name
+		}
+	} else {
+		componentNames = append(componentNames, removedName)
+		requestedNames = append(requestedNames, removedName)
+		targetNames = append(targetNames, removedName)
+	}
+	for _, name := range componentNames {
 		cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: name})
+	}
+	for _, name := range requestedNames {
 		ops.Spec.Reconfigures = append(ops.Spec.Reconfigures, opsv1alpha1.Reconfigure{
 			ComponentOps: opsv1alpha1.ComponentOps{ComponentName: name},
 			Parameters:   []opsv1alpha1.ParameterPair{{Key: "max_connections", Value: ptr.To("0")}},
 		})
+	}
+	targets := make(map[string]*parametersv1alpha1.ComponentParameter)
+	for _, name := range targetNames {
 		cp := &parametersv1alpha1.ComponentParameter{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: parameterscore.GenerateComponentConfigurationName(cluster.Name, name), Namespace: cluster.Namespace, Generation: 1,
@@ -632,36 +674,79 @@ func TestReconfigureStopsNewSubmissionsAfterTargetRemoval(t *testing.T) {
 		targets[name] = cp
 		objects = append(objects, cp)
 	}
-	stopped := errors.New("interrupted before submitting the second target")
+	stopped := errors.New("interrupted before submitting a target")
+	lostResponse := errors.New("lost response after publishing the stop decision")
+	interruptSubmission := true
+	loseStopResponse := true
 	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(objects...).
-		WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-			if obj.GetName() == targets["interrupted"].Name {
-				return stopped
-			}
-			return cli.Patch(ctx, obj, patch, opts...)
-		}}).Build()
-	action := &reconfigureAction{}
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if interruptSubmission && obj.GetName() == targets["interrupted"].Name {
+					interruptSubmission = false
+					return stopped
+				}
+				return cli.Patch(ctx, obj, patch, opts...)
+			},
+			SubResourcePatch: func(ctx context.Context, cli client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if err := cli.SubResource(subresource).Patch(ctx, obj, patch, opts...); err != nil {
+					return err
+				}
+				if request, ok := obj.(*opsv1alpha1.OpsRequest); ok && request.Status.Phase == opsv1alpha1.OpsRunningPhase && loseStopResponse {
+					loseStopResponse = false
+					return lostResponse
+				}
+				return nil
+			},
+		}).Build()
 	reqCtx := intctrlutil.RequestCtx{Ctx: ctx}
-	resource := &OpsResource{OpsRequest: ops, Cluster: cluster}
-	if err := action.Action(reqCtx, cli, resource); !errors.Is(err, stopped) {
+	resource := &OpsResource{OpsRequest: ops, Cluster: cluster, Recorder: record.NewFakeRecorder(10), Runtimes: map[string]OpsRuntime{}}
+	manager := GetOpsManager()
+	if _, err := manager.Do(reqCtx, cli, resource); !errors.Is(err, stopped) {
 		t.Fatalf("first submission error = %v, want interruption", err)
 	}
-	cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs[:2], cluster.Spec.ComponentSpecs[3:]...)
-	if err := action.Action(reqCtx, cli, resource); err != nil {
+	cluster.Generation++
+	removedGeneration := cluster.Generation
+	if removeShard {
+		if ops.Status.Components[removedName].ParameterGeneration == 0 {
+			t.Fatal("the removed shard was never submitted")
+		}
+		cluster.Spec.Shardings[0].Shards--
+		if err := cli.Delete(ctx, removedShard); err != nil {
+			t.Fatal(err)
+		}
+		if err := cli.Get(ctx, client.ObjectKeyFromObject(removedShard), removedShard); err != nil {
+			t.Fatal(err)
+		}
+		if removedShard.DeletionTimestamp.IsZero() {
+			t.Fatal("the scaled-in shard should remain visible while it terminates")
+		}
+	} else {
+		cluster.Spec.ComponentSpecs = cluster.Spec.ComponentSpecs[:len(cluster.Spec.ComponentSpecs)-1]
+	}
+	if _, err := manager.Do(reqCtx, cli, resource); !errors.Is(err, lostResponse) {
+		t.Fatalf("submitting after removal returned %v, want the lost status response", err)
+	}
+	if !removeShard {
+		cluster.Generation++
+		cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: removedName})
+		// The cached request may still be Creating after the status write committed.
+		if _, err := manager.Do(reqCtx, cli, resource); !apierrors.IsConflict(err) {
+			t.Fatalf("stale Creating request returned %v, want an optimistic lock conflict", err)
+		}
+	}
+	restarted := &opsv1alpha1.OpsRequest{}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(ops), restarted); err != nil {
 		t.Fatal(err)
 	}
-	if reason := ops.Status.Components["interrupted"].Reason; reason != parameterGenerationUnconfirmed {
+	if restarted.Status.Phase != opsv1alpha1.OpsRunningPhase || restarted.Status.ClusterGeneration != removedGeneration {
+		t.Fatalf("stop decision did not survive restart: phase=%s, cluster generation=%d", restarted.Status.Phase, restarted.Status.ClusterGeneration)
+	}
+	resource.OpsRequest = restarted
+	if reason := restarted.Status.Components["interrupted"].Reason; reason != parameterGenerationUnconfirmed {
 		t.Fatalf("interrupted target reason = %q, want %q", reason, parameterGenerationUnconfirmed)
 	}
-	if reason := ops.Status.Components["removed"].Reason; reason != parameterConflict {
+	if reason := restarted.Status.Components[removedName].Reason; reason != parameterConflict {
 		t.Fatalf("removed target reason = %q, want %q", reason, parameterConflict)
-	}
-	untouched := targets["untouched"]
-	if err := cli.Get(ctx, client.ObjectKeyFromObject(untouched), untouched); err != nil {
-		t.Fatal(err)
-	}
-	if untouched.Spec.Desired != nil {
-		t.Fatalf("submitted to a new target after removal: %#v", untouched.Spec.Desired)
 	}
 
 	applied := targets["applied"]
@@ -681,13 +766,33 @@ func TestReconfigureStopsNewSubmissionsAfterTargetRemoval(t *testing.T) {
 	if err := cli.Status().Update(ctx, applied); err != nil {
 		t.Fatal(err)
 	}
-	if phase, _, err := action.ReconcileAction(reqCtx, cli, resource); phase != opsv1alpha1.OpsFailedPhase || err == nil {
-		t.Fatalf("phase = %q, error = %v, want a terminal validation failure", phase, err)
+	if _, err := manager.Reconcile(reqCtx, cli, resource); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(restarted), restarted); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.Status.Phase != opsv1alpha1.OpsFailedPhase {
+		t.Fatalf("phase = %q, want a terminal validation failure", restarted.Status.Phase)
 	}
 	if err := cli.Get(ctx, client.ObjectKeyFromObject(applied), applied); err != nil {
 		t.Fatal(err)
 	}
 	if applied.Spec.Desired != nil {
 		t.Fatalf("confirmed target was not restored: %#v", applied.Spec.Desired)
+	}
+	untouched := targets["untouched"]
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(untouched), untouched); err != nil {
+		t.Fatal(err)
+	}
+	if untouched.Spec.Desired != nil {
+		t.Fatalf("submitted to a new target after removal: %#v", untouched.Spec.Desired)
+	}
+	interrupted := targets["interrupted"]
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(interrupted), interrupted); err != nil {
+		t.Fatal(err)
+	}
+	if interrupted.Spec.Desired != nil {
+		t.Fatalf("resumed a prepared submission after removal: %#v", interrupted.Spec.Desired)
 	}
 }

@@ -100,8 +100,13 @@ func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Cli
 	if err != nil {
 		return err
 	}
+	for _, name := range slices.Sorted(maps.Keys(trackedReconfigureTargets(resource.OpsRequest.Status))) {
+		if _, found := targets[name]; !found && !slices.Contains(missing, name) {
+			missing = append(missing, name)
+		}
+	}
 	if len(missing) > 0 {
-		return stopSubmissionsAfterTargetRemoval(reqCtx.Ctx, cli, resource.OpsRequest, missing)
+		return stopSubmissionsAfterTargetRemoval(reqCtx.Ctx, cli, resource, missing)
 	}
 	pending := make(map[string]*parametersv1alpha1.ComponentParameter)
 	names := slices.Sorted(maps.Keys(targets))
@@ -140,30 +145,29 @@ func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Cli
 	return nil
 }
 
-// Stop submitting new changes and let the running phase finish any confirmed work.
-func stopSubmissionsAfterTargetRemoval(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest, missing []string) error {
-	status := &ops.Status
-	if len(status.LastConfiguration.Components) == 0 && len(status.Components) == 0 {
+// Publish the target outcomes and leave Creating in the same write.
+func stopSubmissionsAfterTargetRemoval(ctx context.Context, cli client.Client, resource *OpsResource, missing []string) error {
+	ops := resource.OpsRequest
+	if len(ops.Status.LastConfiguration.Components) == 0 && len(ops.Status.Components) == 0 {
 		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "component not found: %s", missing[0])
 	}
-	for _, name := range missing {
-		result := status.Components[name]
-		if result.Reason != parameterConflict {
-			if err := saveParameterResult(ctx, cli, ops, name, result.ParameterGeneration,
-				parameterConflict, fmt.Sprintf("component %s is no longer targeted", name)); err != nil {
-				return err
+	return patchReconfigureStatus(ctx, cli, ops, func(status *opsv1alpha1.OpsRequestStatus) {
+		for _, name := range missing {
+			result := status.Components[name]
+			if result.Reason != parameterConflict {
+				setParameterResult(ctx, status, name, result.ParameterGeneration,
+					parameterConflict, fmt.Sprintf("component %s is no longer targeted", name))
 			}
 		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(status.LastConfiguration.Components)) {
-		if status.LastConfiguration.Components[name].ParameterOverrides != nil && !hasParameterResult(status.Components[name]) {
-			if err := saveParameterResult(ctx, cli, ops, name, 0, parameterGenerationUnconfirmed,
-				"Submission could not be confirmed before a target was removed."); err != nil {
-				return err
+		for name, previous := range status.LastConfiguration.Components {
+			if previous.ParameterOverrides != nil && !hasParameterResult(status.Components[name]) {
+				setParameterResult(ctx, status, name, 0, parameterGenerationUnconfirmed,
+					"Submission could not be confirmed before a target was removed.")
 			}
 		}
-	}
-	return nil
+		status.Phase = opsv1alpha1.OpsRunningPhase
+		status.ClusterGeneration = resource.Cluster.Generation
+	})
 }
 
 func (r *reconfigureAction) syncReconfigureForOps(reqCtx intctrlutil.RequestCtx, cli client.Client, resource *OpsResource, opsDeepCopy *opsv1alpha1.OpsRequest, phase opsv1alpha1.OpsPhase) (opsv1alpha1.OpsPhase, time.Duration, error) {
@@ -277,6 +281,9 @@ func (r *reconfigureAction) resolveReconfigureComponents(ctx context.Context, re
 	}
 	compNames := make([]string, 0, len(comps))
 	for _, comp := range comps {
+		if !comp.DeletionTimestamp.IsZero() {
+			continue
+		}
 		shortName, err := component.ShortName(cluster.Name, comp.Name)
 		if err != nil {
 			return nil, err
@@ -368,9 +375,10 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 			snapshot.Assignments = previous.Assignments
 			snapshot.Updates = previous.Updates
 		}
-		if err := saveParameterOverrides(ctx, cli, ops, name, snapshot); err != nil {
-			return err
-		}
+	}
+	// Check the request's resource version before resuming a prepared submission.
+	if err := saveParameterOverrides(ctx, cli, ops, name, snapshot); err != nil {
+		return err
 	}
 
 	desired := parameters.MergeManagedParameterInputs(cp.Spec.Desired, target.assignments, target.resetKeys...)
@@ -410,15 +418,19 @@ func saveParameterOverrides(ctx context.Context, cli client.Client, ops *opsv1al
 
 func saveParameterResult(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest, name string, generation int64, reason, message string) error {
 	return patchReconfigureStatus(ctx, cli, ops, func(status *opsv1alpha1.OpsRequestStatus) {
-		if status.Components == nil {
-			status.Components = make(map[string]opsv1alpha1.OpsRequestComponentStatus)
-		}
-		component := status.Components[name]
-		component.ParameterGeneration = generation
-		component.Reason = reason
-		component.Message = reconfigureStatusMessage(ctx, message)
-		status.Components[name] = component
+		setParameterResult(ctx, status, name, generation, reason, message)
 	})
+}
+
+func setParameterResult(ctx context.Context, status *opsv1alpha1.OpsRequestStatus, name string, generation int64, reason, message string) {
+	if status.Components == nil {
+		status.Components = make(map[string]opsv1alpha1.OpsRequestComponentStatus)
+	}
+	component := status.Components[name]
+	component.ParameterGeneration = generation
+	component.Reason = reason
+	component.Message = reconfigureStatusMessage(ctx, message)
+	status.Components[name] = component
 }
 
 func reconfigureStatusMessage(ctx context.Context, message string) string {
@@ -439,8 +451,7 @@ func patchReconfigureStatus(ctx context.Context, cli client.Client, ops *opsv1al
 	return nil
 }
 
-func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli client.Client, resource *OpsResource) (opsv1alpha1.OpsPhase, string, error) {
-	status := resource.OpsRequest.Status
+func trackedReconfigureTargets(status opsv1alpha1.OpsRequestStatus) map[string]struct{} {
 	tracked := make(map[string]struct{})
 	for name, component := range status.Components {
 		if hasParameterResult(component) {
@@ -452,6 +463,11 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 			tracked[name] = struct{}{}
 		}
 	}
+	return tracked
+}
+
+func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli client.Client, resource *OpsResource) (opsv1alpha1.OpsPhase, string, error) {
+	tracked := trackedReconfigureTargets(resource.OpsRequest.Status)
 	if len(tracked) == 0 {
 		return r.aggregatePhase(reqCtx, cli, resource)
 	}

@@ -27,6 +27,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -84,7 +85,9 @@ type roleEventResult struct {
 	parsed         roleProbeOutput
 }
 
-type RoleEventHandler struct{}
+type RoleEventHandler struct {
+	PodReader client.Reader
+}
 
 func (h *RoleEventHandler) Handle(cli client.Client, reqCtx intctrlutil.RequestCtx, recorder record.EventRecorder, event *corev1.Event) (bool, error) {
 	if !isRoleProbeEvent(event) {
@@ -231,7 +234,8 @@ func (h *RoleEventHandler) emitRoleProbeFailureEvents(ctx context.Context, cli c
 }
 
 func (h *RoleEventHandler) handleInstanceSetRoleProbe(ctx context.Context, cli client.Client, pod *corev1.Pod, itsName string, result *roleEventResult) (bool, error) {
-	if !acceptRoleProbeEvent(pod, result.Version, result.parsed) {
+	newObservation := acceptRoleProbeEvent(pod, result.Version, result.parsed)
+	if !newObservation && !matchesSingleTokenRoleObservation(pod, result) {
 		result.Result = "skipped"
 		result.Reason = "staleRoleEventVersion"
 		return true, nil
@@ -252,32 +256,26 @@ func (h *RoleEventHandler) handleInstanceSetRoleProbe(ctx context.Context, cli c
 	roleMap := composeRoleMap(its.Spec.Roles)
 	role, defined := roleMap[result.Role]
 	result.RoleDefined = defined
+	if !newObservation && !(defined && role.IsExclusive) {
+		result.Result = "skipped"
+		result.Reason = "staleRoleEventVersion"
+		return true, nil
+	}
 
 	if defined && role.IsExclusive {
 		if !result.parsed.hasAuthoritativeVersion {
-			held, err := versionedPeerHoldsExclusiveRole(ctx, cli, *its, pod.Name, result.Role)
-			if err != nil {
-				result.Result = "failed"
-				result.Reason = "checkVersionedExclusiveRoleError"
-				return false, err
-			}
-			if held {
-				result.Result = "skipped"
-				result.Reason = "versionedPeerHeldExclusiveRole"
-				return true, nil
-			}
-		} else {
-			stale, err := newerOrEqualVersionedExclusiveRoleHeldByPeer(ctx, cli, *its, pod.Name, result.Role, result.parsed.authoritativeVersion)
-			if err != nil {
-				result.Result = "failed"
-				result.Reason = "checkPeerRoleVersionError"
-				return false, err
-			}
-			if stale {
-				result.Result = "skipped"
-				result.Reason = "stalePeerRoleVersion"
-				return true, nil
-			}
+			return h.reconcileSingleTokenExclusiveRole(ctx, cli, pod, *its, result, newObservation)
+		}
+		stale, err := newerOrEqualVersionedExclusiveRoleHeldByPeer(ctx, cli, *its, pod.Name, result.Role, result.parsed.authoritativeVersion)
+		if err != nil {
+			result.Result = "failed"
+			result.Reason = "checkPeerRoleVersionError"
+			return false, err
+		}
+		if stale {
+			result.Result = "skipped"
+			result.Reason = "stalePeerRoleVersion"
+			return true, nil
 		}
 	}
 
@@ -298,6 +296,95 @@ func (h *RoleEventHandler) handleInstanceSetRoleProbe(ctx context.Context, cli c
 	result.Result = "handled"
 	result.Reason = "updated"
 	return true, nil
+}
+
+func (h *RoleEventHandler) reconcileSingleTokenExclusiveRole(ctx context.Context, cli client.Client, pod *corev1.Pod, its workloads.InstanceSet, result *roleEventResult, newObservation bool) (bool, error) {
+	reader := h.PodReader
+	if reader == nil {
+		reader = cli
+	}
+	if !newObservation {
+		// A replay can finish interrupted cleanup only while it still holds
+		// the role that this event published.
+		var current corev1.Pod
+		if err := reader.Get(ctx, client.ObjectKeyFromObject(pod), &current); err != nil {
+			if apierrors.IsNotFound(err) {
+				result.Result = "skipped"
+				result.Reason = "podNotFound"
+				return true, nil
+			}
+			result.Result = "failed"
+			result.Reason = "getPodError"
+			return false, err
+		}
+		if current.UID != pod.UID || !matchesSingleTokenRoleObservation(&current, result) {
+			result.Result = "skipped"
+			result.Reason = "staleRoleEventVersion"
+			return true, nil
+		}
+	}
+	// A cached holder list can miss a primary that another Event already published.
+	peers, err := listExclusiveRolePods(ctx, reader, its, result.Role)
+	if err != nil {
+		result.Result = "failed"
+		result.Reason = "checkPeerRoleVersionError"
+		return false, err
+	}
+	tied := false
+	for i := range peers {
+		peer := &peers[i]
+		if peer.Name == pod.Name || acceptRoleProbeEvent(peer, result.Version, result.parsed) {
+			continue
+		}
+		if podAnnotation(peer, constant.LastRoleAuthoritativeVersionAnnotationKey) != "" {
+			result.Result = "skipped"
+			result.Reason = "versionedPeerHeldExclusiveRole"
+			return true, nil
+		}
+		if podAnnotation(peer, constant.LastRoleEventVersionAnnotationKey) == result.Version {
+			tied = true
+			continue
+		}
+		result.Result = "skipped"
+		result.Reason = "stalePeerRoleVersion"
+		return true, nil
+	}
+	if tied {
+		result.Result = "deferred"
+		result.Reason = "tiedPeerRoleVersion"
+		return false, intctrlutil.NewRequeueError(time.Second, result.Reason)
+	}
+
+	if newObservation {
+		if err := updatePodRoleLabel(ctx, cli, pod, result.Role, true, result.Version, result.parsed); err != nil {
+			result.Result = "failed"
+			result.Reason = "updatePodRoleLabelError"
+			return false, err
+		}
+		peers, err = listExclusiveRolePods(ctx, reader, its, result.Role)
+		if err != nil {
+			result.Result = "failed"
+			result.Reason = "removeExclusiveRoleLabelsError"
+			return false, err
+		}
+	}
+	result.ExclusiveClean = true
+	if err := stripExclusiveRoleLabels(ctx, cli, peers, pod.Name, result.Version, result.parsed); err != nil {
+		result.Result = "failed"
+		result.Reason = "removeExclusiveRoleLabelsError"
+		return false, err
+	}
+	result.Result = "handled"
+	result.Reason = "updated"
+	return true, nil
+}
+
+func matchesSingleTokenRoleObservation(pod *corev1.Pod, result *roleEventResult) bool {
+	return !result.parsed.hasAuthoritativeVersion &&
+		result.Role != "" &&
+		pod.Labels[constant.RoleLabelKey] == result.Role &&
+		podAnnotation(pod, constant.LastRoleAuthoritativeVersionAnnotationKey) == "" &&
+		podAnnotation(pod, constant.LastRoleEventVersionAnnotationKey) == result.Version
 }
 
 func (h *RoleEventHandler) handleInstanceRoleProbe(ctx context.Context, cli client.Client, pod *corev1.Pod, instName string, result *roleEventResult) (bool, error) {
@@ -479,33 +566,7 @@ func updatePodRoleLabel(ctx context.Context, cli client.Client, pod *corev1.Pod,
 	return cli.Update(ctx, newPod)
 }
 
-// removeExclusiveRoleLabels strips the exclusive role label from peers when
-// a new owner of the exclusive role has been accepted. Peer-cleanup
-// behavior is path-specific:
-//
-//   - Single-token (EventTime) path: each accepted strip also stamps the peer's
-//     LastRoleEventVersionAnnotationKey with the cleanup event's EventTime
-//     micros. Without this stamp, a delayed single-token event from the demoted
-//     primary whose EventTime is older than the cleanup event but newer
-//     than the peer's own previous annotation would still pass the gate
-//     and write the exclusive role back. Stamping is the one-way ratchet
-//     the single-token stream relies on.
-//   - Versioned path: each accepted strip leaves the peer's
-//     LastRoleAuthoritativeVersionAnnotationKey untouched. The role version is
-//     a per-pod monotonically increasing number; stamping the peer with
-//     the new primary's role version (which originated from a different
-//     pod's kbagent) would let the strict-newer gate later reject a
-//     legitimate event from the peer at the same role epoch — for
-//     example after failover the demoted pod's next event is
-//     `secondary <same-epoch>`. The peer's own previous role-version annotation
-//     is already a sufficient staleness anchor for queued events from the
-//     demoted primary, because those events' versions are <= the peer's
-//     recorded version.
-//
-// Whether to strip is still decided per peer by the same gate: a peer that
-// has already advanced past the new event on the matching key is left
-// alone.
-func removeExclusiveRoleLabels(ctx context.Context, cli client.Client, its workloads.InstanceSet, newPodName, roleName string, eventVersion string, parsed roleProbeOutput) error {
+func listExclusiveRolePods(ctx context.Context, reader client.Reader, its workloads.InstanceSet, roleName string) ([]corev1.Pod, error) {
 	labels := map[string]string{
 		constant.AppManagedByLabelKey:          constant.AppName,
 		instanceset.WorkloadsManagedByLabelKey: workloads.InstanceSetKind,
@@ -513,31 +574,32 @@ func removeExclusiveRoleLabels(ctx context.Context, cli client.Client, its workl
 		constant.RoleLabelKey:                  roleName,
 	}
 	var pods corev1.PodList
-	if err := cli.List(ctx, &pods, client.InNamespace(its.Namespace), client.MatchingLabels(labels)); err != nil {
+	if err := reader.List(ctx, &pods, client.InNamespace(its.Namespace), client.MatchingLabels(labels)); err != nil {
+		return nil, err
+	}
+	return pods.Items, nil
+}
+
+func removeExclusiveRoleLabels(ctx context.Context, cli client.Client, its workloads.InstanceSet, newPodName, roleName string, eventVersion string, parsed roleProbeOutput) error {
+	pods, err := listExclusiveRolePods(ctx, cli, its, roleName)
+	if err != nil {
 		return err
 	}
+	return stripExclusiveRoleLabels(ctx, cli, pods, newPodName, eventVersion, parsed)
+}
 
+// Peer cleanup only projects the loss of the exclusive role. The peer's own
+// observation stays available to order a later report of its new role.
+func stripExclusiveRoleLabels(ctx context.Context, cli client.Client, pods []corev1.Pod, newPodName, eventVersion string, parsed roleProbeOutput) error {
 	var errs []error
-	for i, pod := range pods.Items {
-		if pod.Name == newPodName {
+	for i := range pods {
+		pod := &pods[i]
+		if pod.Name == newPodName || !acceptRoleProbeEvent(pod, eventVersion, parsed) {
 			continue
 		}
-		if !acceptRoleProbeEvent(&pod, eventVersion, parsed) {
-			continue
-		}
-
-		newPod := pods.Items[i].DeepCopy()
-		if _, has := newPod.Labels[constant.RoleLabelKey]; !has {
-			continue
-		}
+		newPod := pod.DeepCopy()
 		delete(newPod.Labels, constant.RoleLabelKey)
-		if !parsed.hasAuthoritativeVersion {
-			if newPod.Annotations == nil {
-				newPod.Annotations = map[string]string{}
-			}
-			newPod.Annotations[constant.LastRoleEventVersionAnnotationKey] = eventVersion
-		}
-		if err := cli.Update(ctx, newPod); err != nil {
+		if err := client.IgnoreNotFound(cli.Update(ctx, newPod)); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -551,39 +613,6 @@ func podAnnotation(pod *corev1.Pod, key string) string {
 	return pod.Annotations[key]
 }
 
-// versionedPeerHoldsExclusiveRole reports whether any peer pod in the
-// InstanceSet currently holds the exclusive role label and carries a
-// LastRoleAuthoritativeVersionAnnotationKey value. It is used to keep a
-// single-token roleProbe event from displacing an exclusive role that
-// a versioned peer already owns: the single-token gate consults only
-// the EventTime anchor, so a versioned peer's anchor is
-// invisible to it; without this guard a single-token fallback event
-// from a probe script could strip the role label off the
-// authoritative primary and the versioned peer's next same-version event
-// would then be rejected by the strict-newer gate and the role label could
-// not be restored.
-func versionedPeerHoldsExclusiveRole(ctx context.Context, cli client.Client, its workloads.InstanceSet, selfName, roleName string) (bool, error) {
-	labels := map[string]string{
-		constant.AppManagedByLabelKey:          constant.AppName,
-		instanceset.WorkloadsManagedByLabelKey: workloads.InstanceSetKind,
-		instanceset.WorkloadsInstanceLabelKey:  its.Name,
-		constant.RoleLabelKey:                  roleName,
-	}
-	var pods corev1.PodList
-	if err := cli.List(ctx, &pods, client.InNamespace(its.Namespace), client.MatchingLabels(labels)); err != nil {
-		return false, err
-	}
-	for _, p := range pods.Items {
-		if p.Name == selfName {
-			continue
-		}
-		if podAnnotation(&p, constant.LastRoleAuthoritativeVersionAnnotationKey) != "" {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 // newerOrEqualVersionedExclusiveRoleHeldByPeer reports whether any peer pod
 // already holds the same exclusive role with an authoritative role version
 // that is at least as new as the incoming versioned event. The caller must run this
@@ -591,17 +620,11 @@ func versionedPeerHoldsExclusiveRole(ctx context.Context, cli client.Client, its
 // versioned event can label itself while peer cleanup correctly refuses to
 // strip the newer peer, leaving two pods with the exclusive role.
 func newerOrEqualVersionedExclusiveRoleHeldByPeer(ctx context.Context, cli client.Client, its workloads.InstanceSet, selfName, roleName string, incomingVersion uint64) (bool, error) {
-	labels := map[string]string{
-		constant.AppManagedByLabelKey:          constant.AppName,
-		instanceset.WorkloadsManagedByLabelKey: workloads.InstanceSetKind,
-		instanceset.WorkloadsInstanceLabelKey:  its.Name,
-		constant.RoleLabelKey:                  roleName,
-	}
-	var pods corev1.PodList
-	if err := cli.List(ctx, &pods, client.InNamespace(its.Namespace), client.MatchingLabels(labels)); err != nil {
+	pods, err := listExclusiveRolePods(ctx, cli, its, roleName)
+	if err != nil {
 		return false, err
 	}
-	for _, p := range pods.Items {
+	for _, p := range pods {
 		if p.Name == selfName {
 			continue
 		}
@@ -638,7 +661,7 @@ func logRoleProbeEvent(logger logr.Logger, result *roleEventResult, err error) {
 		"handled", result.Handled,
 		"exclusiveClean", result.ExclusiveClean,
 	}
-	if err != nil {
+	if err != nil && !intctrlutil.IsRequeueError(err) {
 		logger.Error(err, "role probe event processed", values...)
 		return
 	}

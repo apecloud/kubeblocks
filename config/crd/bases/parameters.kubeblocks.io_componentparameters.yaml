@@ -1481,9 +1481,28 @@ spec:
                   generation observed by the controller.
                 format: int64
                 type: integer
-              parameterValidation:
-                description: ParameterValidation reports validation errors for individual
-                  parameter names and values.
+              phase:
+                description: |-
+                  Phase summarizes parameter updates for the Component.
+
+                  Possible values include "Creating", "Init", "Running", "Pending", "Merged", "MergeFailed", "FailedAndPause",
+                  "Upgrading", "Deleting", "FailedAndRetry", "Finished".
+                enum:
+                - Creating
+                - Init
+                - Running
+                - Pending
+                - Merged
+                - MergeFailed
+                - FailedAndPause
+                - Upgrading
+                - Deleting
+                - FailedAndRetry
+                - Finished
+                type: string
+              validation:
+                description: Validation reports errors in individual parameter names
+                  and values.
                 properties:
                   errors:
                     description: Errors lists the rejected parameter names or values
@@ -1520,25 +1539,6 @@ spec:
                 - errors
                 - observedGeneration
                 type: object
-              phase:
-                description: |-
-                  Phase summarizes parameter updates for the Component.
-
-                  Possible values include "Creating", "Init", "Running", "Pending", "Merged", "MergeFailed", "FailedAndPause",
-                  "Upgrading", "Deleting", "FailedAndRetry", "Finished".
-                enum:
-                - Creating
-                - Init
-                - Running
-                - Pending
-                - Merged
-                - MergeFailed
-                - FailedAndPause
-                - Upgrading
-                - Deleting
-                - FailedAndRetry
-                - Finished
-                type: string
             required:
             - configurationStatus
             type: object

@@ -1208,7 +1208,7 @@ string
 </tr>
 <tr>
 <td>
-<code>parameterValidation</code><br/>
+<code>validation</code><br/>
 <em>
 <a href="#parameters.kubeblocks.io/v1alpha1.ParameterValidationStatus">
 ParameterValidationStatus
@@ -1217,7 +1217,7 @@ ParameterValidationStatus
 </td>
 <td>
 <em>(Optional)</em>
-<p>ParameterValidation reports validation errors for individual parameter names and values.</p>
+<p>Validation reports errors in individual parameter names and values.</p>
 </td>
 </tr>
 <tr>

@@ -178,8 +178,8 @@ func (in *ComponentParameterStatus) DeepCopyInto(out *ComponentParameterStatus) 
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
 	}
-	if in.ParameterValidation != nil {
-		in, out := &in.ParameterValidation, &out.ParameterValidation
+	if in.Validation != nil {
+		in, out := &in.Validation, &out.Validation
 		*out = new(ParameterValidationStatus)
 		(*in).DeepCopyInto(*out)
 	}

@@ -235,14 +235,14 @@ func (r *ComponentParameterReconciler) failWithParameterValues(reqCtx intctrluti
 	if compParam.Status.ObservedGeneration == compParam.Generation &&
 		compParam.Status.Phase == parametersv1alpha1.CMergeFailedPhase &&
 		compParam.Status.Message == msg &&
-		reflect.DeepEqual(compParam.Status.ParameterValidation, validation) {
+		reflect.DeepEqual(compParam.Status.Validation, validation) {
 		return nil
 	}
 	patch := client.MergeFromWithOptions(compParam.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	compParam.Status.ObservedGeneration = compParam.Generation
 	compParam.Status.Phase = parametersv1alpha1.CMergeFailedPhase
 	compParam.Status.Message = msg
-	compParam.Status.ParameterValidation = validation
+	compParam.Status.Validation = validation
 	if compParam.Status.ConfigurationItemStatus == nil {
 		compParam.Status.ConfigurationItemStatus = []parametersv1alpha1.ConfigTemplateItemDetailStatus{}
 	}
@@ -294,7 +294,7 @@ func (r *ComponentParameterReconciler) updateCompParamStatus(status *parametersv
 	if len(errs) > 0 {
 		status.Message = utilerrors.NewAggregate(errs).Error()
 	}
-	status.ParameterValidation = nil
+	status.Validation = nil
 }
 
 func (r *ComponentParameterReconciler) deletionHandler(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter) func() (*ctrl.Result, error) {

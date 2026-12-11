@@ -179,8 +179,9 @@ func (r *ComponentParameterReconciler) failWithInvalidComponent(reqCtx intctrlut
 	return intctrlutil.Reconciled()
 }
 
-// reconcileParameterValues reports whether to stop this reconcile before rendering.
-// Stop after updating the spec or rejecting the parameter inputs.
+// reconcileParameterValues validates the initial and desired parameter inputs
+// and applies them to the spec's configuration item details.
+// A spec update or a failure reported in status stops this reconcile before rendering.
 func (r *ComponentParameterReconciler) reconcileParameterValues(reqCtx intctrlutil.RequestCtx, compParam *parametersv1alpha1.ComponentParameter, fetchTask *Task) (stop bool, err error) {
 	if compParam.Spec.Initial == nil && compParam.Spec.Desired == nil && !hasManagedParameterOverlays(&compParam.Spec) {
 		return false, nil

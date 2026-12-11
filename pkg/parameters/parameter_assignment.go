@@ -24,7 +24,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	apiext "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 
@@ -61,7 +60,7 @@ func ValidateComponentParameterAssignments(assignments parametersv1alpha1.Compon
 			validationErrors = append(validationErrors, parametersv1alpha1.ParameterValidationError{
 				Parameter: field,
 				Reason:    parametersv1alpha1.ParameterValidationReasonUnknownParameter,
-				Message:   validationMessage(fmt.Sprintf("parameter %s not found in parameters schema", field)),
+				Message:   fmt.Sprintf("parameter %s not found in parameters schema", field),
 			})
 			continue
 		}
@@ -85,7 +84,7 @@ func ValidateComponentParameterAssignments(assignments parametersv1alpha1.Compon
 			validationErrors = append(validationErrors, parametersv1alpha1.ParameterValidationError{
 				Parameter: field,
 				Reason:    parametersv1alpha1.ParameterValidationReasonInvalidValue,
-				Message:   validationMessage(fmt.Sprintf("parameter %s is invalid: %v", field, err)),
+				Message:   fmt.Sprintf("parameter %s value %q is invalid: %v", field, *value, err),
 			})
 		}
 	}
@@ -93,20 +92,6 @@ func ValidateComponentParameterAssignments(assignments parametersv1alpha1.Compon
 		return validationErrors
 	}
 	return nil
-}
-
-// Limit each error message separately so the status can retain all parameter names and reasons.
-func validationMessage(message string) string {
-	const maxBytes = 1024
-	const suffix = "..."
-	if len(message) <= maxBytes {
-		return message
-	}
-	end := maxBytes - len(suffix)
-	for !utf8.RuneStart(message[end]) {
-		end--
-	}
-	return message[:end] + suffix
 }
 
 func hasParameterSchema(paramsDefs []*parametersv1alpha1.ParametersDefinition) bool {

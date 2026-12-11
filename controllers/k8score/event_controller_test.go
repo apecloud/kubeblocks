@@ -22,16 +22,20 @@ package k8score
 import (
 	"encoding/json"
 	"fmt"
+	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/apecloud/kubeblocks/pkg/controller/builder"
+	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	"github.com/apecloud/kubeblocks/pkg/generics"
 	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
 	testapps "github.com/apecloud/kubeblocks/pkg/testutil/apps"
@@ -100,3 +104,21 @@ var _ = Describe("Event Controller", func() {
 		})
 	})
 })
+
+func TestKC6TaskEventReaderIsPerReconciler(t *testing.T) {
+	first, second := fake.NewClientBuilder().Build(), fake.NewClientBuilder().Build()
+	taskHandler := func(reader client.Reader) *component.KBAgentTaskEventHandler {
+		reconciler := &EventReconciler{AppsEnabled: true, APIReader: reader}
+		for _, h := range reconciler.handlers() {
+			if task, ok := h.(*component.KBAgentTaskEventHandler); ok {
+				return task
+			}
+		}
+		t.Fatal("missing task event handler")
+		return nil
+	}
+	a, b, fallback := taskHandler(first), taskHandler(second), taskHandler(nil)
+	require.Same(t, first, a.APIReader)
+	require.Same(t, second, b.APIReader)
+	require.Nil(t, fallback.APIReader)
+}

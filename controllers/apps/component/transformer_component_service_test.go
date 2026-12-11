@@ -170,6 +170,7 @@ var _ = Describe("component service transformer test", func() {
 			transCtx.RunningWorkload, err = component.BuildInstanceSet(transCtx.SynthesizeComponent, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(component.StatusReplicasStatus(transCtx.RunningWorkload, []string{pod0.Name, pod1.Name}, true, false)).To(Succeed())
+			Expect(cli.Create(ctx, transCtx.RunningWorkload)).To(Succeed())
 			transCtx.SynthesizeComponent.Replicas = 1
 
 			allowLeave := false

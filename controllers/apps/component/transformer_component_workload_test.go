@@ -613,6 +613,8 @@ var _ = Describe("Component Workload Operations Test", func() {
 			pod1.Labels[constant.RoleLabelKey] = "leader"
 
 			By("executing leave member for leader")
+			Expect(component.StatusReplicasStatus(ops.runningITS, []string{pod1.Name}, true, false)).Should(Succeed())
+			ops.cli = fake.NewClientBuilder().WithScheme(k8sClient.Scheme()).WithObjects(ops.runningITS).Build()
 			Expect(ops.leaveMemberForPod(pod1, pods)).Should(Succeed())
 		})
 

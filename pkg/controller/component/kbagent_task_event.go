@@ -31,7 +31,9 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
 )
 
-type KBAgentTaskEventHandler struct{}
+type KBAgentTaskEventHandler struct {
+	APIReader client.Reader
+}
 
 func (h *KBAgentTaskEventHandler) Handle(cli client.Client, reqCtx intctrlutil.RequestCtx, recorder record.EventRecorder, event *corev1.Event) (bool, error) {
 	if !h.isTaskEvent(event) {
@@ -53,7 +55,7 @@ func (h *KBAgentTaskEventHandler) isTaskEvent(event *corev1.Event) bool {
 
 func (h *KBAgentTaskEventHandler) handleEvent(reqCtx intctrlutil.RequestCtx, cli client.Client, namespace string, event proto.TaskEvent) error {
 	if event.Task == newReplicaTask {
-		return handleNewReplicaTaskEvent(reqCtx.Log, reqCtx.Ctx, cli, namespace, event)
+		return handleNewReplicaTaskEvent(reqCtx.Log, reqCtx.Ctx, cli, h.APIReader, namespace, event)
 	}
 	return fmt.Errorf("unsupported kind of task event: %s", event.Task)
 }

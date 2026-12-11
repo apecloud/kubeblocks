@@ -50,6 +50,7 @@ type eventHandler interface {
 // EventReconciler reconciles an Event object
 type EventReconciler struct {
 	client.Client
+	APIReader        client.Reader
 	Scheme           *runtime.Scheme
 	Recorder         record.EventRecorder
 	AppsEnabled      bool
@@ -116,7 +117,7 @@ func (r *EventReconciler) handlers() []eventHandler {
 	if r.AppsEnabled {
 		handlers = append(handlers,
 			&component.AvailableEventHandler{},
-			&component.KBAgentTaskEventHandler{},
+			&component.KBAgentTaskEventHandler{APIReader: r.APIReader},
 		)
 	}
 	if r.WorkloadsEnabled {

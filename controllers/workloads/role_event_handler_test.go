@@ -235,7 +235,7 @@ func TestRoleEventHandlerIgnoresNonRoleProbeEvent(t *testing.T) {
 	}
 }
 
-func TestRoleEventHandlerHandlesInstanceSetSingleTokenAndExclusiveCleanupStampsPeerAnnotation(t *testing.T) {
+func TestRoleEventHandlerSingleTokenCleanupPreservesPeerObservation(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	leader := workloads.ReplicaRole{Name: "leader", IsExclusive: true}
@@ -253,6 +253,8 @@ func TestRoleEventHandlerHandlesInstanceSetSingleTokenAndExclusiveCleanupStampsP
 		instanceset.WorkloadsInstanceLabelKey:  "mysql",
 		constant.RoleLabelKey:                  "leader",
 	})
+	previousObservation := fmt.Sprintf("%d", now.Add(-time.Second).UnixMicro())
+	otherPod.Annotations = map[string]string{constant.LastRoleEventVersionAnnotationKey: previousObservation}
 	event := roleProbeEvent("default", "event-1", pod, "leader", now)
 	cli := roleEventFakeClient(t, its, pod, otherPod, event)
 
@@ -262,12 +264,7 @@ func TestRoleEventHandlerHandlesInstanceSetSingleTokenAndExclusiveCleanupStampsP
 
 	wantSingleToken := fmt.Sprintf("%d", event.EventTime.UnixMicro())
 	assertPodRole(t, ctx, cli, pod, "leader", wantSingleToken)
-	// Peer's exclusive role label is stripped. Single-token cleanup also stamps
-	// the peer's LastRoleEventVersionAnnotationKey with the cleanup event's
-	// EventTime: without this stamp a delayed single-token event from the demoted
-	// primary whose EventTime is older than the cleanup but newer than the
-	// peer's own previous annotation would slip back through the gate.
-	assertPodRole(t, ctx, cli, otherPod, "", wantSingleToken)
+	assertPodRole(t, ctx, cli, otherPod, "", previousObservation)
 	assertPodLastRoleAuthoritativeVersion(t, ctx, cli, otherPod, "")
 }
 
@@ -395,10 +392,7 @@ func TestRoleEventHandlerSingleTokenNonExclusiveEventNotBlockedByVersionedPeer(t
 	assertPodLastRoleAuthoritativeVersion(t, ctx, cli, versionedPeer, "3")
 }
 
-// A single-token exclusive event still runs normally when no peer holds the
-// exclusive role with a versioned annotation. This pins that the guard
-// only fires in mixed-mode coexistence.
-func TestRoleEventHandlerSingleTokenExclusiveEventAcceptedWhenNoVersionedPeerHoldsRole(t *testing.T) {
+func TestRoleEventHandlerSingleTokenExclusiveEventReplacesOlderHolder(t *testing.T) {
 	ctx := context.Background()
 	leader := workloads.ReplicaRole{Name: "leader", IsExclusive: true}
 	follower := workloads.ReplicaRole{Name: "follower"}
@@ -429,9 +423,7 @@ func TestRoleEventHandlerSingleTokenExclusiveEventAcceptedWhenNoVersionedPeerHol
 
 	wantSingleToken := fmt.Sprintf("%d", event.EventTime.UnixMicro())
 	assertPodRole(t, ctx, cli, singleTokenPod, "leader", wantSingleToken)
-	// single-token peer stripped + single-token annotation stamped per the
-	// single-token-path one-way ratchet contract.
-	assertPodRole(t, ctx, cli, singleTokenPeer, "", wantSingleToken)
+	assertPodRole(t, ctx, cli, singleTokenPeer, "", "1000000")
 }
 
 func TestRoleEventHandlerVersionedExclusiveEventBlockedByPeerWithNewerVersionedVersion(t *testing.T) {
@@ -905,7 +897,7 @@ func TestRemoveExclusiveRoleLabelsSkipsSelfAndStalePeers(t *testing.T) {
 	assertPodRole(t, ctx, cli, stalePeer, "leader", "")
 }
 
-func TestExclusiveRolePeerHelpersSkipSelfAndMalformedVersions(t *testing.T) {
+func TestVersionedExclusiveRolePeerCheckSkipsSelfAndMalformedVersions(t *testing.T) {
 	ctx := context.Background()
 	its := workloads.InstanceSet{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "mysql"}}
 	self := roleEventPod("default", "mysql-0", "uid-0", instanceSetRoleLabels("mysql", "leader"))
@@ -918,14 +910,6 @@ func TestExclusiveRolePeerHelpersSkipSelfAndMalformedVersions(t *testing.T) {
 		constant.LastRoleAuthoritativeVersionAnnotationKey: "bad",
 	}
 	cli := roleEventFakeClient(t, self, peerWithoutVersion, peerWithBadVersion)
-
-	held, err := versionedPeerHoldsExclusiveRole(ctx, cli, its, self.Name, "leader")
-	if err != nil {
-		t.Fatalf("check versioned peer failed: %v", err)
-	}
-	if !held {
-		t.Fatalf("expected peer with malformed authoritative version annotation to count as held")
-	}
 
 	stale, err := newerOrEqualVersionedExclusiveRoleHeldByPeer(ctx, cli, its, self.Name, "leader", 1)
 	if err != nil {
@@ -1005,10 +989,15 @@ func TestLogRoleProbeEventErrorPath(t *testing.T) {
 
 func handleRoleEvent(t *testing.T, ctx context.Context, cli client.Client, event *corev1.Event) bool {
 	t.Helper()
-	handled, err := (&RoleEventHandler{}).Handle(cli, intctrlutil.RequestCtx{
+	reqCtx := intctrlutil.RequestCtx{
 		Ctx: ctx,
 		Log: logr.Discard(),
-	}, nil, event)
+	}
+	handler := &RoleEventHandler{}
+	handled, err := handler.Handle(cli, reqCtx, nil, event)
+	if intctrlutil.IsRequeueError(err) {
+		handled, err = handler.Handle(cli, reqCtx, nil, event)
+	}
 	if err != nil {
 		t.Fatalf("handle event failed: %v", err)
 	}

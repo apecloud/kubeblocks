@@ -105,7 +105,7 @@ func (r restartOpsHandler) targetsMatch(opsRes *OpsResource) bool {
 	for i := range opsRes.OpsRequest.Spec.RestartList {
 		componentName := opsRes.OpsRequest.Spec.RestartList[i].ComponentName
 		component := getComponentSpecOrShardingTemplate(opsRes.Cluster, componentName)
-		if component == nil || component.Annotations[constant.RestartAnnotationKey] != opsRes.OpsRequest.Status.StartTimestamp.Format(time.RFC3339) {
+		if component == nil || component.Annotations[constant.RestartAnnotationKey] != opsRes.OpsRequest.Status.StartTimestamp.UTC().Format(time.RFC3339) {
 			return false
 		}
 	}
@@ -122,6 +122,6 @@ func (r restartOpsHandler) doRestart(opsRes *OpsResource, compSpec *appsv1.Clust
 	startTimestamp := opsRes.OpsRequest.Status.StartTimestamp
 	workloadRestartTimeStamp := compSpec.Annotations[constant.RestartAnnotationKey]
 	if res, _ := time.Parse(time.RFC3339, workloadRestartTimeStamp); startTimestamp.After(res) {
-		compSpec.Annotations[constant.RestartAnnotationKey] = startTimestamp.Format(time.RFC3339)
+		compSpec.Annotations[constant.RestartAnnotationKey] = startTimestamp.UTC().Format(time.RFC3339)
 	}
 }

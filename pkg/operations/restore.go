@@ -94,14 +94,22 @@ func (r RestoreOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Clie
 }
 
 func patchRestoreOpsRequestLabels(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRequest *opsv1alpha1.OpsRequest) error {
-	// add labels of clusterRef and type to OpsRequest
-	patch := client.MergeFrom(opsRequest.DeepCopy())
-	if opsRequest.Labels == nil {
-		opsRequest.Labels = make(map[string]string)
+	clusterName := opsRequest.Spec.GetClusterName()
+	opsType := string(opsRequest.Spec.Type)
+	if opsRequest.Labels[constant.AppInstanceLabelKey] == clusterName && opsRequest.Labels[constant.OpsRequestTypeLabelKey] == opsType {
+		return nil
 	}
-	opsRequest.Labels[constant.AppInstanceLabelKey] = opsRequest.Spec.GetClusterName()
-	opsRequest.Labels[constant.OpsRequestTypeLabelKey] = string(opsRequest.Spec.Type)
-	return cli.Patch(reqCtx.Ctx, opsRequest, patch)
+	candidate := opsRequest.DeepCopy()
+	if candidate.Labels == nil {
+		candidate.Labels = make(map[string]string)
+	}
+	candidate.Labels[constant.AppInstanceLabelKey] = clusterName
+	candidate.Labels[constant.OpsRequestTypeLabelKey] = opsType
+	if err := cli.Patch(reqCtx.Ctx, candidate, OpsMergeFrom(opsRequest)); err != nil {
+		return err
+	}
+	*opsRequest = *candidate
+	return nil
 }
 
 func markRestoreClusterWithOps(cluster *appsv1.Cluster, opsRequest *opsv1alpha1.OpsRequest) {

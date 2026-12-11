@@ -306,6 +306,10 @@ type ComponentParameterStatus struct {
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
+	// Validation reports errors in individual parameter names and values.
+	// +optional
+	Validation *ParameterValidationStatus `json:"validation,omitempty"`
+
 	// ConfigurationItemStatus reports updates to each shared Component config.
 	//
 	// +patchMergeKey=name
@@ -324,6 +328,33 @@ type ComponentParameterStatus struct {
 	// +listMapKey=name
 	Instances []InstanceTemplateParameterStatus `json:"instances,omitempty"`
 }
+
+// ParameterValidationStatus describes individual parameter validation errors for a ComponentParameter generation.
+type ParameterValidationStatus struct {
+	// ObservedGeneration identifies the ComponentParameter generation described by these errors.
+	ObservedGeneration int64 `json:"observedGeneration"`
+
+	// Errors lists the rejected parameter names or values for the observed generation.
+	Errors []ParameterValidationError `json:"errors"`
+}
+
+// ParameterValidationError describes a rejected parameter name or value.
+type ParameterValidationError struct {
+	// Parameter is the parameter name, without any array assignment prefix.
+	Parameter string `json:"parameter"`
+
+	// Reason identifies why the input failed validation. UnknownParameter means the parameter is absent
+	// from the schema. InvalidValue means the value violates the parameter's schema.
+	Reason string `json:"reason"`
+
+	// Message describes the rejected input and the validation error.
+	Message string `json:"message"`
+}
+
+const (
+	ParameterValidationReasonUnknownParameter = "UnknownParameter"
+	ParameterValidationReasonInvalidValue     = "InvalidValue"
+)
 
 // InstanceTemplateParameterStatus reports parameter update status for one InstanceTemplate.
 type InstanceTemplateParameterStatus struct {

@@ -21,6 +21,9 @@ package parameters
 
 import (
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 
 	apiext "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 
@@ -30,6 +33,17 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/parameters/openapi"
 )
 
+// ParameterValidationErrors lists assignments rejected by the parameter schema.
+type ParameterValidationErrors []parametersv1alpha1.ParameterValidationError
+
+func (errs ParameterValidationErrors) Error() string {
+	messages := make([]string, 0, len(errs))
+	for _, err := range errs {
+		messages = append(messages, err.Message)
+	}
+	return strings.Join(messages, "; ")
+}
+
 // ValidateComponentParameterAssignments validates parameter assignments when the component
 // has ParametersDefinition JSON schema. Components without schema keep legacy behavior.
 func ValidateComponentParameterAssignments(assignments parametersv1alpha1.ComponentParameters,
@@ -37,11 +51,18 @@ func ValidateComponentParameterAssignments(assignments parametersv1alpha1.Compon
 	if !hasParameterSchema(paramsDefs) {
 		return nil
 	}
-	for key, value := range assignments {
+	var validationErrors ParameterValidationErrors
+	for _, key := range slices.Sorted(maps.Keys(assignments)) {
+		value := assignments[key]
 		field := parameterscore.GetValidFieldName(key)
 		paramSchema, ok := findParameterSchema(paramsDefs, field)
 		if !ok {
-			return fmt.Errorf("parameter %s not found in parameters schema", field)
+			validationErrors = append(validationErrors, parametersv1alpha1.ParameterValidationError{
+				Parameter: field,
+				Reason:    parametersv1alpha1.ParameterValidationReasonUnknownParameter,
+				Message:   fmt.Sprintf("parameter %s not found in parameters schema", field),
+			})
+			continue
 		}
 		if value == nil {
 			continue
@@ -56,12 +77,19 @@ func ValidateComponentParameterAssignments(assignments parametersv1alpha1.Compon
 			converted, err := common.ConvertStringToInterfaceBySchemaType(schema, map[string]string{name: text})
 			return converted[name], err
 		}))
+		if err == nil {
+			err = common.ValidateDataWithSchema(schema, map[string]any{field: typedValue})
+		}
 		if err != nil {
-			return fmt.Errorf("parameter %s value %q is invalid: %w", field, *value, err)
+			validationErrors = append(validationErrors, parametersv1alpha1.ParameterValidationError{
+				Parameter: field,
+				Reason:    parametersv1alpha1.ParameterValidationReasonInvalidValue,
+				Message:   fmt.Sprintf("parameter %s value %q is invalid: %v", field, *value, err),
+			})
 		}
-		if err := common.ValidateDataWithSchema(schema, map[string]any{field: typedValue}); err != nil {
-			return fmt.Errorf("parameter %s value %q is invalid: %w", field, *value, err)
-		}
+	}
+	if len(validationErrors) > 0 {
+		return validationErrors
 	}
 	return nil
 }

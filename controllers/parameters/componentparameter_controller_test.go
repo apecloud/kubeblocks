@@ -28,6 +28,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	. "github.com/onsi/gomega/gstruct"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -187,7 +188,27 @@ var _ = Describe("ComponentParameter Controller", func() {
 			})).Should(Succeed())
 		})
 
-		It("should fail when desired parameters violate ParametersDefinition schema", func() {
+		It("reports initial parameter schema errors", func() {
+			_, _, comp, _, _ := mockReconcileResourceWithInitial(&parametersv1alpha1.ParameterInputs{
+				Assignments: map[string]*string{"max_connections": cfgutil.ToPointer("0")},
+			})
+			cfgKey := client.ObjectKey{
+				Namespace: comp.Namespace,
+				Name:      core.GenerateComponentConfigurationName(clusterName, defaultCompName),
+			}
+			Eventually(testapps.CheckObj(&testCtx, cfgKey, func(g Gomega, cfg *parametersv1alpha1.ComponentParameter) {
+				g.Expect(cfg.Status.ObservedGeneration).Should(Equal(cfg.Generation))
+				g.Expect(cfg.Status.Phase).Should(Equal(parametersv1alpha1.CMergeFailedPhase))
+				g.Expect(cfg.Status.Validation).ShouldNot(BeNil())
+				g.Expect(cfg.Status.Validation.ObservedGeneration).Should(Equal(cfg.Generation))
+				g.Expect(cfg.Status.Validation.Errors).Should(ConsistOf(MatchFields(IgnoreExtras, Fields{
+					"Parameter": Equal("max_connections"),
+					"Reason":    Equal(parametersv1alpha1.ParameterValidationReasonInvalidValue),
+				})))
+			})).Should(Succeed())
+		})
+
+		It("reports all desired parameter schema errors and clears them after correction", func() {
 			_, _, _, _, _ = mockReconcileResource()
 
 			cfgKey := client.ObjectKey{
@@ -198,11 +219,13 @@ var _ = Describe("ComponentParameter Controller", func() {
 				g.Expect(cfg.Status.Phase).Should(BeEquivalentTo(parametersv1alpha1.CFinishedPhase))
 			})).Should(Succeed())
 
-			By("write an invalid desired parameter directly to ComponentParameter")
+			By("setting both an unknown parameter and a value outside the schema")
 			Eventually(testapps.GetAndChangeObj(&testCtx, cfgKey, func(cfg *parametersv1alpha1.ComponentParameter) {
 				cfg.Spec.Desired = &parametersv1alpha1.ParameterInputs{
 					Assignments: map[string]*string{
+						"gtid_mod":        cfgutil.ToPointer("0"),
 						"max_connections": cfgutil.ToPointer("0"),
+						"general_log":     cfgutil.ToPointer("1"),
 					},
 				}
 			})).Should(Succeed())
@@ -211,8 +234,28 @@ var _ = Describe("ComponentParameter Controller", func() {
 			Eventually(testapps.CheckObj(&testCtx, cfgKey, func(g Gomega, cfg *parametersv1alpha1.ComponentParameter) {
 				g.Expect(cfg.Status.ObservedGeneration).Should(Equal(cfg.Generation))
 				g.Expect(cfg.Status.Phase).Should(BeEquivalentTo(parametersv1alpha1.CMergeFailedPhase))
-				g.Expect(cfg.Status.Message).Should(ContainSubstring("max_connections"))
-				g.Expect(cfg.Status.Message).Should(ContainSubstring("invalid"))
+				g.Expect(cfg.Status.Message).Should(And(ContainSubstring("gtid_mod"), ContainSubstring("max_connections")))
+				g.Expect(cfg.Status.Validation).ShouldNot(BeNil())
+				g.Expect(cfg.Status.Validation.ObservedGeneration).Should(Equal(cfg.Generation))
+				g.Expect(cfg.Status.Validation.Errors).Should(ConsistOf(
+					MatchFields(IgnoreExtras, Fields{
+						"Parameter": Equal("gtid_mod"),
+						"Reason":    Equal(parametersv1alpha1.ParameterValidationReasonUnknownParameter),
+					}),
+					MatchFields(IgnoreExtras, Fields{
+						"Parameter": Equal("max_connections"),
+						"Reason":    Equal(parametersv1alpha1.ParameterValidationReasonInvalidValue),
+					}),
+				))
+			})).Should(Succeed())
+			By("clearing the rejected override")
+			Eventually(testapps.GetAndChangeObj(&testCtx, cfgKey, func(cfg *parametersv1alpha1.ComponentParameter) {
+				cfg.Spec.Desired = nil
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, cfgKey, func(g Gomega, cfg *parametersv1alpha1.ComponentParameter) {
+				g.Expect(cfg.Status.ObservedGeneration).Should(Equal(cfg.Generation))
+				g.Expect(cfg.Status.Phase).Should(Equal(parametersv1alpha1.CFinishedPhase))
+				g.Expect(cfg.Status.Validation).Should(BeNil())
 			})).Should(Succeed())
 		})
 
@@ -873,6 +916,7 @@ func TestComponentParameterReconcileRetriesMissingService(t *testing.T) {
 	paramsDef := testparameters.NewParametersDefinitionFactory(paramsDefName).
 		SetComponentDefinition(compDef.Name).
 		SetTemplateName(configSpecName).
+		Schema(mockSchemaData()).
 		GetObject()
 	paramsDef.Status.Phase = parametersv1alpha1.PDAvailablePhase
 	serviceRef := appsv1.ServiceRef{
@@ -900,7 +944,13 @@ func TestComponentParameterReconcileRetriesMissingService(t *testing.T) {
 			UID:        "parameter-uid",
 			Generation: 1,
 		},
-		Spec: parametersv1alpha1.ComponentParameterSpec{ClusterName: clusterName, ComponentName: defaultCompName},
+		Spec: parametersv1alpha1.ComponentParameterSpec{
+			ClusterName:   clusterName,
+			ComponentName: defaultCompName,
+			Desired: &parametersv1alpha1.ParameterInputs{
+				Assignments: map[string]*string{"unknown_parameter": cfgutil.ToPointer("1")},
+			},
+		},
 	}
 	reconciler := newComponentParameterRetryReconciler(t, template, compDef, paramsDef, cluster, comp, compParam)
 	ctx := context.Background()
@@ -914,9 +964,32 @@ func TestComponentParameterReconcileRetriesMissingService(t *testing.T) {
 	if len(compParam.Spec.ConfigItemDetails) != 1 {
 		t.Fatalf("expected initialized config item, got %#v", compParam.Spec.ConfigItemDetails)
 	}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("validate desired parameters: %v", err)
+	}
+	if err := reconciler.Get(ctx, req.NamespacedName, compParam); err != nil {
+		t.Fatal(err)
+	}
+	observedGeneration := compParam.Status.ObservedGeneration
+	if validation := compParam.Status.Validation; validation == nil || validation.ObservedGeneration != observedGeneration {
+		t.Fatalf("expected schema errors for generation %d, got %#v", observedGeneration, validation)
+	}
+
+	compParam.Spec.Desired = nil
+	compParam.Generation++
+	if err := reconciler.Update(ctx, compParam); err != nil {
+		t.Fatal(err)
+	}
 	_, err := reconciler.Reconcile(ctx, req)
 	if !apierrors.IsNotFound(err) {
 		t.Errorf("expected missing referenced Service to return a retryable NotFound error, got %v", err)
+	}
+	if err := reconciler.Get(ctx, req.NamespacedName, compParam); err != nil {
+		t.Fatal(err)
+	}
+	if status := compParam.Status; status.ObservedGeneration != observedGeneration ||
+		status.Validation == nil || status.Validation.ObservedGeneration != observedGeneration {
+		t.Fatalf("expected schema errors to remain with the previous observed generation, got %#v", status)
 	}
 	configKey := client.ObjectKey{Namespace: namespace, Name: core.GetComponentCfgName(clusterName, defaultCompName, configSpecName)}
 	if err := reconciler.Get(ctx, configKey, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
@@ -931,6 +1004,12 @@ func TestComponentParameterReconcileRetriesMissingService(t *testing.T) {
 	}
 	if _, err := reconciler.Reconcile(ctx, req); err != nil {
 		t.Fatalf("retry after referenced Service creation: %v", err)
+	}
+	if err := reconciler.Get(ctx, req.NamespacedName, compParam); err != nil {
+		t.Fatal(err)
+	}
+	if status := compParam.Status; status.ObservedGeneration != compParam.Generation || status.Validation != nil {
+		t.Fatalf("expected published generation %d with cleared diagnostics, got %#v", compParam.Generation, status)
 	}
 	rendered := &corev1.ConfigMap{}
 	if err := reconciler.Get(ctx, configKey, rendered); err != nil {

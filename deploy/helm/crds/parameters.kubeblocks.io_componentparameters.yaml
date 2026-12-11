@@ -1308,15 +1308,15 @@ spec:
                 - name
                 x-kubernetes-list-type: map
               desiredValidation:
-                description: DesiredValidation reports parameters in spec.desired
-                  that fail schema validation.
+                description: DesiredValidation reports errors from validating individual
+                  parameter names and values in spec.desired.
                 properties:
                   errors:
-                    description: Errors lists all desired parameter schema errors
+                    description: Errors lists the rejected parameter names or values
                       for the observed generation.
                     items:
-                      description: DesiredParameterValidationError identifies a desired
-                        parameter that failed schema validation.
+                      description: DesiredParameterValidationError describes a rejected
+                        parameter name or value.
                       properties:
                         message:
                           description: Message describes the rejected input and the

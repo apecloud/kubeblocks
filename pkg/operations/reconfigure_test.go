@@ -435,14 +435,36 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 		Status: parametersv1alpha1.ComponentParameterStatus{
 			ObservedGeneration: 11,
 			Phase:              parametersv1alpha1.CMergeFailedPhase,
-			DesiredValidation: &parametersv1alpha1.DesiredParameterValidationStatus{
+			ParameterValidation: &parametersv1alpha1.ParameterValidationStatus{
 				ObservedGeneration: 11,
-				Errors: []parametersv1alpha1.DesiredParameterValidationError{{
+				Errors: []parametersv1alpha1.ParameterValidationError{{
 					Parameter: "max_connections", Reason: parametersv1alpha1.ParameterValidationReasonInvalidValue, Message: "max_connections is invalid: " + strings.Repeat("\u754c", 15000),
 				}},
 			},
 		},
 	}
+	t.Run("a reset stays applied when validation rejects the same key", func(t *testing.T) {
+		reset := ops.DeepCopy()
+		reset.Spec.Reconfigures[0].Parameters = []opsv1alpha1.ParameterPair{{Key: "max_connections"}}
+		afterReset := cp.DeepCopy()
+		afterReset.Spec.Initial = &parametersv1alpha1.ParameterInputs{
+			Assignments: map[string]*string{"max_connections": ptr.To("0")},
+		}
+		delete(afterReset.Spec.Desired.Assignments, "max_connections")
+		cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(reset, afterReset).WithStatusSubresource(reset, afterReset).Build()
+		resource := &OpsResource{OpsRequest: reset, Cluster: cluster}
+		phase, _, err := (&reconfigureAction{}).ReconcileAction(intctrlutil.RequestCtx{Ctx: ctx}, cli, resource)
+		if phase != opsv1alpha1.OpsFailedPhase || err == nil || !strings.Contains(err.Error(), "max_connections is invalid") {
+			t.Fatalf("phase = %q, error = %v", phase, err)
+		}
+		if err := cli.Get(ctx, client.ObjectKeyFromObject(afterReset), afterReset); err != nil {
+			t.Fatal(err)
+		}
+		if _, restored := afterReset.Spec.Desired.Assignments["max_connections"]; restored {
+			t.Fatal("the reset override was restored")
+		}
+	})
+
 	var wroteConcurrently bool
 	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ops, cp).WithStatusSubresource(ops, cp).
 		WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
@@ -580,9 +602,10 @@ func TestReconfigureDoesNotSubmitBeforeObservingCurrentParameterValidation(t *te
 	}
 	cp.Status.ObservedGeneration = cp.Generation
 	cp.Status.Phase = parametersv1alpha1.CMergeFailedPhase
-	cp.Status.DesiredValidation = &parametersv1alpha1.DesiredParameterValidationStatus{
+	cp.Status.Message = "max_connections is invalid"
+	cp.Status.ParameterValidation = &parametersv1alpha1.ParameterValidationStatus{
 		ObservedGeneration: cp.Generation,
-		Errors: []parametersv1alpha1.DesiredParameterValidationError{{
+		Errors: []parametersv1alpha1.ParameterValidationError{{
 			Parameter: "max_connections", Reason: parametersv1alpha1.ParameterValidationReasonInvalidValue, Message: "max_connections is invalid",
 		}},
 	}
@@ -602,6 +625,53 @@ func TestReconfigureDoesNotSubmitBeforeObservingCurrentParameterValidation(t *te
 	}
 	if !reflect.DeepEqual(cp.Spec.Desired, before) {
 		t.Fatalf("blocked submission changed desired: got %#v, want %#v", cp.Spec.Desired, before)
+	}
+
+	cp.Status.ParameterValidation = nil
+	if err := cli.Status().Update(ctx, cp); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name  string
+		value *string
+	}{
+		{name: "block-set-on-merge-failure", value: ptr.To("600")},
+		{name: "allow-reset-on-merge-failure"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := &opsv1alpha1.OpsRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: test.name, Namespace: cluster.Namespace},
+				Spec: opsv1alpha1.OpsRequestSpec{ClusterName: cluster.Name, Type: opsv1alpha1.ReconfiguringType, SpecificOpsRequest: opsv1alpha1.SpecificOpsRequest{
+					Reconfigures: []opsv1alpha1.Reconfigure{{
+						ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "mysql"},
+						Parameters:   []opsv1alpha1.ParameterPair{{Key: "max_connections", Value: test.value}},
+					}},
+				}},
+			}
+			if err := cli.Create(ctx, request); err != nil {
+				t.Fatal(err)
+			}
+			resource := &OpsResource{OpsRequest: request, Cluster: cluster}
+			if err := action.Action(reqCtx, cli, resource); err != nil {
+				t.Fatal(err)
+			}
+			if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
+				t.Fatal(err)
+			}
+			if test.value == nil {
+				if desired := cp.Spec.Desired; desired != nil && (len(desired.Assignments) != 0 || len(desired.Updates) != 0) {
+					t.Fatalf("reset retained desired overrides: %#v", desired)
+				}
+				return
+			}
+			phase, _, err := action.ReconcileAction(reqCtx, cli, resource)
+			if phase != opsv1alpha1.OpsAbortedPhase || err == nil || !strings.Contains(err.Error(), cp.Status.Message) {
+				t.Fatalf("phase = %q, error = %v", phase, err)
+			}
+			if !reflect.DeepEqual(cp.Spec.Desired, before) {
+				t.Fatalf("blocked submission changed desired: got %#v, want %#v", cp.Spec.Desired, before)
+			}
+		})
 	}
 }
 
@@ -757,9 +827,9 @@ func testReconfigureStopsNewSubmissionsAfterTargetRemoval(t *testing.T, removeSh
 		t.Fatalf("expected the first target to have been submitted: %#v", applied.Spec.Desired)
 	}
 	applied.Status.Phase = parametersv1alpha1.CMergeFailedPhase
-	applied.Status.DesiredValidation = &parametersv1alpha1.DesiredParameterValidationStatus{
+	applied.Status.ParameterValidation = &parametersv1alpha1.ParameterValidationStatus{
 		ObservedGeneration: applied.Generation,
-		Errors: []parametersv1alpha1.DesiredParameterValidationError{{
+		Errors: []parametersv1alpha1.ParameterValidationError{{
 			Parameter: "max_connections", Reason: parametersv1alpha1.ParameterValidationReasonInvalidValue, Message: "max_connections is invalid",
 		}},
 	}

@@ -733,8 +733,8 @@ var _ = Describe("ComponentParameter Controller", func() {
 			})
 			Eventually(testapps.CheckObj(&testCtx, parameterKey(defaultCompName), func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
 				g.Expect(cp.Status.ObservedGeneration).To(Equal(cp.Generation))
-				g.Expect(cp.Status.DesiredValidation).NotTo(BeNil())
-				g.Expect(cp.Status.DesiredValidation.Errors).To(ContainElement(HaveField("Parameter", "max_connectionz")))
+				g.Expect(cp.Status.ParameterValidation).NotTo(BeNil())
+				g.Expect(cp.Status.ParameterValidation.Errors).To(ContainElement(HaveField("Parameter", "max_connectionz")))
 			})).Should(Succeed())
 			interruptedResult := advance(interrupted, opsv1alpha1.OpsAbortedPhase).Status.Components[defaultCompName]
 			Expect(interruptedResult.Reason).To(Equal("ParameterGenerationUnconfirmed"))
@@ -766,7 +766,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 			advance(reset("clear-remaining-rejected-override", "max_connectionzz"), opsv1alpha1.OpsSucceedPhase)
 			Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
 			Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("max_connectionzz"))
-			Expect(cp.Status.DesiredValidation).To(BeNil())
+			Expect(cp.Status.ParameterValidation).To(BeNil())
 			Expect(waitConfig(defaultCompName, "general_log=1")).To(Equal(nextHash))
 
 			By("retrying a submission after only an unrelated override changed")
@@ -804,7 +804,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 			advance(removed, opsv1alpha1.OpsRunningPhase)
 			Eventually(testapps.CheckObj(&testCtx, parameterKey(defaultCompName), func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
 				g.Expect(cp.Status.ObservedGeneration).To(Equal(cp.Generation))
-				g.Expect(cp.Status.DesiredValidation).NotTo(BeNil())
+				g.Expect(cp.Status.ParameterValidation).NotTo(BeNil())
 			})).Should(Succeed())
 			Expect(testapps.GetAndChangeObj(&testCtx, client.ObjectKeyFromObject(cluster), func(cluster *appsv1.Cluster) {
 				cluster.Spec.Shardings = nil
@@ -829,8 +829,8 @@ var _ = Describe("ComponentParameter Controller", func() {
 			Eventually(testapps.CheckObj(&testCtx, cpKey, func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
 				g.Expect(cp.Status.ObservedGeneration).To(Equal(cp.Generation))
 				g.Expect(cp.Status.Phase).To(Equal(parametersv1alpha1.CMergeFailedPhase))
-				g.Expect(cp.Status.DesiredValidation).NotTo(BeNil())
-				g.Expect(cp.Status.DesiredValidation.Errors).To(ConsistOf(HaveField("Parameter", "max_connections")))
+				g.Expect(cp.Status.ParameterValidation).NotTo(BeNil())
+				g.Expect(cp.Status.ParameterValidation.Errors).To(ConsistOf(HaveField("Parameter", "max_connections")))
 			})).Should(Succeed())
 
 			queuedReset := reset("reset-queued-behind-blocked-request", "max_connections")
@@ -865,7 +865,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 			Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
 			Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", cfgutil.ToPointer("1")))
 			Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("max_connections"))
-			Expect(cp.Status.DesiredValidation).To(BeNil())
+			Expect(cp.Status.ParameterValidation).To(BeNil())
 		})
 
 		It("should let explicit desired remove override assignments", func() {

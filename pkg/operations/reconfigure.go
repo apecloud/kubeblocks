@@ -362,12 +362,15 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 		return saveParameterResult(ctx, cli, ops, name, 0, parameterConflict,
 			fmt.Sprintf("could not confirm parameter submission for component %s after its configuration changed", name))
 	}
-	validation := cp.Status.DesiredValidation
-	// A reset-only request can clear an invalid override without writing a new value.
-	clearsInvalidOverride := len(target.assignments) == 0 && len(parameterValidationMessages(validation, keys)) > 0
-	if failures := parameterValidationMessages(validation, nil); len(failures) > 0 && !clearsInvalidOverride {
-		return saveParameterResult(ctx, cli, ops, name, 0, parameterConflict,
-			fmt.Sprintf("cannot submit parameters for component %s: %s", name, strings.Join(failures, "; ")))
+	validation := cp.Status.ParameterValidation
+	// A reset can clear a rejected override or recover from merged-configuration validation.
+	canReset := len(target.assignments) == 0 && (validation == nil || len(parameterValidationMessages(validation, keys)) > 0)
+	if cp.Status.Phase == parametersv1alpha1.CMergeFailedPhase && !canReset {
+		message := fmt.Sprintf("cannot submit parameters for component %s while parameter configuration is in %s", name, cp.Status.Phase)
+		if cp.Status.Message != "" {
+			message += ": " + cp.Status.Message
+		}
+		return saveParameterResult(ctx, cli, ops, name, 0, parameterConflict, message)
 	}
 	if snapshot == nil {
 		snapshot = &opsv1alpha1.LastParameterOverrides{Generation: cp.Generation}
@@ -559,8 +562,8 @@ func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Clie
 	if cp.Generation != cp.Status.ObservedGeneration {
 		return opsv1alpha1.OpsRunningPhase, "", nil
 	}
-	validation := cp.Status.DesiredValidation
-	if validation != nil && validation.ObservedGeneration >= result.ParameterGeneration &&
+	validation := cp.Status.ParameterValidation
+	if len(target.assignments) > 0 && validation != nil && validation.ObservedGeneration >= result.ParameterGeneration &&
 		validation.ObservedGeneration <= cp.Status.ObservedGeneration {
 		if failures := parameterValidationMessages(validation, owned); len(failures) > 0 {
 			if failureMessage == "" {
@@ -604,7 +607,7 @@ func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Clie
 	}
 }
 
-func parameterValidationMessages(validation *parametersv1alpha1.DesiredParameterValidationStatus, keys map[string]bool) []string {
+func parameterValidationMessages(validation *parametersv1alpha1.ParameterValidationStatus, keys map[string]bool) []string {
 	if validation == nil {
 		return nil
 	}

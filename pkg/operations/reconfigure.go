@@ -114,40 +114,48 @@ func (r *reconfigureAction) submitTargets(reqCtx intctrlutil.RequestCtx, cli cli
 		return stopSubmissionsAfterTargetRemoval(reqCtx.Ctx, cli, resource, missing)
 	}
 
+	pending, err := r.prepareSubmissions(reqCtx.Ctx, cli, resource, targets)
+	if err != nil {
+		// Continue rollback on submitted targets while waiting for the remaining targets.
+		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeNeedWaiting) && len(ops.Status.LastConfiguration.Components) > 0 {
+			if _, _, reconcileErr := r.reconcileTargets(reqCtx, cli, resource); reconcileErr != nil {
+				return reconcileErr
+			}
+		}
+		return err
+	}
+	for _, name := range slices.Sorted(maps.Keys(pending)) {
+		if err := r.submitTarget(reqCtx.Ctx, cli, ops, name, targets[name], pending[name]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *reconfigureAction) prepareSubmissions(ctx context.Context, cli client.Client, resource *OpsResource,
+	targets map[string]reconfigureTarget) (map[string]*parametersv1alpha1.ComponentParameter, error) {
+	status := &resource.OpsRequest.Status
 	pending := make(map[string]*parametersv1alpha1.ComponentParameter)
-	names := slices.Sorted(maps.Keys(targets))
-	for _, name := range names {
-		previous := ops.Status.LastConfiguration.Components[name].Parameters
-		if hasSubmissionResult(ops.Status.Components[name]) {
+	for _, name := range slices.Sorted(maps.Keys(targets)) {
+		if hasSubmissionResult(status.Components[name]) {
 			continue
 		}
-		cp, err := r.getRunningComponentParameter(reqCtx.Ctx, cli, resource.Cluster.Namespace, resource.Cluster.Name, name)
+		previous := status.LastConfiguration.Components[name].Parameters
+		cp, err := r.getRunningComponentParameter(ctx, cli, resource.Cluster.Namespace, resource.Cluster.Name, name)
 		if apierrors.IsNotFound(err) && previous != nil {
 			pending[name] = nil
 			continue
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if cp.Generation != cp.Status.ObservedGeneration && matchesSavedParameters(cp.Spec.Desired, previous, targets[name].keys()) {
-			if len(ops.Status.LastConfiguration.Components) > 0 {
-				if _, _, err := r.reconcileTargets(reqCtx, cli, resource); err != nil {
-					return err
-				}
-			}
-			return intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting,
+		if cp.Generation != cp.Status.ObservedGeneration && targets[name].matchesPrevious(cp.Spec.Desired, previous) {
+			return nil, intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting,
 				"waiting for parameter validation on component %s before submitting changes", name)
 		}
 		pending[name] = cp
 	}
-	for _, name := range names {
-		if cp, found := pending[name]; found {
-			if err := r.submitTarget(reqCtx.Ctx, cli, resource, name, targets[name], cp); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return pending, nil
 }
 
 func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli client.Client, resource *OpsResource) (opsv1alpha1.OpsPhase, string, error) {
@@ -215,18 +223,18 @@ const (
 	targetSucceeded reconfigureTargetState = "Succeeded"
 )
 
-func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client, resource *OpsResource, name string, target reconfigureTarget, cp *parametersv1alpha1.ComponentParameter) error {
-	ops := resource.OpsRequest
+func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest,
+	name string, target reconfigureTarget, cp *parametersv1alpha1.ComponentParameter) error {
 	snapshot := ops.Status.LastConfiguration.Components[name].Parameters
 	if cp == nil {
 		return saveParameterResult(ctx, cli, ops, name, parameterConflict,
 			fmt.Sprintf("component %s parameter configuration disappeared during submission", name))
 	}
 	keys := target.keys()
-	if !matchesSavedParameters(cp.Spec.Desired, snapshot, keys) {
-		previous := savedParameterInputs(snapshot)
-		expected := target.applyTo(previous)
-		if len(matchingParameterChanges(cp.Spec.Desired, expected, previous, keys)) > 0 {
+	current := selectParameterOverrides(cp.Spec.Desired, keys)
+	if snapshot != nil && !reflect.DeepEqual(current, snapshot) {
+		expected := selectParameterOverrides(target.applyTo(nil), keys)
+		if matching, _ := matchingParameterChanges(current, expected, snapshot, keys); len(matching) > 0 {
 			return saveParameterResult(ctx, cli, ops, name, parameterSubmissionUnconfirmed,
 				"Could not confirm whether this request submitted the parameter changes.")
 		}
@@ -243,15 +251,8 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 		}
 		return saveParameterResult(ctx, cli, ops, name, parameterConflict, message)
 	}
-	if snapshot == nil {
-		snapshot = &opsv1alpha1.LastParameters{}
-		if previous := selectParameterOverrides(cp.Spec.Desired, keys); previous != nil {
-			snapshot.Assignments = previous.Assignments
-			snapshot.Updates = previous.Updates
-		}
-	}
 	// Check the request's resource version before resuming a prepared submission.
-	if err := saveLastParameters(ctx, cli, ops, name, snapshot); err != nil {
+	if err := saveLastParameters(ctx, cli, ops, name, current); err != nil {
 		return err
 	}
 
@@ -267,7 +268,8 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 	return saveParameterResult(ctx, cli, ops, name, parametersSubmitted, "")
 }
 
-func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Client, resource *OpsResource, name string, target reconfigureTarget) (reconfigureTargetState, string, error) {
+func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Client, resource *OpsResource,
+	name string, target reconfigureTarget) (reconfigureTargetState, string, error) {
 	ops := resource.OpsRequest
 	result := ops.Status.Components[name]
 	if result.Reason == parameterConflict || result.Reason == parameterSubmissionUnconfirmed {
@@ -276,11 +278,6 @@ func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Clie
 	snapshot := ops.Status.LastConfiguration.Components[name].Parameters
 	if snapshot == nil || !hasSubmissionResult(result) {
 		return targetWaiting, "", nil
-	}
-	before := savedParameterInputs(snapshot)
-	failureMessage := ""
-	if result.Reason == parameterValidationFailed {
-		failureMessage = result.Message
 	}
 	cp, err := r.getRunningComponentParameter(ctx, cli, resource.Cluster.Namespace, resource.Cluster.Name, name)
 	if apierrors.IsNotFound(err) {
@@ -291,11 +288,11 @@ func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Clie
 	}
 	keys := target.keys()
 	current := selectParameterOverrides(cp.Spec.Desired, keys)
-	expected := selectParameterOverrides(target.applyTo(before), keys)
-	owned := matchingParameterChanges(current, expected, before, keys)
-	if failureMessage != "" && len(owned) == 0 {
-		if len(matchingParameterChanges(current, before, expected, keys)) > 0 {
-			return targetFailed, failureMessage, nil
+	expected := selectParameterOverrides(target.applyTo(nil), keys)
+	owned, restored := matchingParameterChanges(current, expected, snapshot, keys)
+	if result.Reason == parameterValidationFailed && len(owned) == 0 {
+		if restored {
+			return targetFailed, result.Message, nil
 		}
 		return targetAborted, fmt.Sprintf("parameter values submitted for component %s were overwritten before recovery", name), nil
 	}
@@ -303,40 +300,56 @@ func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Clie
 		return targetWaiting, "", nil
 	}
 	if failures := target.submittedParameterErrors(cp, owned); len(failures) > 0 {
-		if failureMessage == "" {
-			failureMessage = strings.Join(failures, "; ")
-			if err := saveParameterResult(ctx, cli, ops, name, parameterValidationFailed, failureMessage); err != nil {
-				return "", "", err
-			}
-		}
-		if err := restoreParameterValues(ctx, cli, cp, before, owned); err != nil {
-			return "", "", err
-		}
-		return targetFailed, failureMessage, nil
+		return rollbackRejectedParameters(ctx, cli, ops, name, cp, owned, failures)
 	}
 	if !reflect.DeepEqual(current, expected) {
 		return targetAborted, fmt.Sprintf("parameter values submitted for component %s were overwritten", name), nil
 	}
-	if validation := cp.Status.Validation; validation != nil {
-		if failures := parameterValidationMessages(validation, keys); len(failures) > 0 && reflect.DeepEqual(current, before) {
-			return targetFailed, strings.Join(failures, "; "), nil
+	state, message := target.parameterResult(&cp.Status, result, keys, !reflect.DeepEqual(current, snapshot))
+	return state, message, nil
+}
+
+func rollbackRejectedParameters(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest, name string,
+	cp *parametersv1alpha1.ComponentParameter, owned map[string]bool, failures []string) (reconfigureTargetState, string, error) {
+	result := ops.Status.Components[name]
+	message := result.Message
+	if result.Reason != parameterValidationFailed {
+		message = strings.Join(failures, "; ")
+		if err := saveParameterResult(ctx, cli, ops, name, parameterValidationFailed, message); err != nil {
+			return "", "", err
+		}
+	}
+	before := ops.Status.LastConfiguration.Components[name].Parameters
+	if err := restoreParameterValues(ctx, cli, cp, before, owned); err != nil {
+		return "", "", err
+	}
+	return targetFailed, message, nil
+}
+
+func (t reconfigureTarget) parameterResult(status *parametersv1alpha1.ComponentParameterStatus,
+	result opsv1alpha1.OpsRequestComponentStatus, keys map[string]bool, changed bool) (reconfigureTargetState, string) {
+	if validation := status.Validation; validation != nil {
+		if !changed {
+			if failures := parameterValidationMessages(validation, keys); len(failures) > 0 {
+				return targetFailed, strings.Join(failures, "; ")
+			}
 		}
 		message := strings.Join(parameterValidationMessages(validation, nil), "; ")
-		if len(target.assignments) == 0 && len(owned) > 0 {
-			return targetFailed, message, nil
+		if len(t.assignments) == 0 && changed {
+			return targetFailed, message
 		}
-		return targetBlocked, message, nil
+		return targetBlocked, message
 	}
-	if failureMessage != "" {
-		return targetFailed, failureMessage, nil
+	if result.Reason == parameterValidationFailed {
+		return targetFailed, result.Message
 	}
-	switch cp.Status.Phase {
+	switch status.Phase {
 	case parametersv1alpha1.CFinishedPhase:
-		return targetSucceeded, "", nil
+		return targetSucceeded, ""
 	case parametersv1alpha1.CMergeFailedPhase, parametersv1alpha1.CFailedAndPausePhase:
-		return targetFailed, cp.Status.Message, nil
+		return targetFailed, status.Message
 	default:
-		return targetWaiting, "", nil
+		return targetWaiting, ""
 	}
 }
 
@@ -541,18 +554,8 @@ func hasSubmissionResult(status opsv1alpha1.OpsRequestComponentStatus) bool {
 	}
 }
 
-func savedParameterInputs(snapshot *opsv1alpha1.LastParameters) *parametersv1alpha1.ParameterInputs {
-	if snapshot == nil || (len(snapshot.Assignments) == 0 && len(snapshot.Updates) == 0) {
-		return nil
-	}
-	return &parametersv1alpha1.ParameterInputs{Assignments: snapshot.Assignments, Updates: snapshot.Updates}
-}
-
-func matchesSavedParameters(desired *parametersv1alpha1.ParameterInputs, snapshot *opsv1alpha1.LastParameters, keys map[string]bool) bool {
-	if snapshot == nil {
-		return true // There is no prepared submission to compare.
-	}
-	return reflect.DeepEqual(selectParameterOverrides(desired, keys), savedParameterInputs(snapshot))
+func (t reconfigureTarget) matchesPrevious(desired *parametersv1alpha1.ParameterInputs, previous *opsv1alpha1.LastParameters) bool {
+	return previous == nil || reflect.DeepEqual(selectParameterOverrides(desired, t.keys()), previous)
 }
 
 func saveLastParameters(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest, name string, previous *opsv1alpha1.LastParameters) error {
@@ -654,24 +657,51 @@ func (t reconfigureTarget) keys() map[string]bool {
 	return keys
 }
 
-func matchingParameterChanges(current, submitted, previous *parametersv1alpha1.ParameterInputs, keys map[string]bool) map[string]bool {
+// matchingParameterChanges returns changes still present and whether any have been restored.
+func matchingParameterChanges(current, submitted, previous *opsv1alpha1.LastParameters, keys map[string]bool) (map[string]bool, bool) {
+	actual := parametersByKey(current)
+	expected := parametersByKey(submitted)
+	before := parametersByKey(previous)
 	matching := make(map[string]bool)
+	restored := false
 	for key := range keys {
-		parameter := map[string]bool{key: true}
-		expected := selectParameterOverrides(submitted, parameter)
-		if reflect.DeepEqual(selectParameterOverrides(current, parameter), expected) &&
-			!reflect.DeepEqual(selectParameterOverrides(previous, parameter), expected) {
+		if reflect.DeepEqual(expected[key], before[key]) {
+			continue
+		}
+		if reflect.DeepEqual(actual[key], expected[key]) {
 			matching[key] = true
+		} else if reflect.DeepEqual(actual[key], before[key]) {
+			restored = true
 		}
 	}
-	return matching
+	return matching, restored
 }
 
-func selectParameterOverrides(inputs *parametersv1alpha1.ParameterInputs, keys map[string]bool) *parametersv1alpha1.ParameterInputs {
-	if inputs == nil {
-		return nil
+func parametersByKey(inputs *opsv1alpha1.LastParameters) map[string]opsv1alpha1.LastParameters {
+	grouped := make(map[string]opsv1alpha1.LastParameters)
+	for key, value := range inputs.Assignments {
+		field := parameterscore.GetValidFieldName(key)
+		entry := grouped[field]
+		if entry.Assignments == nil {
+			entry.Assignments = make(map[string]*string)
+		}
+		entry.Assignments[key] = value
+		grouped[field] = entry
 	}
-	selected := &parametersv1alpha1.ParameterInputs{}
+	for _, update := range inputs.Updates {
+		field := parameterscore.GetValidFieldName(update.Key)
+		entry := grouped[field]
+		entry.Updates = append(entry.Updates, update)
+		grouped[field] = entry
+	}
+	return grouped
+}
+
+func selectParameterOverrides(inputs *parametersv1alpha1.ParameterInputs, keys map[string]bool) *opsv1alpha1.LastParameters {
+	selected := &opsv1alpha1.LastParameters{}
+	if inputs == nil {
+		return selected
+	}
 	for key, value := range inputs.Assignments {
 		if keys[parameterscore.GetValidFieldName(key)] {
 			if selected.Assignments == nil {
@@ -685,23 +715,26 @@ func selectParameterOverrides(inputs *parametersv1alpha1.ParameterInputs, keys m
 			selected.Updates = append(selected.Updates, update)
 		}
 	}
-	if len(selected.Assignments) == 0 && len(selected.Updates) == 0 {
-		return nil
-	}
-	return selected.DeepCopy()
+	return selected
 }
 
-func restoreParameterValues(ctx context.Context, cli client.Client, cp *parametersv1alpha1.ComponentParameter, previous *parametersv1alpha1.ParameterInputs, keys map[string]bool) error {
+func restoreParameterValues(ctx context.Context, cli client.Client, cp *parametersv1alpha1.ComponentParameter,
+	previous *opsv1alpha1.LastParameters, keys map[string]bool) error {
 	restored := parameters.MergeManagedParameterInputs(cp.Spec.Desired, nil, slices.Collect(maps.Keys(keys))...)
-	if saved := selectParameterOverrides(previous, keys); saved != nil {
-		if len(saved.Assignments) > 0 && restored.Assignments == nil {
-			restored.Assignments = make(map[string]*string)
-		}
-		maps.Copy(restored.Assignments, saved.Assignments)
-		restored.Updates = append(restored.Updates, saved.Updates...)
+	saved := selectParameterOverrides(&parametersv1alpha1.ParameterInputs{
+		Assignments: previous.Assignments,
+		Updates:     previous.Updates,
+	}, keys)
+	if restored == nil {
+		restored = &parametersv1alpha1.ParameterInputs{}
 	}
-	if restored == nil || (len(restored.Assignments) == 0 && len(restored.Updates) == 0 &&
-		len(restored.Templates) == 0 && len(restored.UnmanagedUpdates) == 0) {
+	if len(saved.Assignments) > 0 && restored.Assignments == nil {
+		restored.Assignments = make(map[string]*string)
+	}
+	maps.Copy(restored.Assignments, saved.Assignments)
+	restored.Updates = append(restored.Updates, saved.Updates...)
+	if len(restored.Assignments) == 0 && len(restored.Updates) == 0 &&
+		len(restored.Templates) == 0 && len(restored.UnmanagedUpdates) == 0 {
 		restored = nil
 	}
 	return patchReconfigureDesired(ctx, cli, cp, restored)

@@ -1170,6 +1170,22 @@ type LastComponentConfiguration struct {
 	// Records the name of the ComponentDefinition prior to any changes.
 	// +optional
 	ComponentDefinitionName string `json:"componentDefinitionName,omitempty"`
+
+	// Parameters records the previous assignments and updates for the parameters targeted by the request.
+	// An empty object means none of the targeted parameters had an assignment or update.
+	// +optional
+	Parameters *LastParameters `json:"parameters,omitempty"`
+}
+
+// LastParameters records previous parameter settings.
+type LastParameters struct {
+	// Assignments contains the explicitly assigned values.
+	// +optional
+	Assignments map[string]*string `json:"assignments,omitempty"`
+
+	// Updates records Set and Remove entries in their original order.
+	// +optional
+	Updates []parametersv1alpha1.ParameterUpdate `json:"updates,omitempty"`
 }
 
 // LastInstanceConfiguration records an instance before an operation.

@@ -20,6 +20,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package component
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -500,6 +501,7 @@ func synthesizeFileTemplate(comp *appsv1.Component, tpl appsv1.ComponentFileTemp
 		if !ptr.Deref(stpl.ExternalManaged, false) {
 			stpl.ExternalManaged = utpl.ExternalManaged
 		}
+
 		if ptr.Deref(stpl.ExternalManaged, false) {
 			if utpl.ConfigMap == nil {
 				// reset the template and wait the external system to provision it.
@@ -511,8 +513,9 @@ func synthesizeFileTemplate(comp *appsv1.Component, tpl appsv1.ComponentFileTemp
 	}
 
 	stpl := SynthesizedFileTemplate{
-		ComponentFileTemplate: tpl,
-		Config:                config,
+		ComponentFileTemplate:   tpl,
+		Config:                  config,
+		externalManagedRequired: ptr.Deref(tpl.ExternalManaged, false),
 	}
 	if config {
 		i := slices.IndexFunc(comp.Spec.Configs, func(c appsv1.ClusterComponentConfig) bool {
@@ -524,6 +527,14 @@ func synthesizeFileTemplate(comp *appsv1.Component, tpl appsv1.ComponentFileTemp
 		return merge(stpl, appsv1.ClusterComponentConfig{})
 	}
 	return stpl // script
+}
+
+// ExternalManagedWithOverride preserves external management required by the ComponentDefinition.
+func (tpl SynthesizedFileTemplate) ExternalManagedWithOverride(override *bool) *bool {
+	if tpl.externalManagedRequired {
+		return tpl.ExternalManaged
+	}
+	return cmp.Or(override, tpl.ExternalManaged)
 }
 
 // BuildInstanceTemplateConfigs derives file templates for the InstanceTemplate's config overrides.
@@ -553,12 +564,20 @@ func BuildInstanceTemplateConfigs(synthesizedComp *SynthesizedComponent, instanc
 		if !ok {
 			return nil, fmt.Errorf("instance template %s: config template %s is not defined", instance.Name, name)
 		}
-		if ptr.Deref(tpl.ExternalManaged, false) {
-			return nil, fmt.Errorf("instance template %s: config template %s is externally managed", instance.Name, name)
+		if config.ReconfigureAction != nil {
+			return nil, fmt.Errorf("instance template %s: config template %s uses the declared reconfigure action", instance.Name, name)
 		}
-		if config.ExternalManaged != nil || config.ConfigHash != nil || config.Restart != nil ||
-			config.Reconfigure != nil || config.ReconfigureAction != nil || config.ReconfigureArgs != nil {
-			return nil, fmt.Errorf("instance template %s: config template %s accepts only name, variables and configMap.name", instance.Name, name)
+		tpl.ExternalManaged = tpl.ExternalManagedWithOverride(config.ExternalManaged)
+		if ptr.Deref(tpl.ExternalManaged, false) {
+			if config.ConfigMap == nil || config.ConfigMap.Name == "" {
+				return nil, fmt.Errorf("instance template %s: external-managed config template %s requires configMap.name", instance.Name, name)
+			}
+			// The external source has its own update policy and action inputs.
+			tpl.Variables = nil
+			tpl.RestartOnFileChange = nil
+			tpl.ReconfigureRequired = nil
+			tpl.ReconfigureAction = nil
+			tpl.ReconfigureArgs = nil
 		}
 		if source := config.ConfigMap; source != nil {
 			if source.Items != nil || source.DefaultMode != nil || source.Optional != nil {
@@ -566,6 +585,12 @@ func BuildInstanceTemplateConfigs(synthesizedComp *SynthesizedComponent, instanc
 			}
 			tpl.Template = source.Name
 			tpl.Namespace = synthesizedComp.Namespace
+		}
+		tpl.ConfigHash = config.ConfigHash
+		tpl.RestartOnFileChange = cmp.Or(config.Restart, tpl.RestartOnFileChange)
+		tpl.ReconfigureRequired = cmp.Or(config.Reconfigure, tpl.ReconfigureRequired)
+		if config.ReconfigureArgs != nil {
+			tpl.ReconfigureArgs = config.ReconfigureArgs
 		}
 		tpl.Variables = maps.Clone(tpl.Variables)
 		if len(config.Variables) > 0 {

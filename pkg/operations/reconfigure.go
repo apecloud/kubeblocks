@@ -185,8 +185,8 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 			failures = append(failures, fmt.Sprintf("%s: %s", name, message))
 		case targetAborted:
 			result := resource.OpsRequest.Status.Components[name]
-			if result.Reason != parameterConflict && result.Reason != parameterGenerationUnconfirmed {
-				if err := saveParameterResult(reqCtx.Ctx, cli, resource.OpsRequest, name, result.Reconfigure, parameterConflict, message); err != nil {
+			if result.Reason != parameterConflict && result.Reason != parameterSubmissionUnconfirmed {
+				if err := saveParameterResult(reqCtx.Ctx, cli, resource.OpsRequest, name, parameterConflict, message); err != nil {
 					return "", "", err
 				}
 			}
@@ -219,7 +219,7 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 	ops := resource.OpsRequest
 	snapshot := ops.Status.LastConfiguration.Components[name].Parameters
 	if cp == nil {
-		return saveParameterResult(ctx, cli, ops, name, nil, parameterConflict,
+		return saveParameterResult(ctx, cli, ops, name, parameterConflict,
 			fmt.Sprintf("component %s parameter configuration disappeared during submission", name))
 	}
 	keys := target.keys()
@@ -227,10 +227,10 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 		previous := savedParameterInputs(snapshot)
 		expected := target.applyTo(previous)
 		if len(matchingParameterChanges(cp.Spec.Desired, expected, previous, keys)) > 0 {
-			return saveParameterResult(ctx, cli, ops, name, nil, parameterGenerationUnconfirmed,
-				"The exact parameter generation for this request could not be confirmed.")
+			return saveParameterResult(ctx, cli, ops, name, parameterSubmissionUnconfirmed,
+				"Could not confirm whether this request submitted the parameter changes.")
 		}
-		return saveParameterResult(ctx, cli, ops, name, nil, parameterConflict,
+		return saveParameterResult(ctx, cli, ops, name, parameterConflict,
 			fmt.Sprintf("could not confirm parameter submission for component %s after its configuration changed", name))
 	}
 	validation := cp.Status.Validation
@@ -241,7 +241,7 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 		if cp.Status.Message != "" {
 			message += ": " + cp.Status.Message
 		}
-		return saveParameterResult(ctx, cli, ops, name, nil, parameterConflict, message)
+		return saveParameterResult(ctx, cli, ops, name, parameterConflict, message)
 	}
 	if snapshot == nil {
 		snapshot = &opsv1alpha1.LastParameters{}
@@ -264,17 +264,17 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 		}
 		return err
 	}
-	return saveParameterResult(ctx, cli, ops, name, &opsv1alpha1.ReconfigureComponentStatus{SubmittedGeneration: cp.Generation}, "", "")
+	return saveParameterResult(ctx, cli, ops, name, parametersSubmitted, "")
 }
 
 func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Client, resource *OpsResource, name string, target reconfigureTarget) (reconfigureTargetState, string, error) {
 	ops := resource.OpsRequest
 	result := ops.Status.Components[name]
-	if result.Reason == parameterConflict || result.Reason == parameterGenerationUnconfirmed {
+	if result.Reason == parameterConflict || result.Reason == parameterSubmissionUnconfirmed {
 		return targetAborted, result.Message, nil
 	}
 	snapshot := ops.Status.LastConfiguration.Components[name].Parameters
-	if snapshot == nil || result.Reconfigure == nil {
+	if snapshot == nil || !hasSubmissionResult(result) {
 		return targetWaiting, "", nil
 	}
 	before := savedParameterInputs(snapshot)
@@ -302,10 +302,10 @@ func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Clie
 	if cp.Generation != cp.Status.ObservedGeneration {
 		return targetWaiting, "", nil
 	}
-	if failures := target.submittedParameterErrors(cp, result.Reconfigure.SubmittedGeneration, owned); len(failures) > 0 {
+	if failures := target.submittedParameterErrors(cp, owned); len(failures) > 0 {
 		if failureMessage == "" {
 			failureMessage = strings.Join(failures, "; ")
-			if err := saveParameterResult(ctx, cli, ops, name, result.Reconfigure, parameterValidationFailed, failureMessage); err != nil {
+			if err := saveParameterResult(ctx, cli, ops, name, parameterValidationFailed, failureMessage); err != nil {
 				return "", "", err
 			}
 		}
@@ -350,13 +350,13 @@ func stopSubmissionsAfterTargetRemoval(ctx context.Context, cli client.Client, r
 		for _, name := range missing {
 			result := status.Components[name]
 			if result.Reason != parameterConflict {
-				setParameterResult(ctx, status, name, result.Reconfigure,
+				setParameterResult(ctx, status, name,
 					parameterConflict, fmt.Sprintf("component %s is no longer targeted", name))
 			}
 		}
 		for name, previous := range status.LastConfiguration.Components {
 			if previous.Parameters != nil && !hasSubmissionResult(status.Components[name]) {
-				setParameterResult(ctx, status, name, nil, parameterGenerationUnconfirmed,
+				setParameterResult(ctx, status, name, parameterSubmissionUnconfirmed,
 					"Submission could not be confirmed before a target was removed.")
 			}
 		}
@@ -526,14 +526,19 @@ func (r *reconfigureAction) resolveTargets(ctx context.Context, cli client.Reade
 }
 
 const (
+	parametersSubmitted            = "ParametersSubmitted"
 	parameterConflict              = "ParameterConflict"
 	parameterValidationFailed      = "ParameterValidationFailed"
-	parameterGenerationUnconfirmed = "ParameterGenerationUnconfirmed"
+	parameterSubmissionUnconfirmed = "ParameterSubmissionUnconfirmed"
 )
 
 func hasSubmissionResult(status opsv1alpha1.OpsRequestComponentStatus) bool {
-	return status.Reconfigure != nil || status.Reason == parameterConflict ||
-		status.Reason == parameterValidationFailed || status.Reason == parameterGenerationUnconfirmed
+	switch status.Reason {
+	case parametersSubmitted, parameterConflict, parameterValidationFailed, parameterSubmissionUnconfirmed:
+		return true
+	default:
+		return false
+	}
 }
 
 func savedParameterInputs(snapshot *opsv1alpha1.LastParameters) *parametersv1alpha1.ParameterInputs {
@@ -561,20 +566,19 @@ func saveLastParameters(ctx context.Context, cli client.Client, ops *opsv1alpha1
 	})
 }
 
-func saveParameterResult(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest, name string, submission *opsv1alpha1.ReconfigureComponentStatus, reason, message string) error {
+func saveParameterResult(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest, name string, reason, message string) error {
 	return patchReconfigureStatus(ctx, cli, ops, func(status *opsv1alpha1.OpsRequestStatus) {
-		setParameterResult(ctx, status, name, submission, reason, message)
+		setParameterResult(ctx, status, name, reason, message)
 	})
 }
 
-func setParameterResult(ctx context.Context, status *opsv1alpha1.OpsRequestStatus, name string, submission *opsv1alpha1.ReconfigureComponentStatus, reason, message string) {
+func setParameterResult(ctx context.Context, status *opsv1alpha1.OpsRequestStatus, name string, reason, message string) {
 	if status.Components == nil {
 		status.Components = make(map[string]opsv1alpha1.OpsRequestComponentStatus)
 	}
 	component := status.Components[name]
 	component.Reason = reason
 	component.Message = reconfigureStatusMessage(ctx, message)
-	component.Reconfigure = submission
 	status.Components[name] = component
 }
 
@@ -611,13 +615,12 @@ func trackedReconfigureTargets(status opsv1alpha1.OpsRequestStatus) map[string]s
 	return tracked
 }
 
-func (t reconfigureTarget) submittedParameterErrors(cp *parametersv1alpha1.ComponentParameter, submittedGeneration int64, keys map[string]bool) []string {
+func (t reconfigureTarget) submittedParameterErrors(cp *parametersv1alpha1.ComponentParameter, keys map[string]bool) []string {
 	if len(t.assignments) == 0 {
 		return nil
 	}
 	validation := cp.Status.Validation
-	if validation == nil || validation.ObservedGeneration < submittedGeneration ||
-		validation.ObservedGeneration > cp.Status.ObservedGeneration {
+	if validation == nil || validation.ObservedGeneration != cp.Status.ObservedGeneration {
 		return nil
 	}
 	return parameterValidationMessages(validation, keys)

@@ -680,17 +680,15 @@ var _ = Describe("ComponentParameter Controller", func() {
 			bad := newRequest("invalid-override", invalid, set(shardingCompName, "max_connections", "0"))
 			running := advance(bad, opsv1alpha1.OpsRunningPhase)
 			for _, name := range names[1:] {
-				Expect(running.Status.Components[name].Reconfigure).NotTo(BeNil())
+				Expect(running.Status.Components[name].Reason).To(Equal("ParametersSubmitted"))
 				cp := &parametersv1alpha1.ComponentParameter{}
 				Expect(k8sClient.Get(ctx, parameterKey(name), cp)).To(Succeed())
-				Expect(running.Status.Components[name].Reconfigure.SubmittedGeneration).To(Equal(cp.Generation))
 				Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("0")))
 			}
 			result := advance(bad, opsv1alpha1.OpsFailedPhase)
 			Expect(result.Status.Conditions).To(ContainElement(HaveField("Message", ContainSubstring("max_connections"))))
 			report := result.Status.Components[defaultCompName]
-			Expect(report.Reconfigure).NotTo(BeNil())
-			Expect(report.Reconfigure.SubmittedGeneration).To(BeNumerically(">", 0))
+			Expect(report.Reason).To(Equal("ParameterValidationFailed"))
 			Expect(report.Message).To(And(ContainSubstring("max_connections"), ContainSubstring("max_connectionz")))
 			Expect(waitConfig(defaultCompName, "max_connections=2000")).To(Equal(previousHash))
 			for _, name := range names {
@@ -740,8 +738,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 			})).Should(Succeed())
 			interruptedRequest := advance(interrupted, opsv1alpha1.OpsAbortedPhase)
 			interruptedResult := interruptedRequest.Status.Components[defaultCompName]
-			Expect(interruptedResult.Reason).To(Equal("ParameterGenerationUnconfirmed"))
-			Expect(interruptedResult.Reconfigure).To(BeNil())
+			Expect(interruptedResult.Reason).To(Equal("ParameterSubmissionUnconfirmed"))
 			Expect(interruptedRequest.Status.LastConfiguration.Components[defaultCompName].Parameters).To(Equal(&opsv1alpha1.LastParameters{}))
 
 			By("rejecting an unrelated update before it writes new overrides")

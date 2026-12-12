@@ -412,7 +412,7 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 			}},
 		}},
 		Status: opsv1alpha1.OpsRequestStatus{
-			Components: map[string]opsv1alpha1.OpsRequestComponentStatus{"mysql": {Reconfigure: &opsv1alpha1.ReconfigureComponentStatus{SubmittedGeneration: 11}}},
+			Components: map[string]opsv1alpha1.OpsRequestComponentStatus{"mysql": {Reason: parametersSubmitted}},
 			LastConfiguration: opsv1alpha1.LastConfiguration{
 				Components: map[string]opsv1alpha1.LastComponentConfiguration{"mysql": {Parameters: &opsv1alpha1.LastParameters{
 					Assignments: map[string]*string{
@@ -477,10 +477,6 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 				if err := cli.Update(ctx, latest); err != nil {
 					return err
 				}
-				latest.Status.ObservedGeneration = latest.Generation
-				if err := cli.Status().Update(ctx, latest); err != nil {
-					return err
-				}
 			}
 			return cli.Patch(ctx, obj, patch, opts...)
 		}}).Build()
@@ -488,6 +484,26 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 	reqCtx := intctrlutil.RequestCtx{Ctx: ctx}
 	if _, _, err := (&reconfigureAction{}).ReconcileAction(reqCtx, cli, resource); !apierrors.IsConflict(err) {
 		t.Fatalf("rollback error = %v, want conflict", err)
+	}
+	restarted := &opsv1alpha1.OpsRequest{}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(ops), restarted); err != nil {
+		t.Fatal(err)
+	}
+	resource.OpsRequest = restarted
+	phase, _, err := (&reconfigureAction{}).ReconcileAction(reqCtx, cli, resource)
+	if phase != opsv1alpha1.OpsRunningPhase || err != nil {
+		t.Fatalf("phase before current validation = %q, error = %v", phase, err)
+	}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
+		t.Fatal(err)
+	}
+	if actual := ptr.Deref(cp.Spec.Desired.Assignments["max_connections"], ""); actual != "0" {
+		t.Fatalf("max_connections = %q before current validation, want rejected value 0", actual)
+	}
+	cp.Status.ObservedGeneration = cp.Generation
+	cp.Status.Validation.ObservedGeneration = cp.Generation
+	if err := cli.Status().Update(ctx, cp); err != nil {
+		t.Fatal(err)
 	}
 	for range 2 {
 		restarted := &opsv1alpha1.OpsRequest{}
@@ -751,7 +767,7 @@ func testReconfigureStopsNewSubmissionsAfterTargetRemoval(t *testing.T, removeSh
 	cluster.Generation++
 	removedGeneration := cluster.Generation
 	if removeShard {
-		if ops.Status.Components[removedName].Reconfigure == nil {
+		if ops.Status.Components[removedName].Reason != parametersSubmitted {
 			t.Fatal("the removed shard was never submitted")
 		}
 		cluster.Spec.Shardings[0].Shards--
@@ -786,8 +802,8 @@ func testReconfigureStopsNewSubmissionsAfterTargetRemoval(t *testing.T, removeSh
 		t.Fatalf("stop decision did not survive restart: phase=%s, cluster generation=%d", restarted.Status.Phase, restarted.Status.ClusterGeneration)
 	}
 	resource.OpsRequest = restarted
-	if reason := restarted.Status.Components["interrupted"].Reason; reason != parameterGenerationUnconfirmed {
-		t.Fatalf("interrupted target reason = %q, want %q", reason, parameterGenerationUnconfirmed)
+	if reason := restarted.Status.Components["interrupted"].Reason; reason != parameterSubmissionUnconfirmed {
+		t.Fatalf("interrupted target reason = %q, want %q", reason, parameterSubmissionUnconfirmed)
 	}
 	if reason := restarted.Status.Components[removedName].Reason; reason != parameterConflict {
 		t.Fatalf("removed target reason = %q, want %q", reason, parameterConflict)

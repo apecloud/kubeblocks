@@ -4156,22 +4156,10 @@ spec:
                           rule: has(self.objectKey) || has(self.actionName)
                       type: array
                     reason:
-                      description: Reason describes the operation's status for this
-                        component.
+                      description: Provides an explanation for the Component being
+                        in its current state.
                       maxLength: 1024
                       type: string
-                    reconfigure:
-                      description: Reconfigure records a confirmed parameter submission
-                        for this component.
-                      properties:
-                        submittedGeneration:
-                          description: SubmittedGeneration is the ComponentParameter
-                            generation of the confirmed submission.
-                          format: int64
-                          type: integer
-                      required:
-                      - submittedGeneration
-                      type: object
                   type: object
                 description: Records the status information of Components changed
                   due to the OpsRequest.

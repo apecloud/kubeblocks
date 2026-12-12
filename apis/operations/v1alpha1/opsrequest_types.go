@@ -1232,7 +1232,7 @@ type OpsRequestComponentStatus struct {
 	// +optional
 	ProgressDetails []ProgressStatusDetail `json:"progressDetails,omitempty"`
 
-	// Reason describes the operation's status for this component.
+	// Provides an explanation for the Component being in its current state.
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Reason string `json:"reason,omitempty" protobuf:"bytes,5,opt,name=reason"`
@@ -1241,16 +1241,6 @@ type OpsRequestComponentStatus struct {
 	// +kubebuilder:validation:MaxLength=32768
 	// +optional
 	Message string `json:"message,omitempty" protobuf:"bytes,6,opt,name=message"`
-
-	// Reconfigure records a confirmed parameter submission for this component.
-	// +optional
-	Reconfigure *ReconfigureComponentStatus `json:"reconfigure,omitempty"`
-}
-
-// ReconfigureComponentStatus describes the parameter submission for a component.
-type ReconfigureComponentStatus struct {
-	// SubmittedGeneration is the ComponentParameter generation of the confirmed submission.
-	SubmittedGeneration int64 `json:"submittedGeneration"`
 }
 
 type PreCheckResult struct {

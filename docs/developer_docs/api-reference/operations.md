@@ -2418,7 +2418,7 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Reason describes the operation&rsquo;s status for this component.</p>
+<p>Provides an explanation for the Component being in its current state.</p>
 </td>
 </tr>
 <tr>
@@ -2431,20 +2431,6 @@ string
 <td>
 <em>(Optional)</em>
 <p>Provides a human-readable message indicating details about this operation.</p>
-</td>
-</tr>
-<tr>
-<td>
-<code>reconfigure</code><br/>
-<em>
-<a href="#operations.kubeblocks.io/v1alpha1.ReconfigureComponentStatus">
-ReconfigureComponentStatus
-</a>
-</em>
-</td>
-<td>
-<em>(Optional)</em>
-<p>Reconfigure records a confirmed parameter submission for this component.</p>
 </td>
 </tr>
 </tbody>
@@ -3997,35 +3983,6 @@ Use a null or omitted value to reset a parameter.</p>
 <p>Lists the parameters to set or remove.
 If a parameter also appears in <code>parameters</code>, the update takes precedence.
 If it has multiple updates, the last one takes precedence.</p>
-</td>
-</tr>
-</tbody>
-</table>
-<h3 id="operations.kubeblocks.io/v1alpha1.ReconfigureComponentStatus">ReconfigureComponentStatus
-</h3>
-<p>
-(<em>Appears on:</em><a href="#operations.kubeblocks.io/v1alpha1.OpsRequestComponentStatus">OpsRequestComponentStatus</a>)
-</p>
-<div>
-<p>ReconfigureComponentStatus describes the parameter submission for a component.</p>
-</div>
-<table>
-<thead>
-<tr>
-<th>Field</th>
-<th>Description</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>
-<code>submittedGeneration</code><br/>
-<em>
-int64
-</em>
-</td>
-<td>
-<p>SubmittedGeneration is the ComponentParameter generation of the confirmed submission.</p>
 </td>
 </tr>
 </tbody>

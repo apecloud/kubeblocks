@@ -20,22 +20,32 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package operations
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
+	"testing"
+	"testing/synctest"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/pointer"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	opsv1alpha1 "github.com/apecloud/kubeblocks/apis/operations/v1alpha1"
@@ -772,3 +782,144 @@ var _ = Describe("OpsRequest Controller", func() {
 		})
 	})
 })
+
+func pendingOpsReconciler(t *testing.T, ops *opsv1alpha1.OpsRequest, recorder record.EventRecorder) (*OpsRequestReconciler, client.WithWatch, *appsv1.Cluster) {
+	t.Helper()
+	g := NewWithT(t)
+	scheme := runtime.NewScheme()
+	g.Expect(corev1.AddToScheme(scheme)).To(Succeed())
+	g.Expect(appsv1.AddToScheme(scheme)).To(Succeed())
+	g.Expect(opsv1alpha1.AddToScheme(scheme)).To(Succeed())
+	g.Expect(workloads.AddToScheme(scheme)).To(Succeed())
+	cluster := testapps.NewClusterFactory(ops.Namespace, ops.Spec.ClusterName, "").AddComponent("db", "mysql").Get()
+	cluster.Spec.ComponentSpecs[0].Replicas = 1
+	cluster.Status.Phase = appsv1.RunningClusterPhase
+	cluster.Status.Components = map[string]appsv1.ClusterComponentStatus{"db": {Phase: appsv1.RunningComponentPhase}}
+	compDef := testapps.NewComponentDefinitionFactory("mysql").SetDefaultSpec().GetObject()
+	// The fake client matches the namespace in the scaling validator's lookup.
+	if ops.Spec.Type == opsv1alpha1.HorizontalScalingType {
+		compDef.Namespace = ops.Namespace
+	}
+	ops.Finalizers = []string{constant.OpsRequestFinalizerName}
+	ops.Status.Phase = opsv1alpha1.OpsPendingPhase
+	base := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(cluster, ops).WithObjects(cluster, ops, compDef).Build()
+	r := &OpsRequestReconciler{Client: base, Scheme: scheme, Recorder: recorder}
+	g.Expect(base.Get(t.Context(), client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+	return r, base, cluster
+}
+
+// Simulate an OpsRequest informer that has not caught up with the API server.
+func withStalePending(base client.WithWatch, pending *opsv1alpha1.OpsRequest) client.Client {
+	return interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if current, ok := obj.(*opsv1alpha1.OpsRequest); ok && key == client.ObjectKeyFromObject(pending) {
+				pending.DeepCopyInto(current)
+				return nil
+			}
+			return cli.Get(ctx, key, obj, opts...)
+		},
+	})
+}
+
+func TestRestartRejectsStalePending(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		pending := testops.NewOpsRequestObj("restart", "default", "demo", opsv1alpha1.RestartType)
+		pending.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "db"}}
+		recorder := record.NewFakeRecorder(20)
+		r, base, cluster := pendingOpsReconciler(t, pending, recorder)
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(pending)}
+		_, err := r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+		creating := &opsv1alpha1.OpsRequest{}
+		g.Expect(base.Get(ctx, req.NamespacedName, creating)).To(Succeed())
+		g.Expect(creating.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+		started := creating.Status.StartTimestamp
+		g.Expect(started.IsZero()).To(BeFalse())
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+		g.Expect(recorder.Events).To(Receive(ContainSubstring(opsv1alpha1.NewValidatePassedCondition(pending.Name).Reason)))
+		g.Expect(recorder.Events).To(Receive(ContainSubstring(opsv1alpha1.NewRestartingCondition(pending).Reason)))
+
+		// A Cluster event wakes the request across a second boundary.
+		time.Sleep(time.Second)
+		r.Client = withStalePending(base, pending)
+		_, err = r.Reconcile(ctx, req)
+		current := &opsv1alpha1.OpsRequest{}
+		g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
+		g.Expect(current.Status.StartTimestamp).To(Equal(started))
+		g.Expect(current.Status).To(Equal(creating.Status))
+		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+		g.Expect(recorder.Events).NotTo(Receive())
+
+		// Retry Creating after the restart reached the Cluster but Running failed to persist.
+		writeErr := errors.New("running status unavailable")
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, cli client.Client, name string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if op, ok := obj.(*opsv1alpha1.OpsRequest); ok && op.Status.Phase == opsv1alpha1.OpsRunningPhase {
+					return writeErr
+				}
+				return cli.SubResource(name).Patch(ctx, obj, patch, opts...)
+			},
+		})
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(err).To(MatchError(writeErr))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey]).To(Equal(started.Format(time.RFC3339)))
+		target := cluster.DeepCopy()
+		r.Client = base
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Spec).To(Equal(target.Spec))
+		g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
+		g.Expect(current.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		g.Expect(current.Status.StartTimestamp).To(Equal(started))
+
+		// Restart completion on this branch requires a recreated, ready Pod.
+		labels := constant.GetCompLabels(cluster.Name, "db")
+		labels[constant.RoleLabelKey] = "primary"
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "demo-db-0", Namespace: cluster.Namespace, Labels: labels, CreationTimestamp: metav1.Now()},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+		}
+		g.Expect(base.Create(ctx, pod)).To(Succeed())
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
+		g.Expect(current.Status.Phase).To(Equal(opsv1alpha1.OpsSucceedPhase))
+		g.Expect(current.Status.Progress).To(Equal("1/1"))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+	})
+}
+
+func TestScalingStartRespectsPendingCancellation(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	pending := testops.NewOpsRequestObj("scale", "default", "demo", opsv1alpha1.HorizontalScalingType)
+	pending.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{{
+		ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "db"},
+		ScaleOut:     &opsv1alpha1.ScaleOut{ReplicaChanger: opsv1alpha1.ReplicaChanger{ReplicaChanges: pointer.Int32(1)}},
+	}}
+	r, base, cluster := pendingOpsReconciler(t, pending, record.NewFakeRecorder(20))
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(pending)}
+	current := pending.DeepCopy()
+	current.Spec.Cancel = true
+	g.Expect(base.Update(ctx, current)).To(Succeed())
+	r.Client = withStalePending(base, pending)
+	_, err := r.Reconcile(ctx, req)
+	g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
+	g.Expect(current.Status.LastConfiguration.Components).To(BeEmpty())
+	g.Expect(current.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
+	g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+	r.Client = base
+	_, err = r.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
+	g.Expect(current.Status.Phase).To(Equal(opsv1alpha1.OpsCancelledPhase))
+	g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+	g.Expect(cluster.Spec.ComponentSpecs[0].Replicas).To(Equal(int32(1)))
+	g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+}

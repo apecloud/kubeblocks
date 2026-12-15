@@ -317,21 +317,27 @@ func (r *OpsRequestReconciler) handleUnsuccessfulCompletionOpsRequest(reqCtx int
 func (r *OpsRequestReconciler) reconcileStatusDuringRunningOrCanceling(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
 	opsRequest := opsRes.OpsRequest
 	// wait for OpsRequest.status.phase to Succeed
-	if requeueAfter, err := operations.GetOpsManager().Reconcile(reqCtx, r.Client, opsRes); err != nil {
+	requeueAfter, err := operations.GetOpsManager().Reconcile(reqCtx, r.Client, opsRes)
+	if err != nil {
 		if !apierrors.IsConflict(err) {
 			r.Recorder.Eventf(opsRequest, corev1.EventTypeWarning, reasonOpsReconcileStatusFailed, "Failed to reconcile the status of OpsRequest: %s", err.Error())
 		}
 		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
-	} else if requeueAfter != 0 {
-		// if the reconcileAction need requeue, do it
-		return intctrlutil.ResultToP(intctrlutil.RequeueAfter(requeueAfter, reqCtx.Log, ""))
 	}
-	// A request that dequeued before committing its natural result no
-	// longer receives queue-based Cluster or InstanceSet events.
-	for key := range opsRequest.Annotations {
-		if strings.HasPrefix(key, constant.PreemptRequestPrefix) {
-			return &ctrl.Result{RequeueAfter: time.Second}, nil
+	// A recovered Restart outside the queue cannot rely on Cluster or
+	// workload events to drive the next progress check.
+	if opsRequest.Spec.Type == opsv1alpha1.RestartType && opsRequest.Status.Phase == opsv1alpha1.OpsRunningPhase &&
+		(requeueAfter == 0 || requeueAfter > time.Second) {
+		queue, err := opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)
+		if err != nil {
+			return nil, err
 		}
+		if i, _ := operations.GetOpsRecorderFromSlice(queue, opsRequest.Name); i < 0 {
+			requeueAfter = time.Second
+		}
+	}
+	if requeueAfter != 0 {
+		return intctrlutil.ResultToP(intctrlutil.RequeueAfter(requeueAfter, reqCtx.Log, ""))
 	}
 	return intctrlutil.ResultToP(intctrlutil.Reconciled())
 }

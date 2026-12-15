@@ -68,9 +68,6 @@ func (r restartOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Clie
 		return fmt.Errorf("status.startTimestamp can not be null")
 	}
 	r.compOpsHelper = newComponentOpsHelper(opsRes.OpsRequest.Spec.RestartList)
-	if err := waitForPreemption(reqCtx.Ctx, cli, opsRes); err != nil {
-		return err
-	}
 	for i := range opsRes.Cluster.Spec.ComponentSpecs {
 		componentSpec := &opsRes.Cluster.Spec.ComponentSpecs[i]
 		r.doRestart(opsRes, componentSpec, componentSpec.Name)

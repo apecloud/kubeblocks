@@ -427,3 +427,231 @@ func TestRestartPreemptionChain(t *testing.T) {
 		t.Fatalf("chain did not drain: %v queue=%+v A=%s C=%s", err, queue, a.Status.Phase, c.Status.Phase)
 	}
 }
+
+// interruptCreating simulates interruption after the validation failure
+// dequeues A but neither the Failed write nor its fallback reaches storage.
+func interruptCreating(t *testing.T, r *OpsRequestReconciler, cluster *appsv1.Cluster, a *ops.OpsRequest) {
+	t.Helper()
+	reloadPreemption(t, r, cluster)
+	cluster.Spec.ComponentSpecs[0].Name = "other"
+	if err := r.Update(t.Context(), cluster); err != nil {
+		t.Fatal(err)
+	}
+	interruptRestartStatus(t, r, a, ops.OpsFailedPhase)
+	reloadPreemption(t, r, cluster)
+	queue, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range queue {
+		if record.Name == a.Name {
+			t.Fatal("Restart still queued after interrupted failure")
+		}
+	}
+	cluster.Spec.ComponentSpecs[0].Name = "db"
+	if err := r.Update(t.Context(), cluster); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func interruptRestartStatus(t *testing.T, r *OpsRequestReconciler, a *ops.OpsRequest, phase ops.OpsPhase) {
+	t.Helper()
+	lost := errors.New("interrupted status update")
+	worker := *r
+	worker.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, cli client.Client, name string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if op, ok := obj.(*ops.OpsRequest); ok && op.Name == a.Name && op.Status.Phase == phase {
+				return lost
+			}
+			return cli.SubResource(name).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	_, err := worker.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(a)})
+	reloadPreemption(t, r, a)
+	if !errors.Is(err, lost) || a.Status.Phase != ops.OpsCreatingPhase {
+		t.Fatalf("expected interrupted %s, phase=%s err=%v", phase, a.Status.Phase, err)
+	}
+}
+
+func TestRestartCreatingAfterDequeue(t *testing.T) {
+	t.Run("replays without a second restart", func(t *testing.T) {
+		r, cluster, a, _ := preemptionPair(t, ops.RestartType)
+		reconcileOwnerTest(t, r, a)
+		interruptRestartStatus(t, r, a, ops.OpsRunningPhase)
+		reloadPreemption(t, r, cluster)
+		stamp := cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey]
+		if stamp == "" {
+			t.Fatal("restart was not applied")
+		}
+		interruptCreating(t, r, cluster, a)
+		reconcileOwnerTest(t, r, a)
+		reloadPreemption(t, r, a, cluster)
+		if a.Status.Phase != ops.OpsRunningPhase ||
+			cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey] != stamp {
+			t.Fatal("did not resume original restart")
+		}
+		result, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(a)})
+		if err != nil || result.RequeueAfter <= 0 {
+			t.Fatalf("no progress check after dequeue: %v %v", result, err)
+		}
+	})
+	t.Run("does not bypass a previous target that also dequeued", func(t *testing.T) {
+		r, cluster, a, b := preemptionPair(t, ops.RestartType)
+		reconcileOwnerTest(t, r, a)
+		reconcileOwnerTest(t, r, b)
+		reconcileOwnerTest(t, r, b)
+		interruptCreating(t, r, cluster, b)
+		interruptCreating(t, r, cluster, a)
+		reconcileOwnerTest(t, r, b)
+		reloadPreemption(t, r, b, cluster, a)
+		if b.Status.Phase != ops.OpsCreatingPhase || cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey] != "" ||
+			a.Annotations[constant.PreemptRequestPrefix+string(b.UID)] != "" {
+			t.Fatal("B bypassed or notified A without a queue position")
+		}
+		if err := r.Delete(t.Context(), a); err != nil {
+			t.Fatal(err)
+		}
+		reconcileOwnerTest(t, r, a)
+		reconcileOwnerTest(t, r, b)
+		reloadPreemption(t, r, b)
+		if b.Status.Phase != ops.OpsRunningPhase {
+			t.Fatal("B did not resume after A was deleted")
+		}
+	})
+	t.Run("does not wait for dependent requests holding queue locks", func(t *testing.T) {
+		r, cluster, a, b := preemptionPair(t, ops.StopType)
+		reconcileOwnerTest(t, r, a)
+		interruptCreating(t, r, cluster, a)
+		// B depends on A. A forced C also acquires the queue lock, but waits on B.
+		b.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] = a.Name
+		if err := r.Update(t.Context(), b); err != nil {
+			t.Fatal(err)
+		}
+		c := b.DeepCopy()
+		c.Name, c.UID, c.ResourceVersion = "stop-c", "uid-c", ""
+		c.Spec.Force = true
+		c.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] = b.Name
+		if err := r.Create(t.Context(), c); err != nil {
+			t.Fatal(err)
+		}
+		reconcileOwnerTest(t, r, b)
+		reconcileOwnerTest(t, r, c)
+		reloadPreemption(t, r, b, c, cluster)
+		queue, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+		if err != nil || len(queue) != 2 || queue[0].InQueue || queue[1].InQueue ||
+			b.Status.Phase != ops.OpsPendingPhase || c.Status.Phase != ops.OpsPendingPhase {
+			t.Fatalf("missing pending dependencies: B=%s C=%s queue=%v err=%v", b.Status.Phase, c.Status.Phase, queue, err)
+		}
+		reconcileOwnerTest(t, r, a)
+		reloadPreemption(t, r, a, cluster)
+		if a.Status.Phase != ops.OpsRunningPhase || cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey] == "" {
+			t.Fatalf("did not resume Restart, phase=%s", a.Status.Phase)
+		}
+	})
+	t.Run("honors a request delivered after dequeue", func(t *testing.T) {
+		r, cluster, a, b := preemptionPair(t, ops.RestartType)
+		reconcileOwnerTest(t, r, a)
+		reconcileOwnerTest(t, r, b)
+		reconcileOwnerTest(t, r, b)
+		interruptCreating(t, r, cluster, a)
+		reconcileOwnerTest(t, r, a)
+		reloadPreemption(t, r, cluster, a, b)
+		if b.Annotations[constant.PreemptWaitAnnotationKey] == "" || a.Status.Phase != ops.OpsCreatingPhase ||
+			cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey] != "" {
+			t.Fatal("A bypassed B's pending request")
+		}
+		sendPreemption(t, r, a, b)
+		for range 5 {
+			reconcileOwnerTest(t, r, a)
+			reconcileOwnerTest(t, r, b)
+			reloadPreemption(t, r, b)
+			if b.Status.Phase == ops.OpsRunningPhase {
+				break
+			}
+		}
+		reloadPreemption(t, r, a, cluster)
+		if a.Status.Phase != ops.OpsAbortedPhase || b.Status.Phase != ops.OpsRunningPhase ||
+			cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey] == "" {
+			t.Fatalf("handoff stalled: A=%s B=%s", a.Status.Phase, b.Status.Phase)
+		}
+	})
+	t.Run("preserves validation failure before a late request", func(t *testing.T) {
+		r, cluster, a, b := preemptionPair(t, ops.RestartType)
+		reconcileOwnerTest(t, r, a)
+		reconcileOwnerTest(t, r, b)
+		reconcileOwnerTest(t, r, b)
+		interruptCreating(t, r, cluster, a)
+		sendPreemption(t, r, a, b)
+		reloadPreemption(t, r, cluster)
+		cluster.Spec.ComponentSpecs[0].Name = "other"
+		if err := r.Update(t.Context(), cluster); err != nil {
+			t.Fatal(err)
+		}
+		reconcileOwnerTest(t, r, a)
+		reloadPreemption(t, r, a)
+		if a.Status.Phase != ops.OpsFailedPhase {
+			t.Fatalf("expected failed validation, got %s", a.Status.Phase)
+		}
+	})
+	t.Run("respects a Stop admitted before deadline setup", func(t *testing.T) {
+		r, cluster, a, b := preemptionPair(t, ops.StopType)
+		reconcileOwnerTest(t, r, a)
+		interruptCreating(t, r, cluster, a)
+		b.Spec.PreConditionDeadlineSeconds = ptr.To(int32(60))
+		if err := r.Update(t.Context(), b); err != nil {
+			t.Fatal(err)
+		}
+		reconcileOwnerTest(t, r, b)
+		reconcileOwnerTest(t, r, a)
+		reloadPreemption(t, r, b, cluster, a)
+		if b.Status.Phase != ops.OpsPendingPhase || b.Annotations[constant.QueueEndTimeAnnotationKey] == "" ||
+			a.Status.Phase != ops.OpsCreatingPhase || cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey] != "" {
+			t.Fatal("A bypassed the lock held by a Pending Stop")
+		}
+	})
+	t.Run("waits while the component is stopped", func(t *testing.T) {
+		r, cluster, a, _ := preemptionPair(t, ops.StopType)
+		reconcileOwnerTest(t, r, a)
+		interruptCreating(t, r, cluster, a)
+		cluster.Spec.ComponentSpecs[0].Stop = ptr.To(true)
+		if err := r.Update(t.Context(), cluster); err != nil {
+			t.Fatal(err)
+		}
+		result, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(a)})
+		reloadPreemption(t, r, cluster, a)
+		if err != nil || result.RequeueAfter <= 0 || a.Status.Phase != ops.OpsCreatingPhase ||
+			cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey] != "" {
+			t.Fatalf("unsafe replay while stopped: %s %v %v", a.Status.Phase, result, err)
+		}
+		cluster.Spec.ComponentSpecs[0].Stop = nil
+		if err := r.Update(t.Context(), cluster); err != nil {
+			t.Fatal(err)
+		}
+		reconcileOwnerTest(t, r, a)
+		reloadPreemption(t, r, a)
+		if a.Status.Phase != ops.OpsRunningPhase {
+			t.Fatal("did not recover after start")
+		}
+	})
+	t.Run("cannot preempt a later restart", func(t *testing.T) {
+		r, cluster, a, b := preemptionPair(t, ops.RestartType)
+		reconcileOwnerTest(t, r, a)
+		interruptCreating(t, r, cluster, a)
+		reconcileOwnerTest(t, r, b)
+		reconcileOwnerTest(t, r, a)
+		reloadPreemption(t, r, a, b, cluster)
+		if a.Status.Phase != ops.OpsCreatingPhase || b.Status.Phase != ops.OpsCreatingPhase || a.Annotations[constant.PreemptWaitAnnotationKey] != "" ||
+			cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey] != "" {
+			t.Fatal("A acted ahead of B")
+		}
+		if err := r.Delete(t.Context(), b); err != nil {
+			t.Fatal(err)
+		}
+		reconcileOwnerTest(t, r, b)
+		reconcileOwnerTest(t, r, a)
+		reloadPreemption(t, r, a)
+		if a.Status.Phase != ops.OpsRunningPhase {
+			t.Fatal("A did not recover after B was deleted")
+		}
+	})
+}

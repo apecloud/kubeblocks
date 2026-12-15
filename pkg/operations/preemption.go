@@ -136,18 +136,25 @@ func (p *preemptionPolicy) candidate(queue []opsv1alpha1.OpsRecorder, sender, ta
 		queue[target].Type == p.target
 }
 
-// Called at the original preemption point, before the handler changes the Cluster.
+func preemptionQueue(res *OpsResource) ([]opsv1alpha1.OpsRecorder, int, error) {
+	queue, err := opsutil.GetOpsRequestSliceFromCluster(res.Cluster)
+	if err != nil {
+		return nil, -1, err
+	}
+	sender := preemptorIndex(queue, res.OpsRequest)
+	if sender < 0 {
+		return nil, -1, intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting, "waiting for queue entry of %s", res.OpsRequest.Name)
+	}
+	return queue, sender, nil
+}
+
 // Returning NeedWaiting stops Do from advancing the requester to Running.
 func waitForPreemption(ctx context.Context, cli client.Client, res *OpsResource) error {
 	by := res.OpsRequest
 	policy := GetOpsManager().OpsMap[by.Spec.Type].preemption
-	queue, err := opsutil.GetOpsRequestSliceFromCluster(res.Cluster)
+	queue, sender, err := preemptionQueue(res)
 	if err != nil {
 		return err
-	}
-	sender := preemptorIndex(queue, by)
-	if sender < 0 {
-		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting, "waiting for queue entry of %s", by.Name)
 	}
 	updated := by.DeepCopy()
 	targets := readWait(res.Cluster, by)
@@ -235,6 +242,10 @@ func reconcilePreemptionTarget(ctx context.Context, cli client.Client, res *OpsR
 // A request remains on the receiver until its terminal state and dequeue are
 // durable and it has notified every live requester.
 func ReconcilePreemption(ctx context.Context, cli client.Client, res *OpsResource) (bool, error) {
+	return reconcilePreemption(ctx, cli, res, false)
+}
+
+func reconcilePreemption(ctx context.Context, cli client.Client, res *OpsResource, stillRunning bool) (bool, error) {
 	op := res.OpsRequest
 	var requests []string
 	var cleanup []string
@@ -301,13 +312,13 @@ func ReconcilePreemption(ctx context.Context, cli client.Client, res *OpsResourc
 			delete(updated.Annotations, key)
 			continue
 		}
-		if index < 0 {
-			// Normal completion can dequeue before writing status. Allow
-			// ReconcileAction to finish it, keeping the request for the ack.
+		// Natural completion can dequeue before committing status. Give it
+		// one attempt, then honor the live request if the action still waits.
+		if index < 0 && !stillRunning {
 			continue
 		}
 		policy := GetOpsManager().OpsMap[by.Spec.Type].preemption
-		if !policy.candidate(queue, sender, index) {
+		if index >= 0 && !policy.candidate(queue, sender, index) {
 			delete(updated.Annotations, key)
 			continue
 		}

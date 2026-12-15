@@ -187,6 +187,13 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 		// if the opsRequest phase is not failed, skipped
 		return requeueAfter, err
 	}
+	if opsRequest.Spec.Type == opsv1alpha1.RestartType && opsRequestPhase == opsv1alpha1.OpsRunningPhase {
+		// Revalidate the requester after observing the workload. A dequeued
+		// Restart must not hold up its replacement until readiness returns.
+		if handled, err := reconcilePreemption(reqCtx.Ctx, cli, opsRes, true); handled || err != nil {
+			return time.Second, err
+		}
+	}
 	switch opsRequestPhase {
 	case opsv1alpha1.OpsSucceedPhase:
 		return 0, opsMgr.handleOpsCompleted(reqCtx, cli, opsRes, opsRequestPhase,

@@ -75,11 +75,12 @@ func (stop StopOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Clie
 	if alreadyStopping(cluster) {
 		return nil
 	}
-	compOpsHelper := newComponentOpsHelper(stopList)
-	if err := waitForPreemption(reqCtx.Ctx, cli, opsRes); err != nil {
+	// Check admission first, then abort conflicting Starts before yielding
+	// for a Restart. A Start left in Creating can itself abort this Stop.
+	if _, _, err := preemptionQueue(opsRes); err != nil {
 		return err
 	}
-	// Other operation types still use the original preemption path.
+	compOpsHelper := newComponentOpsHelper(stopList)
 	if err := abortEarlierOpsRequestWithSameKind(reqCtx, cli, opsRes, []opsv1alpha1.OpsType{opsv1alpha1.HorizontalScalingType,
 		opsv1alpha1.StartType, opsv1alpha1.VerticalScalingType},
 		func(earlierOps *opsv1alpha1.OpsRequest) (bool, error) {
@@ -97,6 +98,11 @@ func (stop StopOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Clie
 			}
 			return false, nil
 		}); err != nil {
+		return err
+	}
+
+	// The preceding aborts may have changed the queue and our position.
+	if err := waitForPreemption(reqCtx.Ctx, cli, opsRes); err != nil {
 		return err
 	}
 

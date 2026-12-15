@@ -195,14 +195,50 @@ func TestRestartPreemptionDuringRunningCommit(t *testing.T) {
 	}
 }
 
+func TestStopPreemptsStartBeforeWaitingForRestart(t *testing.T) {
+	r, cluster, restart, stop := preemptionPair(t, ops.StopType)
+	start := stop.DeepCopy()
+	start.Name, start.UID, start.ResourceVersion = "start", "uid-start", ""
+	start.Spec.Type = ops.StartType
+	start.Labels[constant.OpsRequestTypeLabelKey] = string(ops.StartType)
+	if err := r.Create(t.Context(), start); err != nil {
+		t.Fatal(err)
+	}
+	stop.Spec.Force = true
+	if err := r.Update(t.Context(), stop); err != nil {
+		t.Fatal(err)
+	}
+	// Start has been admitted but has not yet run its action.
+	reconcilePreemptionTest(t, r, start)
+	reconcilePreemptionTest(t, r, restart)
+	reconcilePreemptionTest(t, r, stop)
+	reloadPreemption(t, r, start, restart, stop)
+	if start.Status.Phase != ops.OpsCreatingPhase || restart.Status.Phase != ops.OpsPendingPhase || stop.Status.Phase != ops.OpsCreatingPhase {
+		t.Fatalf("unexpected admission: %s %s %s", start.Status.Phase, restart.Status.Phase, stop.Status.Phase)
+	}
+	// Run Start again at the first point where Stop yields for Restart.
+	reconcilePreemptionTest(t, r, stop)
+	reconcilePreemptionTest(t, r, start)
+	reloadPreemption(t, r, start, stop, cluster)
+	if start.Status.Phase != ops.OpsAbortedPhase || stop.Status.Phase != ops.OpsCreatingPhase || ptr.Deref(cluster.Spec.ComponentSpecs[0].Stop, false) {
+		t.Fatalf("Stop lost the handoff or acted too early: start=%s stop=%s", start.Status.Phase, stop.Status.Phase)
+	}
+	checkStopHandoff(t, r, cluster, restart, stop)
+}
+
 func TestStopPreemptsFollowingPendingRestart(t *testing.T) {
 	r, cluster, a, b := preemptionPair(t, ops.StopType)
 	reconcilePreemptionTest(t, r, b)
 	reconcilePreemptionTest(t, r, a)
+	checkStopHandoff(t, r, cluster, a, b)
+}
+
+func checkStopHandoff(t *testing.T, r *OpsRequestReconciler, cluster *appsv1.Cluster, a, b *ops.OpsRequest) {
+	t.Helper()
 	sendPreemption(t, r, a, b)
 	reloadPreemption(t, r, cluster)
 	if a.Status.Phase != ops.OpsPendingPhase || ptr.Deref(cluster.Spec.ComponentSpecs[0].Stop, false) {
-		t.Fatal("Stop did not wait for the later Pending restart")
+		t.Fatal("Stop did not wait for the Pending restart")
 	}
 	for range 6 {
 		reconcilePreemptionTest(t, r, a)
@@ -247,7 +283,17 @@ func checkStalePreemptionRead(t *testing.T, r *OpsRequestReconciler, stale *ops.
 	}
 }
 
-func TestRestartPreemptionPreservesNaturalCompletion(t *testing.T) {
+func TestRestartPreemptionAfterDequeue(t *testing.T) {
+	t.Run("preserves natural completion", func(t *testing.T) {
+		checkInterruptedCompletion(t, true)
+	})
+	t.Run("exits if readiness is lost", func(t *testing.T) {
+		checkInterruptedCompletion(t, false)
+	})
+}
+
+func checkInterruptedCompletion(t *testing.T, ready bool) {
+	t.Helper()
 	r, cluster, a, b := preemptionPair(t, ops.RestartType)
 	reconcilePreemptionTest(t, r, a)
 	reconcilePreemptionTest(t, r, a)
@@ -300,11 +346,19 @@ func TestRestartPreemptionPreservesNaturalCompletion(t *testing.T) {
 	if b.Status.Phase != ops.OpsCreatingPhase {
 		t.Fatal("B proceeded during incomplete terminal write")
 	}
+	wantPhase, wantProgress := ops.OpsSucceedPhase, "1/1"
+	if !ready {
+		wantPhase, wantProgress = ops.OpsAbortedPhase, "0/1"
+		pod.Status.Conditions[0].Status = corev1.ConditionFalse
+		if err := r.Status().Update(t.Context(), pod); err != nil {
+			t.Fatal(err)
+		}
+	}
 	beforeCompletion := a.DeepCopy()
 	reconcilePreemptionTest(t, r, a)
 	reloadPreemption(t, r, a)
-	if a.Status.Phase != ops.OpsSucceedPhase || a.Status.Progress != "1/1" {
-		t.Fatalf("expected natural completion, got %s", a.Status.Phase)
+	if a.Status.Phase != wantPhase || a.Status.Progress != wantProgress || a.Status.CompletionTimestamp.IsZero() {
+		t.Fatalf("expected %s with progress %s, got %+v", wantPhase, wantProgress, a.Status)
 	}
 	t.Run("receiver before completion", func(t *testing.T) {
 		checkStalePreemptionRead(t, r, beforeCompletion)
@@ -318,8 +372,8 @@ func TestRestartPreemptionPreservesNaturalCompletion(t *testing.T) {
 		}
 	}
 	reloadPreemption(t, r, a)
-	if a.Status.Phase != ops.OpsSucceedPhase || b.Status.Phase != ops.OpsRunningPhase {
-		t.Fatalf("natural completion lost: A=%s B=%s", a.Status.Phase, b.Status.Phase)
+	if a.Status.Phase != wantPhase || b.Status.Phase != ops.OpsRunningPhase {
+		t.Fatalf("handoff after dequeue failed: A=%s B=%s", a.Status.Phase, b.Status.Phase)
 	}
 }
 

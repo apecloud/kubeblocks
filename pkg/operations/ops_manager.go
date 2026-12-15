@@ -86,10 +86,17 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 		return intctrlutil.ResultToP(intctrlutil.Reconciled())
 	}
 
-	if err = updateHAConfigIfNecessary(reqCtx, cli, opsRes.OpsRequest, "false"); err != nil {
-		return nil, err
+	// A Restart waiting for another operation must not disable HA yet.
+	if opsRequest.Spec.Type == opsv1alpha1.RestartType {
+		err = waitForPreemption(reqCtx.Ctx, cli, opsRes)
 	}
-	if err = opsBehaviour.OpsHandler.Action(reqCtx, cli, opsRes); err != nil {
+	if err == nil {
+		if err = updateHAConfigIfNecessary(reqCtx, cli, opsRes.OpsRequest, "false"); err != nil {
+			return nil, err
+		}
+		err = opsBehaviour.OpsHandler.Action(reqCtx, cli, opsRes)
+	}
+	if err != nil {
 		// patch the status.phase to Failed when the error is Fatal, which means the operation is failed and there is no need to retry
 		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal) {
 			return &ctrl.Result{}, patchFatalFailErrorCondition(reqCtx.Ctx, cli, opsRes, err)

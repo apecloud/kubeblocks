@@ -141,8 +141,16 @@ func preemptionQueue(res *OpsResource) ([]opsv1alpha1.OpsRecorder, int, error) {
 	if err != nil {
 		return nil, -1, err
 	}
-	sender := preemptorIndex(queue, res.OpsRequest)
+	by := res.OpsRequest
+	sender := preemptorIndex(queue, by)
 	if sender < 0 {
+		// A failed terminal write can leave an admitted Restart without an
+		// entry. It can retry its action, but has no position to preempt from.
+		if by.Spec.Type == opsv1alpha1.RestartType && by.Status.Phase == opsv1alpha1.OpsCreatingPhase && by.DeletionTimestamp.IsZero() {
+			if i, _ := GetOpsRecorderFromSlice(queue, by.Name); i < 0 {
+				return queue, -1, nil
+			}
+		}
 		return nil, -1, intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting, "waiting for queue entry of %s", res.OpsRequest.Name)
 	}
 	return queue, sender, nil
@@ -155,6 +163,9 @@ func waitForPreemption(ctx context.Context, cli client.Client, res *OpsResource)
 	queue, sender, err := preemptionQueue(res)
 	if err != nil {
 		return err
+	}
+	if sender < 0 {
+		return waitForRestartRecovery(ctx, cli, res, queue)
 	}
 	updated := by.DeepCopy()
 	targets := readWait(res.Cluster, by)
@@ -205,6 +216,58 @@ func waitForPreemption(ctx context.Context, cli client.Client, res *OpsResource)
 	return intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting, "waiting for preemption of %v", targets)
 }
 
+// A dequeued Restart can retry its idempotent action, but cannot issue
+// requests or require an ACK from a peer that no longer sees it in the queue.
+func waitForRestartRecovery(ctx context.Context, cli client.Client, res *OpsResource, queue []opsv1alpha1.OpsRecorder) error {
+	// Validation passed. Honor a live request before replaying the action.
+	if handled, err := reconcilePreemption(ctx, cli, res, true); err != nil {
+		return err
+	} else if handled {
+		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting, "reconciling preemption of %s", res.OpsRequest.Name)
+	}
+	for _, component := range res.OpsRequest.Spec.RestartList {
+		spec := getComponentSpecOrShardingTemplate(res.Cluster, component.ComponentName)
+		if spec != nil && spec.Stop != nil && *spec.Stop {
+			return intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting, "waiting for stopped component %s", component.ComponentName)
+		}
+	}
+	// An earlier target may itself have dequeued before committing status.
+	for _, ref := range readWait(res.Cluster, res.OpsRequest) {
+		if i, _ := GetOpsRecorderFromSlice(queue, ref.Name); i >= 0 {
+			continue
+		}
+		target, err := res.preemptionPeer(ctx, cli, ref.Name)
+		if err != nil {
+			return err
+		}
+		if target != nil && target.UID == ref.UID && !target.IsComplete() {
+			return intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting, "waiting for previous restart %s", ref.Name)
+		}
+	}
+	for _, entry := range queue {
+		if entry.InQueue || entry.QueueBySelf {
+			continue
+		}
+		peer, err := res.preemptionPeer(ctx, cli, entry.Name)
+		if err != nil {
+			return err
+		}
+		if peer == nil || peer.IsComplete() {
+			continue
+		}
+		// Pending requests can hold the lock while waiting for this
+		// Restart, directly or through another queued dependency.
+		if peer.Status.Phase == opsv1alpha1.OpsPendingPhase {
+			deps := strings.Split(peer.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey], ",")
+			if slices.Contains(deps, res.OpsRequest.Name) || anyDependentOpsInQueue(queue, peer) {
+				continue
+			}
+		}
+		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting, "waiting for active operation %s", entry.Name)
+	}
+	return nil
+}
+
 func reconcilePreemptionTarget(ctx context.Context, cli client.Client, res *OpsResource, policy *preemptionPolicy,
 	queue []opsv1alpha1.OpsRecorder, sender int, ref preemptionTarget) (bool, error) {
 	by := res.OpsRequest
@@ -245,7 +308,7 @@ func ReconcilePreemption(ctx context.Context, cli client.Client, res *OpsResourc
 	return reconcilePreemption(ctx, cli, res, false)
 }
 
-func reconcilePreemption(ctx context.Context, cli client.Client, res *OpsResource, stillRunning bool) (bool, error) {
+func reconcilePreemption(ctx context.Context, cli client.Client, res *OpsResource, resumeDequeued bool) (bool, error) {
 	op := res.OpsRequest
 	var requests []string
 	var cleanup []string
@@ -312,9 +375,9 @@ func reconcilePreemption(ctx context.Context, cli client.Client, res *OpsResourc
 			delete(updated.Annotations, key)
 			continue
 		}
-		// Natural completion can dequeue before committing status. Give it
-		// one attempt, then honor the live request if the action still waits.
-		if index < 0 && !stillRunning {
+		// Give an interrupted validation failure or natural completion
+		// a chance to finish before honoring a late request.
+		if index < 0 && !resumeDequeued {
 			continue
 		}
 		policy := GetOpsManager().OpsMap[by.Spec.Type].preemption

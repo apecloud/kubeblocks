@@ -20,7 +20,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package operations
 
 import (
-	"slices"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -43,6 +42,14 @@ func init() {
 		ToClusterPhase:    appsv1.StoppingClusterPhase,
 		QueueByCluster:    true,
 		OpsHandler:        StopOpsHandler{},
+		preemption: &preemptionPolicy{
+			target:           opsv1alpha1.RestartType,
+			includeFollowing: true,
+			matches: func(cluster *appsv1.Cluster, by, target *opsv1alpha1.OpsRequest) bool {
+				return !alreadyStopping(cluster) && (len(by.Spec.StopList) == 0 ||
+					hasIntersectionCompOpsList(newComponentOpsHelper(by.Spec.StopList).componentOpsSet, target.Spec.RestartList))
+			},
+		},
 	}
 
 	opsMgr := GetOpsManager()
@@ -54,7 +61,11 @@ func (stop StopOpsHandler) ActionStartedCondition(reqCtx intctrlutil.RequestCtx,
 	return opsv1alpha1.NewStopCondition(opsRes.OpsRequest), nil
 }
 
-// Action modifies Cluster.spec.components[*].replicas from the opsRequest
+func alreadyStopping(cluster *appsv1.Cluster) bool {
+	return cluster.Status.Phase == appsv1.StoppedClusterPhase || cluster.Status.Phase == appsv1.StoppingClusterPhase
+}
+
+// Action sets stop on the requested component specs and sharding templates.
 func (stop StopOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
 	var (
 		cluster  = opsRes.Cluster
@@ -62,22 +73,22 @@ func (stop StopOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Clie
 	)
 
 	// if the cluster is already stopping or stopped, return
-	if slices.Contains([]appsv1.ClusterPhase{appsv1.StoppedClusterPhase,
-		appsv1.StoppingClusterPhase}, opsRes.Cluster.Status.Phase) {
+	if alreadyStopping(cluster) {
 		return nil
 	}
 	compOpsHelper := newComponentOpsHelper(stopList)
-	// abort earlier running opsRequests.
+	if err := waitForPreemption(reqCtx.Ctx, cli, opsRes); err != nil {
+		return err
+	}
+	// Other operation types still use the original preemption path.
 	if err := abortEarlierOpsRequestWithSameKind(reqCtx, cli, opsRes, []opsv1alpha1.OpsType{opsv1alpha1.HorizontalScalingType,
-		opsv1alpha1.StartType, opsv1alpha1.RestartType, opsv1alpha1.VerticalScalingType},
+		opsv1alpha1.StartType, opsv1alpha1.VerticalScalingType},
 		func(earlierOps *opsv1alpha1.OpsRequest) (bool, error) {
 			if len(stopList) == 0 {
 				// stop all components
 				return true, nil
 			}
 			switch earlierOps.Spec.Type {
-			case opsv1alpha1.RestartType:
-				return hasIntersectionCompOpsList(compOpsHelper.componentOpsSet, earlierOps.Spec.RestartList), nil
 			case opsv1alpha1.VerticalScalingType:
 				return hasIntersectionCompOpsList(compOpsHelper.componentOpsSet, earlierOps.Spec.VerticalScalingList), nil
 			case opsv1alpha1.HorizontalScalingType:

@@ -1,0 +1,374 @@
+/*
+Copyright (C) 2022-2026 ApeCloud Co., Ltd
+
+This file is part of KubeBlocks project
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+package operations
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
+	ops "github.com/apecloud/kubeblocks/apis/operations/v1alpha1"
+	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
+	"github.com/apecloud/kubeblocks/pkg/constant"
+	opsutil "github.com/apecloud/kubeblocks/pkg/operations/util"
+)
+
+func preemptionPair(t *testing.T, kind ops.OpsType) (*OpsRequestReconciler, *appsv1.Cluster, *ops.OpsRequest, *ops.OpsRequest) {
+	t.Helper()
+	cluster, b := ownerTestObjects()
+	a := b.DeepCopy()
+	a.Name, a.UID = "restart-a", "uid-a"
+	a.Annotations = map[string]string{"keep": "a"}
+	a.Spec.Type = ops.RestartType
+	a.Labels[constant.OpsRequestTypeLabelKey] = string(a.Spec.Type)
+	a.Spec.RestartList = []ops.ComponentOps{{ComponentName: "db"}}
+	a.Status.Phase = ops.OpsPendingPhase
+	if kind == ops.RestartType {
+		b = a.DeepCopy()
+		b.Spec.Force = true
+	}
+	b.Name, b.UID = "request-b", "uid-b"
+	b.Annotations = map[string]string{"keep": "b"}
+	b.Status.Phase = ops.OpsPendingPhase
+	return ownerTestReconciler(t, cluster, a, b), cluster, a, b
+}
+
+func reloadPreemption(t *testing.T, r *OpsRequestReconciler, objects ...client.Object) {
+	t.Helper()
+	for _, obj := range objects {
+		if err := r.Get(t.Context(), client.ObjectKeyFromObject(obj), obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func sendPreemption(t *testing.T, r *OpsRequestReconciler, a, b *ops.OpsRequest) {
+	t.Helper()
+	for range 5 {
+		result, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(b)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reloadPreemption(t, r, a, b)
+		if a.IsComplete() || b.Status.Phase != ops.OpsCreatingPhase {
+			t.Fatalf("sender advanced prematurely: A=%s B=%s", a.Status.Phase, b.Status.Phase)
+		}
+		if a.Annotations[constant.PreemptRequestPrefix+string(b.UID)] != "" {
+			if result.RequeueAfter == 0 || b.Annotations[constant.PreemptWaitAnnotationKey] == "" {
+				t.Fatal("request has no durable wait or retry")
+			}
+			return
+		}
+	}
+	t.Fatal("no preemption request")
+}
+
+func TestRestartPreemptionDuringRunningCommit(t *testing.T) {
+	r, cluster, a, b := preemptionPair(t, ops.RestartType)
+	reconcileOwnerTest(t, r, a) // Pending -> Creating
+	// Pause A after its Cluster update. Let B enter the queue and request
+	// preemption before A attempts to publish Running.
+	base := r.Client.(client.WithWatch)
+	worker := *r
+	worker.Client = interceptor.NewClient(base, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, cli client.Client, name string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if op, ok := obj.(*ops.OpsRequest); ok && op.Status.Phase == ops.OpsRunningPhase {
+				sendPreemption(t, r, a, b)
+			}
+			return cli.SubResource(name).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	_, err := worker.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(a)})
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("stale Running write: %v", err)
+	}
+	reloadPreemption(t, r, a, b, cluster)
+	if a.Status.Phase != ops.OpsCreatingPhase || cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey] == "" {
+		t.Fatal("expected A's action to have started without a status change by B")
+	}
+
+	reconcileOwnerTest(t, r, a)
+	reloadPreemption(t, r, a, cluster)
+	queue, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+	if err != nil || len(queue) != 2 || !a.IsComplete() || a.Status.Phase != ops.OpsAbortedPhase || a.Status.CompletionTimestamp.IsZero() {
+		t.Fatalf("A must commit Aborted before dequeue: %v %+v %+v", err, queue, a.Status)
+	}
+	completed := a.Status.CompletionTimestamp
+	reconcileOwnerTest(t, r, a)
+	reloadPreemption(t, r, cluster)
+	queue, err = opsutil.GetOpsRequestSliceFromCluster(cluster)
+	if err != nil || len(queue) != 1 || queue[0].Name != b.Name {
+		t.Fatalf("unexpected queue after exit: %v %+v", err, queue)
+	}
+
+	// No in-memory state survives. Even with A gone from the queue B
+	// must not execute until A delivers its acknowledgement.
+	r = &OpsRequestReconciler{Client: base, Scheme: r.Scheme, Recorder: r.Recorder}
+	reconcileOwnerTest(t, r, b)
+	reloadPreemption(t, r, b)
+	if b.Status.Phase != ops.OpsCreatingPhase || b.Annotations[constant.PreemptWaitAnnotationKey] == "" {
+		t.Fatal("dequeue alone released B")
+	}
+	// Simulate a lost API response after the ack was persisted.
+	lost := errors.New("ack response lost")
+	worker.Client = interceptor.NewClient(base, interceptor.Funcs{
+		Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if err := cli.Patch(ctx, obj, patch, opts...); err != nil {
+				return err
+			}
+			if obj.GetName() == b.Name {
+				return lost
+			}
+			return nil
+		},
+	})
+	if _, err := worker.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(a)}); !errors.Is(err, lost) {
+		t.Fatalf("expected lost ack response, got %v", err)
+	}
+	reloadPreemption(t, r, b)
+	if b.Annotations[constant.PreemptAckPrefix+string(a.UID)] == "" {
+		t.Fatal("A did not acknowledge its exit")
+	}
+	for range 3 {
+		reconcileOwnerTest(t, r, b)
+		reconcileOwnerTest(t, r, a)
+	}
+	reloadPreemption(t, r, a, b, cluster)
+	if a.Status.Phase != ops.OpsAbortedPhase || !completed.Equal(&a.Status.CompletionTimestamp) || b.Status.Phase != ops.OpsRunningPhase {
+		t.Fatalf("unexpected result: A=%+v B=%+v", a.Status, b.Status)
+	}
+	if len(a.Annotations) != 1 || a.Annotations["keep"] != "a" || len(b.Annotations) != 1 || b.Annotations["keep"] != "b" {
+		t.Fatalf("unexpected annotations: %v %v", a.Annotations, b.Annotations)
+	}
+}
+
+func TestStopPreemptsFollowingPendingRestart(t *testing.T) {
+	r, cluster, a, b := preemptionPair(t, ops.StopType)
+	reconcileOwnerTest(t, r, b)
+	reconcileOwnerTest(t, r, a)
+	sendPreemption(t, r, a, b)
+	reloadPreemption(t, r, cluster)
+	if a.Status.Phase != ops.OpsPendingPhase || ptr.Deref(cluster.Spec.ComponentSpecs[0].Stop, false) {
+		t.Fatal("Stop did not wait for the later Pending restart")
+	}
+	for range 6 {
+		reconcileOwnerTest(t, r, a)
+		reconcileOwnerTest(t, r, b)
+		reloadPreemption(t, r, b)
+		if b.Status.Phase == ops.OpsRunningPhase {
+			break
+		}
+	}
+	reloadPreemption(t, r, a, cluster)
+	if a.Status.Phase != ops.OpsAbortedPhase || !ptr.Deref(cluster.Spec.ComponentSpecs[0].Stop, false) ||
+		b.Status.Phase != ops.OpsRunningPhase || cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey] != "" {
+		t.Fatalf("handoff failed: A=%+v B=%+v", a.Status, b.Status)
+	}
+}
+
+// Replay an informer read from before the latest commit while the Cluster
+// already reflects dequeue. Even a rejected Running write would be too late
+// to protect a Cluster update.
+func checkStalePreemptionRead(t *testing.T, r *OpsRequestReconciler, stale *ops.OpsRequest) {
+	t.Helper()
+	worker := *r
+	worker.apiReader = r.Client
+	worker.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if op, ok := obj.(*ops.OpsRequest); ok && key == client.ObjectKeyFromObject(stale) {
+				stale.DeepCopyInto(op)
+				return nil
+			}
+			return cli.Get(ctx, key, obj, opts...)
+		},
+		Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+			return errors.New("stale reconcile attempted a Cluster update")
+		},
+		SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+			return errors.New("stale reconcile attempted a status change")
+		},
+	})
+	result, err := worker.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(stale)})
+	if err != nil || result.RequeueAfter == 0 {
+		t.Fatalf("stale %s should retry without writing: result=%v err=%v", stale.Name, result, err)
+	}
+}
+
+func TestRestartPreemptionPreservesNaturalCompletion(t *testing.T) {
+	r, cluster, a, b := preemptionPair(t, ops.RestartType)
+	reconcileOwnerTest(t, r, a)
+	reconcileOwnerTest(t, r, a)
+	reloadPreemption(t, r, a, cluster)
+	cluster.Status.Components["db"] = appsv1.ClusterComponentStatus{
+		Phase: appsv1.RunningComponentPhase, ObservedGeneration: cluster.Generation, UpToDate: true,
+	}
+	if err := r.Status().Update(t.Context(), cluster); err != nil {
+		t.Fatal(err)
+	}
+	its := &workloads.InstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: a.Namespace, Name: constant.GenerateClusterComponentName(cluster.Name, "db")},
+		Spec:       workloads.InstanceSetSpec{Replicas: ptr.To(int32(1))},
+		Status: workloads.InstanceSetStatus{InstanceStatus: []workloads.InstanceStatus{{
+			PodName: "demo-db-0", DesiredState: workloads.InstanceDesiredStateActive,
+			CurrentState: workloads.InstanceCurrentStatePresent, UpToDate: true, Ready: true, Available: true,
+		}}},
+	}
+	if err := r.Create(t.Context(), its); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOwnerTest(t, r, b)
+	reloadPreemption(t, r, b)
+	beforeWait := b.DeepCopy()
+	// A has read Running. Deliver B's request before A reads the Cluster,
+	// then interrupt natural completion between the queue and status writes.
+	worker := *r
+	interrupted := errors.New("interrupted after dequeue")
+	worker.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			err := cli.Get(ctx, key, obj, opts...)
+			if key == client.ObjectKeyFromObject(a) {
+				sendPreemption(t, r, a, b)
+			}
+			return err
+		},
+		SubResourcePatch: func(ctx context.Context, cli client.Client, name string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if op, ok := obj.(*ops.OpsRequest); ok && op.Status.Phase == ops.OpsSucceedPhase {
+				return interrupted
+			}
+			return cli.SubResource(name).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	if _, err := worker.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(a)}); !errors.Is(err, interrupted) {
+		t.Fatalf("expected interrupted completion, got %v", err)
+	}
+	reloadPreemption(t, r, a, cluster)
+	queue, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+	if err != nil || len(queue) != 1 || queue[0].Name != b.Name || a.Status.Phase != ops.OpsRunningPhase {
+		t.Fatalf("unexpected interruption state: %v %+v %v", err, queue, a.Status.Phase)
+	}
+	t.Run("sender before wait", func(t *testing.T) {
+		checkStalePreemptionRead(t, r, beforeWait)
+	})
+	reconcileOwnerTest(t, r, b)
+	reloadPreemption(t, r, b)
+	if b.Status.Phase != ops.OpsCreatingPhase {
+		t.Fatal("B proceeded during incomplete terminal write")
+	}
+	beforeCompletion := a.DeepCopy()
+	reconcileOwnerTest(t, r, a)
+	reloadPreemption(t, r, a)
+	if a.Status.Phase != ops.OpsSucceedPhase {
+		t.Fatalf("expected natural completion, got %s", a.Status.Phase)
+	}
+	t.Run("receiver before completion", func(t *testing.T) {
+		checkStalePreemptionRead(t, r, beforeCompletion)
+	})
+	for range 4 {
+		reconcileOwnerTest(t, r, a)
+		reconcileOwnerTest(t, r, b)
+		reloadPreemption(t, r, b)
+		if b.Status.Phase == ops.OpsRunningPhase {
+			break
+		}
+	}
+	reloadPreemption(t, r, a)
+	if a.Status.Phase != ops.OpsSucceedPhase || b.Status.Phase != ops.OpsRunningPhase {
+		t.Fatalf("natural completion lost: A=%s B=%s", a.Status.Phase, b.Status.Phase)
+	}
+}
+
+func TestRestartPreemptionRejectsRecreatedSender(t *testing.T) {
+	r, _, a, b := preemptionPair(t, ops.RestartType)
+	reconcileOwnerTest(t, r, a)
+	sendPreemption(t, r, a, b)
+	if err := r.Delete(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOwnerTest(t, r, b)
+	// The replacement legitimately targets the same component, but has not
+	// sent a request. The old request must not authorize an abort.
+	b.UID, b.ResourceVersion, b.Status = "replacement", "", ops.OpsRequestStatus{Phase: ops.OpsPendingPhase}
+	b.Annotations = nil
+	if err := r.Create(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOwnerTest(t, r, b)
+	reconcileOwnerTest(t, r, a)
+	reconcileOwnerTest(t, r, a)
+	reloadPreemption(t, r, a, b)
+	if a.Status.Phase != ops.OpsRunningPhase || len(a.Annotations) != 1 || b.Status.Phase != ops.OpsCreatingPhase {
+		t.Fatalf("stale request survived name reuse: A=%s B=%s annotations=%v", a.Status.Phase, b.Status.Phase, a.Annotations)
+	}
+}
+
+func TestRestartPreemptionChain(t *testing.T) {
+	r, cluster, a, b := preemptionPair(t, ops.RestartType)
+	reconcileOwnerTest(t, r, a)
+	sendPreemption(t, r, a, b)
+
+	// C must wait for both A and B. B must handle the incoming request
+	// even while its own request to A is outstanding.
+	c := b.DeepCopy()
+	c.Name, c.UID, c.ResourceVersion = "restart-c", "uid-c", ""
+	c.Status = ops.OpsRequestStatus{Phase: ops.OpsPendingPhase}
+	c.Annotations = nil
+	if err := r.Create(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	sendPreemption(t, r, b, c)
+	reloadPreemption(t, r, a)
+	for _, uid := range []string{string(b.UID), string(c.UID)} {
+		if a.Annotations[constant.PreemptRequestPrefix+uid] == "" {
+			t.Fatalf("lost request from %s", uid)
+		}
+	}
+	for range 4 {
+		reconcileOwnerTest(t, r, b)
+		reconcileOwnerTest(t, r, c)
+	}
+	reloadPreemption(t, r, a, b, c, cluster)
+	if b.Status.Phase != ops.OpsAbortedPhase || b.Annotations[constant.PreemptWaitAnnotationKey] != "" ||
+		a.Status.Phase != ops.OpsCreatingPhase || c.Status.Phase != ops.OpsCreatingPhase ||
+		cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey] != "" {
+		t.Fatalf("partial exit did not keep C waiting: A=%s B=%s C=%s", a.Status.Phase, b.Status.Phase, c.Status.Phase)
+	}
+	for range 5 {
+		reconcileOwnerTest(t, r, a)
+		reconcileOwnerTest(t, r, c)
+		reloadPreemption(t, r, c)
+		if c.Status.Phase == ops.OpsRunningPhase {
+			break
+		}
+	}
+	reloadPreemption(t, r, a, cluster)
+	queue, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+	if err != nil || len(queue) != 1 || queue[0].Name != c.Name || a.Status.Phase != ops.OpsAbortedPhase ||
+		c.Status.Phase != ops.OpsRunningPhase || len(c.Annotations) != 0 || len(a.Annotations) != 1 {
+		t.Fatalf("chain did not drain: %v queue=%+v A=%s C=%s", err, queue, a.Status.Phase, c.Status.Phase)
+	}
+}

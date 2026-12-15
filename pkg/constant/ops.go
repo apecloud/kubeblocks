@@ -28,6 +28,9 @@ const (
 
 // annotations
 const (
+	PreemptRequestPrefix               = "operations.kubeblocks.io/preempt-request-"
+	PreemptAckPrefix                   = "operations.kubeblocks.io/preempt-ack-"
+	PreemptWaitAnnotationKey           = "operations.kubeblocks.io/preempt-wait"
 	QueueEndTimeAnnotationKey          = "operations.kubeblocks.io/queue-end-time"
 	DisableHAAnnotationKey             = "operations.kubeblocks.io/disable-ha"
 	RelatedOpsAnnotationKey            = "operations.kubeblocks.io/related-ops"

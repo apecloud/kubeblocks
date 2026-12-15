@@ -635,7 +635,7 @@ var _ = Describe("OpsRequest Controller", func() {
 			// TODO: test head opsRequest phase is Failed by mocking pod is Failed
 		})
 
-		XIt("test opsRequest force flag", func() {
+		It("hands off running and pending restarts to a forced restart", func() {
 			By("create cluster and mock it to running")
 			replicas := int32(3)
 			createMysqlCluster(replicas)
@@ -651,14 +651,23 @@ var _ = Describe("OpsRequest Controller", func() {
 			ops2 := createRestartOps(clusterObj.Name, 2)
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops2))).Should(Equal(opsv1alpha1.OpsPendingPhase))
 
+			Eventually(testapps.CheckObj(&testCtx, clusterKey, func(g Gomega, cluster *appsv1.Cluster) {
+				queue, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(queue).To(HaveLen(2))
+				g.Expect(queue[1].Name).To(Equal(ops2.Name))
+				g.Expect(queue[1].InQueue).To(BeTrue())
+			})).Should(Succeed())
+
 			By("create third restart ops with force flag")
 			ops3 := createRestartOps(clusterObj.Name, 3, true)
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops3))).Should(Equal(opsv1alpha1.OpsRunningPhase))
 
-			By("expect for ops3 is running and ops1/ops is aborted")
+			By("expect only the forced restart to remain in the queue")
 			Eventually(testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(clusterObj), func(g Gomega, cluster *appsv1.Cluster) {
 				opsSlice, _ := opsutil.GetOpsRequestSliceFromCluster(cluster)
 				g.Expect(len(opsSlice)).Should(Equal(1))
+				g.Expect(opsSlice[0].Name).To(Equal(ops3.Name))
 				g.Expect(opsSlice[0].InQueue).Should(BeFalse())
 			})).Should(Succeed())
 

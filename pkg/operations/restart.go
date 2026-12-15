@@ -46,6 +46,12 @@ func init() {
 		ToClusterPhase:    appsv1.UpdatingClusterPhase,
 		QueueByCluster:    true,
 		OpsHandler:        restartOpsHandler{},
+		preemption: &preemptionPolicy{
+			target: opsv1alpha1.RestartType,
+			matches: func(_ *appsv1.Cluster, by, target *opsv1alpha1.OpsRequest) bool {
+				return hasIntersectionCompOpsList(newComponentOpsHelper(by.Spec.RestartList).componentOpsSet, target.Spec.RestartList)
+			},
+		},
 	}
 
 	opsMgr := GetOpsManager()
@@ -63,11 +69,7 @@ func (r restartOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Clie
 		return fmt.Errorf("status.startTimestamp can not be null")
 	}
 	r.compOpsHelper = newComponentOpsHelper(opsRes.OpsRequest.Spec.RestartList)
-	// abort earlier running 'Restart' opsRequest.
-	if err := abortEarlierOpsRequestWithSameKind(reqCtx, cli, opsRes, []opsv1alpha1.OpsType{opsv1alpha1.RestartType},
-		func(earlierOps *opsv1alpha1.OpsRequest) (bool, error) {
-			return hasIntersectionCompOpsList(r.compOpsHelper.componentOpsSet, earlierOps.Spec.RestartList), nil
-		}); err != nil {
+	if err := waitForPreemption(reqCtx.Ctx, cli, opsRes); err != nil {
 		return err
 	}
 	for i := range opsRes.Cluster.Spec.ComponentSpecs {

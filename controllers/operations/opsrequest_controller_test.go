@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -1389,6 +1390,167 @@ func TestOpsRequestRunningDeletionStillWaitsForCompletion(t *testing.T) {
 	}
 	if after.Annotations[constant.OpsRequestAnnotationKey] != cluster.Annotations[constant.OpsRequestAnnotationKey] {
 		t.Fatal("Running deletion removed its queue entry")
+	}
+}
+
+func TestRestartRejectsStalePending(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		cluster, ops := ownerTestObjects()
+		ops.Name = "restart-demo"
+		ops.Spec.Type = opsv1alpha1.RestartType
+		ops.Labels[constant.OpsRequestTypeLabelKey] = string(ops.Spec.Type)
+		ops.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "db"}}
+		ops.Status.Phase = opsv1alpha1.OpsPendingPhase
+		r := ownerTestReconciler(t)
+		base := fake.NewClientBuilder().WithScheme(r.Scheme).WithStatusSubresource(cluster, ops).WithObjects(cluster, ops).Build()
+		r.Client = base
+		recorder := record.NewFakeRecorder(20)
+		r.Recorder = recorder
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+		pending := &opsv1alpha1.OpsRequest{}
+		g.Expect(base.Get(ctx, req.NamespacedName, pending)).To(Succeed())
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(base.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+		g.Expect(ops.Status.StartTimestamp.IsZero()).To(BeFalse())
+		started := ops.Status.StartTimestamp
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+		g.Expect(recorder.Events).To(Receive(ContainSubstring(opsv1alpha1.ReasonValidateOpsRequestPassed)))
+		g.Expect(recorder.Events).To(Receive(ContainSubstring(opsv1alpha1.ReasonRestartStarted)))
+
+		// The Cluster watch wakes the request before the OpsRequest cache observes Creating.
+		time.Sleep(time.Second)
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
+			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if current, ok := obj.(*opsv1alpha1.OpsRequest); ok && key == req.NamespacedName {
+					pending.DeepCopyInto(current)
+					return nil
+				}
+				return cli.Get(ctx, key, obj, opts...)
+			},
+		})
+		_, err := r.Reconcile(ctx, req)
+		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "stale Pending returned %v", err)
+		g.Expect(recorder.Events).NotTo(Receive())
+		current := &opsv1alpha1.OpsRequest{}
+		g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
+		g.Expect(current.Status).To(Equal(ops.Status))
+
+		// Lose the Running write after the restart has reached the Cluster.
+		writeErr := errors.New("running status unavailable")
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, cli client.Client, name string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if op, ok := obj.(*opsv1alpha1.OpsRequest); ok && op.Status.Phase == opsv1alpha1.OpsRunningPhase {
+					return writeErr
+				}
+				return cli.SubResource(name).Patch(ctx, obj, patch, opts...)
+			},
+		})
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(err).To(MatchError(writeErr))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey]).To(Equal(started.Format(time.RFC3339)))
+		target := cluster.DeepCopy()
+		r.Client = base
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Spec).To(Equal(target.Spec))
+		g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
+		g.Expect(current.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		g.Expect(current.Status.StartTimestamp).To(Equal(started))
+
+		cluster.Status.Components["db"] = appsv1.ClusterComponentStatus{Phase: appsv1.RunningComponentPhase, ObservedGeneration: cluster.Generation, UpToDate: true}
+		g.Expect(base.Status().Update(ctx, cluster)).To(Succeed())
+		its := &workloads.InstanceSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "demo-db", Namespace: cluster.Namespace, Generation: 2},
+			Spec:       workloads.InstanceSetSpec{Replicas: ptr.To(int32(1))},
+			Status: workloads.InstanceSetStatus{ObservedGeneration: 2, InstanceStatus: []workloads.InstanceStatus{{
+				PodName: "demo-db-0", DesiredState: workloads.InstanceDesiredStateActive, CurrentState: workloads.InstanceCurrentStatePresent,
+				UpToDate: true, Ready: true, Available: true,
+			}}},
+		}
+		g.Expect(base.Create(ctx, its)).To(Succeed())
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
+		g.Expect(current.Status.Phase).To(Equal(opsv1alpha1.OpsSucceedPhase))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+	})
+}
+
+func TestHorizontalScalingPreparesConfigurationBeforeCreating(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%t", cancel), func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			cluster, ops := ownerTestObjects()
+			cluster.Spec.ComponentSpecs[0].Replicas = 2
+			cluster.Spec.ComponentSpecs[0].Instances = []appsv1.InstanceTemplate{{Name: "blue", Replicas: ptr.To(int32(1))}}
+			compDef := &appsv1.ComponentDefinition{ObjectMeta: metav1.ObjectMeta{Name: "database", Namespace: cluster.Namespace}}
+			ops.Name = "scale-demo"
+			ops.Spec.Type = opsv1alpha1.HorizontalScalingType
+			ops.Labels[constant.OpsRequestTypeLabelKey] = string(ops.Spec.Type)
+			ops.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{{
+				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "db"},
+				ScaleIn:      &opsv1alpha1.ScaleIn{OnlineInstancesToOffline: []string{"demo-db-blue-0"}},
+			}}
+			ops.Status.Phase = opsv1alpha1.OpsPendingPhase
+			its := &workloads.InstanceSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "demo-db", Namespace: cluster.Namespace, Labels: constant.GetCompLabels(cluster.Name, "db")},
+				Status: workloads.InstanceSetStatus{InstanceStatus: []workloads.InstanceStatus{
+					{PodName: "demo-db-0", DesiredState: workloads.InstanceDesiredStateActive, TemplateName: ptr.To("")},
+				}},
+			}
+			r := ownerTestReconciler(t)
+			base := fake.NewClientBuilder().WithScheme(r.Scheme).WithStatusSubresource(cluster, ops, its).WithObjects(cluster, ops, its, compDef).Build()
+			r.Client = base
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+			_, err := r.Reconcile(ctx, req)
+			g.Expect(ctrlutil.IsTargetError(err, ctrlutil.ErrorTypeNeedWaiting)).To(BeTrue(), "got %v", err)
+			g.Expect(base.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
+			g.Expect(ops.Status.LastConfiguration.Components).To(BeEmpty())
+			its.Status.InstanceStatus = append(its.Status.InstanceStatus, workloads.InstanceStatus{
+				PodName: "demo-db-blue-0", DesiredState: workloads.InstanceDesiredStateActive, TemplateName: ptr.To("blue"),
+			})
+			g.Expect(base.Status().Update(ctx, its)).To(Succeed())
+			g.Expect(r.parseRunningOpsRequestsForInstanceSet(ctx, its)).To(ContainElement(req))
+			if cancel {
+				// A cancellation arrives while the controller is preparing the allocation.
+				r.Client = interceptor.NewClient(base, interceptor.Funcs{
+					Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*workloads.InstanceSet); ok {
+							ops.Spec.Cancel = true
+							g.Expect(cli.Update(ctx, ops)).To(Succeed())
+						}
+						return cli.Get(ctx, key, obj, opts...)
+					},
+				})
+				_, err = r.Reconcile(ctx, req)
+				g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+				g.Expect(base.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+				g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
+				g.Expect(ops.Status.LastConfiguration.Components).To(BeEmpty())
+				r.Client = base
+				g.Expect(r.parseRunningOpsRequestsForInstanceSet(ctx, its)).To(ContainElement(req))
+			}
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(base.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			g.Expect(cluster.Spec.ComponentSpecs[0].Replicas).To(Equal(int32(2)))
+			if cancel {
+				g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCancelledPhase))
+				g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+				return
+			}
+			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+			last := ops.Status.LastConfiguration.Components["db"]
+			g.Expect(last.Replicas).To(HaveValue(Equal(int32(2))))
+			g.Expect(last.Instances).To(Equal([]opsv1alpha1.LastInstanceConfiguration{{Name: "demo-db-blue-0", TemplateName: "blue"}}))
+		})
 	}
 }
 

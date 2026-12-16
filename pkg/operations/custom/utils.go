@@ -250,6 +250,14 @@ func buildVarWithEnv(targetPod *corev1.Pod, container *corev1.Container, envName
 	return nil
 }
 
+func targetComponentName(comp *opsv1alpha1.CustomOpsComponent, targetPod *corev1.Pod) string {
+	if targetPod != nil {
+		// A sharding name identifies the group. The Pod identifies the individual shard.
+		return targetPod.Labels[constant.KBAppComponentLabelKey]
+	}
+	return comp.ComponentName
+}
+
 func buildActionPodEnv(reqCtx intctrlutil.RequestCtx,
 	cli client.Client,
 	cluster *appsv1.Cluster,
@@ -270,14 +278,8 @@ func buildActionPodEnv(reqCtx intctrlutil.RequestCtx,
 		},
 	}
 
-	componentName := compCustomItem.ComponentName
-	if targetPod != nil {
-		// "component" might be a shard component and the name is logical.
-		// we should get the real component name from the pod labels.
-		componentName = targetPod.Labels[constant.KBAppComponentLabelKey]
-	}
-
 	// inject component and componentDef envs
+	componentName := targetComponentName(compCustomItem, targetPod)
 	if err := buildComponentEnvs(reqCtx, cli, cluster, opsDef, &env, comp, componentName); err != nil {
 		return nil, err
 	}

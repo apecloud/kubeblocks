@@ -71,6 +71,7 @@ var _ = Describe("CustomOps", func() {
 		// namespaced
 		testapps.ClearResources(&testCtx, generics.OpsRequestSignature, inNS, ml)
 		testapps.ClearResources(&testCtx, generics.JobSignature, inNS, ml)
+		testapps.ClearResources(&testCtx, generics.ServiceAccountSignature, inNS, ml)
 		testapps.ClearResources(&testCtx, generics.ComponentSignature, inNS, ml)
 		testapps.ClearResources(&testCtx, generics.SecretSignature, inNS, ml)
 		testapps.ClearResources(&testCtx, generics.ConfigMapSignature, inNS, ml)
@@ -277,6 +278,12 @@ var _ = Describe("CustomOps", func() {
 		})
 
 		testCustomOps := func() {
+			sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+				Namespace: compObj.Namespace,
+				Name:      constant.GenerateDefaultServiceAccountNameNew(compObj.Name),
+			}}
+			Expect(testCtx.CreateObj(testCtx.Ctx, sa)).Should(Succeed())
+
 			By("create custom Ops")
 			params := []opsv1alpha1.Parameter{
 				{Name: requiredParam, Value: "select 1"},
@@ -298,6 +305,7 @@ var _ = Describe("CustomOps", func() {
 
 			By("mock job is completed, expect for ops phase is Succeed")
 			job := &jobList.Items[0]
+			Expect(job.Spec.Template.Spec.ServiceAccountName).Should(Equal(sa.Name))
 			Expect(job.Spec.Template.Spec.Tolerations).Should(HaveLen(1))
 			Expect(job.Spec.Template.Spec.Tolerations[0].Key).Should(Equal("test"))
 			Expect(job.Spec.Template.Spec.Containers[0].Image).Should(Equal("docker.io/apecloud/apecloud-mysql-server:8.0.30"))

@@ -895,6 +895,126 @@ var _ = Describe("OpsRequest Controller", func() {
 			Expect(sender.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
 		}
 
+		Context("when preemption requires disabling HA", func() {
+			var ha *corev1.ConfigMap
+			prepare := func(kind opsv1alpha1.OpsType) {
+				GinkgoHelper()
+				setup(kind)
+				ha = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+					Name: "ha", Namespace: b.Namespace, Annotations: map[string]string{"enable": "true"},
+				}}
+				b.Spec.Force = true
+				b.Annotations[constant.DisableHAAnnotationKey] = ha.Name
+				Expect(r.Update(ctx, b)).To(Succeed())
+				step(a)
+				step(a)
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+				step(b)
+			}
+
+			It("keeps HA enabled if a waiting Stop is deleted", func() {
+				prepare(opsv1alpha1.StopType)
+				Expect(r.Create(ctx, ha)).To(Succeed())
+				notify(a, b)
+				remove(b)
+				step(a)
+				reload(ha, cluster)
+				Expect(ha.Annotations["enable"]).To(Equal("true"))
+				Expect(cluster.Spec.ComponentSpecs[0].Stop).To(BeNil())
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			})
+
+			It("retries a missing config and a rejected update without preempting Restart", func() {
+				prepare(opsv1alpha1.RestartType)
+				for range 3 {
+					Expect(step(b).RequeueAfter).To(BeNumerically(">", 0))
+					reload(a)
+					Expect(a.Annotations).NotTo(HaveKey(constant.PreemptRequestPrefix + string(b.UID)))
+				}
+				Expect(r.Create(ctx, ha)).To(Succeed())
+				denied := errors.New("HA update rejected")
+				worker := *r
+				worker.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+					Update: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						if _, ok := obj.(*corev1.ConfigMap); ok {
+							return denied
+						}
+						return cli.Update(ctx, obj, opts...)
+					},
+				})
+				_, err := worker.Reconcile(ctx, request(b))
+				Expect(err).To(MatchError(denied))
+				reload(a, ha)
+				Expect(a.Annotations).NotTo(HaveKey(constant.PreemptRequestPrefix + string(b.UID)))
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+				Expect(ha.Annotations["enable"]).To(Equal("true"))
+				finishHandoff(a, b)
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+			})
+
+			It("consumes a cancelled target's acknowledgement while another target is blocked by HA", func() {
+				prepare(opsv1alpha1.StopType)
+				c := a.DeepCopy()
+				c.Name, c.UID, c.ResourceVersion = "restart-c", "uid-c", ""
+				c.Status = opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsPendingPhase}
+				Expect(r.Create(ctx, c)).To(Succeed())
+				step(c)
+				step(b)
+				Expect(b.Annotations[constant.PreemptWaitAnnotationKey]).To(ContainSubstring(string(c.UID)))
+				c.Spec.Cancel = true
+				Expect(r.Update(ctx, c)).To(Succeed())
+				step(c)
+				Expect(c.Status.Phase).To(Equal(opsv1alpha1.OpsCancelledPhase))
+
+				Expect(step(b).RequeueAfter).To(BeNumerically(">", 0))
+				step(c)
+				reload(a, b)
+				Expect(a.Annotations).NotTo(HaveKey(constant.PreemptRequestPrefix + string(b.UID)))
+				Expect(b.Annotations).To(HaveKey(constant.PreemptAckPrefix + string(c.UID)))
+				Expect(step(b).RequeueAfter).To(BeNumerically(">", 0))
+				Expect(b.Annotations).NotTo(HaveKey(constant.PreemptAckPrefix + string(c.UID)))
+				Expect(b.Annotations[constant.PreemptWaitAnnotationKey]).To(ContainSubstring(string(a.UID)))
+				Expect(b.Annotations[constant.PreemptWaitAnnotationKey]).NotTo(ContainSubstring(string(c.UID)))
+			})
+
+			It("withdraws a stale notification and retries it after HA recovers", func() {
+				prepare(opsv1alpha1.StopType)
+				Expect(r.Create(ctx, ha)).To(Succeed())
+				notify(a, b)
+				reload(ha)
+				Expect(ha.Annotations["enable"]).To(Equal("true"))
+				Expect(r.Delete(ctx, ha)).To(Succeed())
+				step(a)
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+				Expect(a.Annotations).To(Equal(map[string]string{"keep": "a"}))
+				Expect(step(b).RequeueAfter).To(BeNumerically(">", 0))
+				reload(a)
+				Expect(a.Annotations).NotTo(HaveKey(constant.PreemptRequestPrefix + string(b.UID)))
+				Expect(b.Annotations[constant.PreemptWaitAnnotationKey]).NotTo(BeEmpty())
+				ha.ResourceVersion = ""
+				Expect(r.Create(ctx, ha)).To(Succeed())
+				notify(a, b)
+				step(a)
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+				By("allowing dequeue and acknowledgement even when HA disappears again")
+				Expect(r.Delete(ctx, ha)).To(Succeed())
+				step(a)
+				step(a)
+				reload(b)
+				Expect(b.Annotations).To(HaveKey(constant.PreemptAckPrefix + string(a.UID)))
+				step(b)
+				Expect(step(b).RequeueAfter).To(BeNumerically(">", 0))
+				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+				ha.ResourceVersion = ""
+				Expect(r.Create(ctx, ha)).To(Succeed())
+				step(b)
+				reload(ha, cluster)
+				Expect(ha.Annotations["enable"]).To(Equal("false"))
+				Expect(cluster.Spec.ComponentSpecs[0].Stop).To(HaveValue(BeTrue()))
+				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			})
+		})
+
 		It("rejects a stale Running write and retries a lost acknowledgement after dequeue", func() {
 			setup(opsv1alpha1.RestartType)
 			step(a)
@@ -1199,6 +1319,56 @@ var _ = Describe("OpsRequest Controller", func() {
 				remove(a)
 				step(b)
 				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			})
+
+			It("recovers through a chain of dequeued Restarts behind a dependent Stop", func() {
+				setup(opsv1alpha1.RestartType)
+				aux := cluster.Spec.ComponentSpecs[0]
+				aux.Name = "aux"
+				cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, aux)
+				Expect(r.Update(ctx, cluster)).To(Succeed())
+				c := b.DeepCopy()
+				c.Name, c.UID, c.ResourceVersion = "restart-c", "uid-c", ""
+				c.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "aux"}}
+				Expect(r.Create(ctx, c)).To(Succeed())
+				b.Spec.RestartList = append(b.Spec.RestartList, c.Spec.RestartList...)
+				Expect(r.Update(ctx, b)).To(Succeed())
+				d := a.DeepCopy()
+				d.Name, d.UID, d.ResourceVersion = "stop-d", "uid-d", ""
+				d.Spec.Type, d.Spec.RestartList = opsv1alpha1.StopType, nil
+				d.Labels = map[string]string{constant.AppInstanceLabelKey: cluster.Name, constant.OpsRequestTypeLabelKey: string(d.Spec.Type)}
+				d.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] = c.Name
+
+				By("saving C's wait for B and B's wait for A before notifying either target")
+				step(a)
+				step(b)
+				step(b)
+				step(c)
+				step(c)
+				Expect(c.Annotations[constant.PreemptWaitAnnotationKey]).To(ContainSubstring(string(b.UID)))
+				Expect(c.Annotations[constant.PreemptWaitAnnotationKey]).NotTo(ContainSubstring(string(a.UID)))
+				interruptCreating(a)
+				interruptCreating(b)
+				reload(cluster)
+				cluster.Spec.ComponentSpecs = cluster.Spec.ComponentSpecs[:1]
+				Expect(r.Update(ctx, cluster)).To(Succeed())
+				interruptStatus(c, opsv1alpha1.OpsFailedPhase)
+				Expect(queue()).To(BeEmpty())
+				cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, aux)
+				Expect(r.Update(ctx, cluster)).To(Succeed())
+
+				By("admitting D while it still depends on C")
+				Expect(r.Create(ctx, d)).To(Succeed())
+				step(d)
+				Expect(d.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
+				Expect(queue()).To(ConsistOf(HaveField("InQueue", false)))
+				step(c)
+				step(b)
+				Expect(restartTime()).To(BeEmpty())
+				step(a)
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+				Expect(restartTime()).NotTo(BeEmpty())
+				Expect(queue()).To(ConsistOf(HaveField("Name", d.Name)))
 			})
 
 			It("resumes while two queued Stops hold locks and depend on this Restart", func() {

@@ -86,12 +86,19 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 		return intctrlutil.ResultToP(intctrlutil.Reconciled())
 	}
 
-	// A Restart waiting for another operation must not disable HA yet.
-	if opsRequest.Spec.Type == opsv1alpha1.RestartType {
+	// Finish preemption before disabling HA for the action.
+	switch opsRequest.Spec.Type {
+	case opsv1alpha1.RestartType:
 		err = waitForPreemption(reqCtx.Ctx, cli, opsRes)
+	case opsv1alpha1.StopType:
+		err = prepareStopPreemption(reqCtx, cli, opsRes)
 	}
 	if err == nil {
-		if err = updateHAConfigIfNecessary(reqCtx, cli, opsRes.OpsRequest, "false"); err != nil {
+		if err = updateHAConfigIfNecessary(reqCtx, cli, opsRequest, "false"); err != nil {
+			// The controller ignores NotFound and does not watch HA ConfigMaps.
+			if apierrors.IsNotFound(err) && opsRes.UsesCooperativePreemption() {
+				return intctrlutil.ResultToP(intctrlutil.RequeueAfter(time.Second, reqCtx.Log, err.Error()))
+			}
 			return nil, err
 		}
 		err = opsBehaviour.OpsHandler.Action(reqCtx, cli, opsRes)

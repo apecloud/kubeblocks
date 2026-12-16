@@ -168,6 +168,7 @@ func waitForPreemption(ctx context.Context, cli client.Client, res *OpsResource)
 		return waitForRestartRecovery(ctx, cli, res, queue)
 	}
 	updated := by.DeepCopy()
+	var firstErr error
 	targets := readWait(res.Cluster, by)
 	if len(targets) == 0 {
 		for i, record := range queue {
@@ -192,8 +193,10 @@ func waitForPreemption(ctx context.Context, cli client.Client, res *OpsResource)
 		pending := make([]preemptionTarget, 0, len(targets))
 		for _, target := range targets {
 			done, err := reconcilePreemptionTarget(ctx, cli, res, policy, queue, sender, target)
-			if err != nil {
-				return err
+			// A blocked notification must not prevent other targets from
+			// acknowledging their exit or leave their ACKs unconsumed.
+			if err != nil && firstErr == nil {
+				firstErr = err
 			}
 			if done {
 				delete(updated.Annotations, constant.PreemptAckPrefix+string(target.UID))
@@ -211,6 +214,9 @@ func waitForPreemption(ctx context.Context, cli client.Client, res *OpsResource)
 	}
 	if err := patchPreemption(ctx, cli, by, updated); err != nil {
 		return err
+	}
+	if firstErr != nil {
+		return firstErr
 	}
 	// Also rescan on the next pass after consuming the last ack.
 	return intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting, "waiting for preemption of %v", targets)
@@ -258,14 +264,82 @@ func waitForRestartRecovery(ctx context.Context, cli client.Client, res *OpsReso
 		// Pending requests can hold the lock while waiting for this
 		// Restart, directly or through another queued dependency.
 		if peer.Status.Phase == opsv1alpha1.OpsPendingPhase {
-			deps := strings.Split(peer.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey], ",")
-			if slices.Contains(deps, res.OpsRequest.Name) || anyDependentOpsInQueue(queue, peer) {
+			waiting, err := waitsForRecoveringRestart(ctx, cli, res, queue, peer)
+			if err != nil {
+				return err
+			}
+			if waiting {
 				continue
 			}
 		}
 		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting, "waiting for active operation %s", entry.Name)
 	}
 	return nil
+}
+
+// A Pending lock holder may depend on a dequeued Restart which is itself
+// waiting for us through one or more persisted handoffs. Follow only those
+// handoffs, never the dependencies of unrelated operations.
+func waitsForRecoveringRestart(ctx context.Context, cli client.Client, res *OpsResource, queue []opsv1alpha1.OpsRecorder, peer *opsv1alpha1.OpsRequest) (bool, error) {
+	deps := peer.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey]
+	if deps == "" {
+		return false, nil
+	}
+	if anyDependentOpsInQueue(queue, peer) {
+		return true, nil
+	}
+	var pending []preemptionTarget
+	for _, name := range strings.Split(deps, ",") {
+		if name == res.OpsRequest.Name {
+			return true, nil
+		}
+		if name != "" {
+			pending = append(pending, preemptionTarget{Name: name})
+		}
+	}
+	seen := make(map[types.UID]bool)
+	for len(pending) > 0 {
+		ref := pending[0]
+		pending = pending[1:]
+		if seen[ref.UID] {
+			continue
+		}
+		if i, _ := GetOpsRecorderFromSlice(queue, ref.Name); i >= 0 {
+			continue
+		}
+		op, err := res.preemptionPeer(ctx, cli, ref.Name)
+		if err != nil {
+			return false, err
+		}
+		if op == nil || op.Spec.Type != opsv1alpha1.RestartType || op.Status.Phase != opsv1alpha1.OpsCreatingPhase ||
+			!op.DeletionTimestamp.IsZero() || (ref.UID != "" && ref.UID != op.UID) {
+			continue
+		}
+		seen[op.UID] = true
+		for _, target := range readWait(res.Cluster, op) {
+			if target.UID == "" {
+				continue
+			}
+			if target.Name == res.OpsRequest.Name && target.UID == res.OpsRequest.UID {
+				return true, nil
+			}
+			pending = append(pending, target)
+		}
+	}
+	return false, nil
+}
+
+// Check the same update the sender will make before its action, without
+// disabling HA while it waits for a peer to leave the queue.
+func checkPreemptionHA(ctx context.Context, cli client.Client, by *opsv1alpha1.OpsRequest) error {
+	if _, ok := by.Annotations[constant.DisableHAAnnotationKey]; !ok {
+		return nil
+	}
+	err := updateHAConfigIfNecessary(intctrlutil.RequestCtx{Ctx: ctx}, client.NewDryRunClient(cli), by, "false")
+	if apierrors.IsNotFound(err) {
+		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting, "waiting for HA configuration: %v", err)
+	}
+	return err
 }
 
 func reconcilePreemptionTarget(ctx context.Context, cli client.Client, res *OpsResource, policy *preemptionPolicy,
@@ -292,9 +366,19 @@ func reconcilePreemptionTarget(ctx context.Context, cli client.Client, res *OpsR
 	if target.IsComplete() && ack == preemptionJSON(preemptionMessage{target.Name, by.UID, res.Cluster.UID, target.Status.Phase}) {
 		return index < 0, nil
 	}
+	key := constant.PreemptRequestPrefix + string(by.UID)
+	msg := preemptionJSON(preemptionMessage{Name: by.Name, TargetUID: target.UID, ClusterUID: res.Cluster.UID})
+	if target.Annotations[key] == msg {
+		return false, nil
+	}
+	// Terminal peers still need to acknowledge their exit even if HA is unavailable.
+	if !target.IsComplete() {
+		if err := checkPreemptionHA(ctx, cli, by); err != nil {
+			return false, err
+		}
+	}
 	updated := target.DeepCopy()
-	setPreemptionAnnotation(updated, constant.PreemptRequestPrefix+string(by.UID),
-		preemptionJSON(preemptionMessage{Name: by.Name, TargetUID: target.UID, ClusterUID: res.Cluster.UID}))
+	setPreemptionAnnotation(updated, key, msg)
 	if err := patchPreemption(ctx, cli, target, updated); err != nil && !apierrors.IsNotFound(err) {
 		return false, err
 	}
@@ -386,6 +470,12 @@ func reconcilePreemption(ctx context.Context, cli client.Client, res *OpsResourc
 			continue
 		}
 		if sender < first {
+			// HA may have changed since notification. Drop only this request
+			// so the sender's persisted wait can trigger a fresh notification.
+			if err := checkPreemptionHA(ctx, cli, by); err != nil {
+				delete(updated.Annotations, key)
+				continue
+			}
 			first, winner = sender, by
 		}
 	}

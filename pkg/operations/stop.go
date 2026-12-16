@@ -64,48 +64,55 @@ func alreadyStopping(cluster *appsv1.Cluster) bool {
 	return cluster.Status.Phase == appsv1.StoppedClusterPhase || cluster.Status.Phase == appsv1.StoppingClusterPhase
 }
 
-// Action sets stop on the requested component specs and sharding templates.
-func (stop StopOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
-	var (
-		cluster  = opsRes.Cluster
-		stopList = opsRes.OpsRequest.Spec.StopList
-	)
-
-	// if the cluster is already stopping or stopped, return
-	if alreadyStopping(cluster) {
+func prepareStopPreemption(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
+	if alreadyStopping(opsRes.Cluster) {
 		return nil
 	}
+	stopList := opsRes.OpsRequest.Spec.StopList
 	// Check admission first, then abort conflicting Starts before yielding
 	// for a Restart. A Start left in Creating can itself abort this Stop.
 	if _, _, err := preemptionQueue(opsRes); err != nil {
 		return err
 	}
 	compOpsHelper := newComponentOpsHelper(stopList)
+	checkedHA := false
 	if err := abortEarlierOpsRequestWithSameKind(reqCtx, cli, opsRes, []opsv1alpha1.OpsType{opsv1alpha1.HorizontalScalingType,
 		opsv1alpha1.StartType, opsv1alpha1.VerticalScalingType},
 		func(earlierOps *opsv1alpha1.OpsRequest) (bool, error) {
-			if len(stopList) == 0 {
-				// stop all components
-				return true, nil
+			matches := len(stopList) == 0
+			if !matches {
+				switch earlierOps.Spec.Type {
+				case opsv1alpha1.VerticalScalingType:
+					matches = hasIntersectionCompOpsList(compOpsHelper.componentOpsSet, earlierOps.Spec.VerticalScalingList)
+				case opsv1alpha1.HorizontalScalingType:
+					matches = hasIntersectionCompOpsList(compOpsHelper.componentOpsSet, earlierOps.Spec.HorizontalScalingList)
+				case opsv1alpha1.StartType:
+					matches = len(earlierOps.Spec.StartList) == 0 || hasIntersectionCompOpsList(compOpsHelper.componentOpsSet, earlierOps.Spec.StartList)
+				}
 			}
-			switch earlierOps.Spec.Type {
-			case opsv1alpha1.VerticalScalingType:
-				return hasIntersectionCompOpsList(compOpsHelper.componentOpsSet, earlierOps.Spec.VerticalScalingList), nil
-			case opsv1alpha1.HorizontalScalingType:
-				return hasIntersectionCompOpsList(compOpsHelper.componentOpsSet, earlierOps.Spec.HorizontalScalingList), nil
-			case opsv1alpha1.StartType:
-				return len(earlierOps.Spec.StartList) == 0 || hasIntersectionCompOpsList(compOpsHelper.componentOpsSet, earlierOps.Spec.StartList), nil
+			if matches && !checkedHA {
+				if err := checkPreemptionHA(reqCtx.Ctx, cli, opsRes.OpsRequest); err != nil {
+					return false, err
+				}
+				checkedHA = true
 			}
-			return false, nil
+			return matches, nil
 		}); err != nil {
 		return err
 	}
 
 	// The preceding aborts may have changed the queue and our position.
-	if err := waitForPreemption(reqCtx.Ctx, cli, opsRes); err != nil {
-		return err
-	}
+	return waitForPreemption(reqCtx.Ctx, cli, opsRes)
+}
 
+// Action sets stop on the requested component specs and sharding templates.
+func (stop StopOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
+	cluster := opsRes.Cluster
+	if alreadyStopping(cluster) {
+		return nil
+	}
+	stopList := opsRes.OpsRequest.Spec.StopList
+	compOpsHelper := newComponentOpsHelper(stopList)
 	stopComp := func(compSpec *appsv1.ClusterComponentSpec, clusterCompName string) {
 		if len(stopList) > 0 {
 			if _, ok := compOpsHelper.componentOpsSet[clusterCompName]; !ok {

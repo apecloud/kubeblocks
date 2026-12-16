@@ -7,11 +7,11 @@ pr_branch_prefixes='feature/|bugfix/|release/|hotfix/|support/|releasing/|depend
 usage() {
   cat >&2 <<USAGE
 Usage:
-  scripts/codex-safe-git.sh push [branch]
-  scripts/codex-safe-git.sh cherry-pick [options] <commit>...
-  scripts/codex-safe-git.sh cherry-pick --continue|--skip|--abort|--quit
+  scripts/agent-safe-git.sh push [branch]
+  scripts/agent-safe-git.sh cherry-pick [options] <commit>...
+  scripts/agent-safe-git.sh cherry-pick --continue|--skip|--abort|--quit
 
-Safe Git operations used by Codex in this repository.
+Set AGENT_SAFE_GIT_DRY_RUN=1 to print the Git command without running it.
 
 Push branch prefixes: $pr_branch_prefixes
 Protected branch names, including main, master, and release-1.1, are rejected.
@@ -56,7 +56,7 @@ safe_push() {
     return 2
   fi
 
-  if [[ "${CODEX_SAFE_GIT_DRY_RUN:-${CODEX_SAFE_PUSH_DRY_RUN:-}}" == "1" ]]; then
+  if [[ "${AGENT_SAFE_GIT_DRY_RUN:-${AGENT_SAFE_PUSH_DRY_RUN:-}}" == "1" ]]; then
     printf 'git push origin %s\n' "$branch"
     return 0
   fi
@@ -75,7 +75,7 @@ safe_cherry_pick() {
         echo "Refusing cherry-pick: $1 must be used alone." >&2
         return 2
       fi
-      if [[ "${CODEX_SAFE_GIT_DRY_RUN:-}" == "1" ]]; then
+      if [[ "${AGENT_SAFE_GIT_DRY_RUN:-}" == "1" ]]; then
         printf 'git cherry-pick %s\n' "$1"
         return 0
       fi
@@ -133,7 +133,7 @@ safe_cherry_pick() {
     return 2
   fi
 
-  if [[ "${CODEX_SAFE_GIT_DRY_RUN:-}" == "1" ]]; then
+  if [[ "${AGENT_SAFE_GIT_DRY_RUN:-}" == "1" ]]; then
     printf 'git cherry-pick'
     printf ' %q' "$@"
     printf '\n'

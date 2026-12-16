@@ -3,12 +3,12 @@ set -euo pipefail
 
 targets='help all fmt vet goimports generate manifests test-go-generate manager-go-generate client-sdk-gen mod-download mod-vendor module doc api-doc manager dataprotection kbagent helmhook build-checks test test-fast race cover-report check-license-header lint'
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
-  echo 'Usage: scripts/codex-make.sh [--dry-run] [--log /tmp/file.log] <target>...'
+  echo 'Usage: scripts/agent-make.sh [--dry-run] [--log /tmp/file.log] <target>...'
   printf 'Supported targets: %s\n' "$targets"
   exit 0
 fi
 
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/codex-validation-common.sh"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/agent-validation-common.sh"
 shift "$wrapper_argc"
 if (( $# == 0 )); then
   echo 'Specify at least one make target' >&2

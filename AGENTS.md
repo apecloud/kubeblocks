@@ -52,13 +52,13 @@ Use the wrappers from this repository's [scripts directory](scripts/) or the hos
 
 | Operation | Wrapper | Arguments |
 | --- | --- | --- |
-| Go tests | [codex-go-test.sh](scripts/codex-go-test.sh) | `[--log /tmp/task-tests.log] [go test args...]` |
-| Full lint | [codex-go-lint.sh](scripts/codex-go-lint.sh) or [codex-make.sh](scripts/codex-make.sh) | `[--log /tmp/task-lint.log]` for the lint wrapper, or `[--log /tmp/task-lint.log] lint` for the make wrapper |
-| Supported make targets | [codex-make.sh](scripts/codex-make.sh) | `[--log /tmp/task-make.log] <target>...` |
-| Push an authorized branch | [codex-safe-git.sh](scripts/codex-safe-git.sh) | `push [branch]` |
-| Cherry-pick and state transitions | [codex-safe-git.sh](scripts/codex-safe-git.sh) | `cherry-pick <commit>...` or `cherry-pick --continue\|--skip\|--abort\|--quit` |
+| Go tests | [agent-go-test.sh](scripts/agent-go-test.sh) | `[--log /tmp/task-tests.log] [go test args...]` |
+| Full lint | [agent-go-lint.sh](scripts/agent-go-lint.sh) or [agent-make.sh](scripts/agent-make.sh) | `[--log /tmp/task-lint.log]` for the lint wrapper, or `[--log /tmp/task-lint.log] lint` for the make wrapper |
+| Supported make targets | [agent-make.sh](scripts/agent-make.sh) | `[--log /tmp/task-make.log] <target>...` |
+| Push an authorized branch | [agent-safe-git.sh](scripts/agent-safe-git.sh) | `push [branch]` |
+| Cherry-pick and state transitions | [agent-safe-git.sh](scripts/agent-safe-git.sh) | `cherry-pick <commit>...` or `cherry-pick --continue\|--skip\|--abort\|--quit` |
 
 - Invoke the resolved absolute wrapper path directly. Put `--log` before arguments or targets and use a task-specific path under `/tmp`. The wrapper captures output and preserves the exit status. Avoid shell nesting, pipes, or redirections around these commands.
 - The Go wrapper uses a stable, per-user Go cache by default and respects `GOCACHE`. Set `KUBEBUILDER_ASSETS` to the installed envtest binaries when the suite needs them and they are outside envtest's default location. Run the full `make lint` target through a wrapper. Check the make wrapper's `--help` for supported targets.
-- Use the Git wrapper for all pushes and cherry-picks. It accepts the [PR branch prefixes](.github/workflows/pull-request-check.yml) and rejects pushes to protected branch names such as `main`, `master`, and `release-1.1`. Ask the user if a protected push or a cherry-pick option rejected by the wrapper is required. [codex-safe-push.sh](scripts/codex-safe-push.sh) is a push alias.
-- Try supported commands under the normal sandbox. When execution needs escalation, request the narrowest applicable approval for the actual command. [codex-permissions.sh](scripts/codex-permissions.sh) can print a reviewable proposal for common actions. Treat execution permission, approval of a design, and authorization to update remote branches or PRs as separate decisions.
+- Use the Git wrapper for all pushes and cherry-picks. It accepts the [PR branch prefixes](.github/workflows/pull-request-check.yml) and rejects pushes to protected branch names such as `main`, `master`, and `release-1.1`. Ask the user if a protected push or a cherry-pick option rejected by the wrapper is required. [agent-safe-push.sh](scripts/agent-safe-push.sh) is a push alias.
+- Try supported commands under the normal sandbox. When execution needs escalation, request the narrowest applicable approval for the actual command. For Codex, [codex-permissions.sh](scripts/codex-permissions.sh) can print a reviewable proposal for common actions. Treat execution permission, approval of a design, and authorization to update remote branches or PRs as separate decisions.

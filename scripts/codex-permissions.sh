@@ -28,22 +28,22 @@ fi
 
 if [[ "${1:-}" == list && $# == 1 ]]; then
   cat <<'ACTIONS'
-test         Go tests through codex-go-test.sh (test code may run subprocesses).
-lint         Full make lint through codex-go-lint.sh (also generates code).
-generate     codex-make.sh with generate as its first target.
-manifests    codex-make.sh with manifests as its first target.
-push         Push through codex-safe-git.sh push (writes to origin).
-cherry-pick  Cherry-pick through codex-safe-git.sh (changes the worktree/index).
+test         Go tests through agent-go-test.sh (test code may run subprocesses).
+lint         Full make lint through agent-go-lint.sh (also generates code).
+generate     agent-make.sh with generate as its first target.
+manifests    agent-make.sh with manifests as its first target.
+push         Push through agent-safe-git.sh push (writes to origin).
+cherry-pick  Cherry-pick through agent-safe-git.sh (changes the worktree/index).
 ACTIONS
   exit 0
 fi
 
 action="${1:-}"
 case "$action" in
-  test) wrapper=codex-go-test.sh; subcommand= ;;
-  lint) wrapper=codex-go-lint.sh; subcommand= ;;
-  generate|manifests) wrapper=codex-make.sh; subcommand="$action" ;;
-  push|cherry-pick) wrapper=codex-safe-git.sh; subcommand="$action" ;;
+  test) wrapper=agent-go-test.sh; subcommand= ;;
+  lint) wrapper=agent-go-lint.sh; subcommand= ;;
+  generate|manifests) wrapper=agent-make.sh; subcommand="$action" ;;
+  push|cherry-pick) wrapper=agent-safe-git.sh; subcommand="$action" ;;
   *) printf 'Unsupported action: %s\n' "$action" >&2; usage >&2; exit 2 ;;
 esac
 shift
@@ -79,15 +79,15 @@ if [[ ! -f "$wrapper_path" || ! -x "$wrapper_path" ]]; then
 fi
 case "$action" in
   test|lint|generate|manifests)
-    companion="${wrapper_dir}codex-validation-common.sh"
+    companion="${wrapper_dir}agent-validation-common.sh"
     if [[ ! -f "$companion" || ! -r "$companion" ]]; then
-      echo 'Required companion codex-validation-common.sh is missing.' >&2
+      echo 'Required companion agent-validation-common.sh is missing.' >&2
       exit 2
     fi
     ;;
 esac
-if [[ "$action" == lint && ( ! -f "${wrapper_dir}codex-make.sh" || ! -x "${wrapper_dir}codex-make.sh" ) ]]; then
-  echo 'Required companion codex-make.sh is missing or not executable.' >&2
+if [[ "$action" == lint && ( ! -f "${wrapper_dir}agent-make.sh" || ! -x "${wrapper_dir}agent-make.sh" ) ]]; then
+  echo 'Required companion agent-make.sh is missing or not executable.' >&2
   exit 2
 fi
 
@@ -106,7 +106,7 @@ case "$action" in
     echo 'Scope: the full make lint wrapper; lint also runs code generation and may fetch tools.'
     ;;
   generate|manifests)
-    printf 'Scope: codex-make.sh %s and following supported target arguments.\n' "$action"
+    printf 'Scope: agent-make.sh %s and following supported target arguments.\n' "$action"
     echo 'Place the target immediately after the wrapper; --log before the target does not match this prefix.'
     echo 'Generation can update tracked files and fetch build tools.'
     ;;

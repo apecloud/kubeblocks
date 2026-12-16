@@ -58,20 +58,26 @@ func PatchOpsStatusWithOpsDeepCopy(ctx context.Context,
 	condition ...*metav1.Condition) error {
 
 	opsRequest := opsRes.OpsRequest
-	patch := client.MergeFrom(opsRequestDeepCopy)
 	for _, v := range condition {
-		if v == nil {
-			continue
+		if v != nil {
+			opsRequest.SetStatusCondition(*v)
 		}
-		opsRequest.SetStatusCondition(*v)
-		// emit an event
-		eventType := corev1.EventTypeNormal
-		if phase == opsv1alpha1.OpsFailedPhase {
-			eventType = corev1.EventTypeWarning
-		}
-		opsRes.Recorder.Event(opsRequest, eventType, v.Reason, v.Message)
 	}
 	opsRequest.Status.Phase = phase
+	if phase == opsv1alpha1.OpsCreatingPhase {
+		if opsRequest.Status.StartTimestamp.IsZero() {
+			opsRequest.Status.StartTimestamp = metav1.Now()
+		}
+		// A stale Pending reconcile must not replace the committed start time or configuration.
+		patch := client.MergeFromWithOptions(opsRequestDeepCopy, client.MergeFromWithOptimisticLock{})
+		if err := cli.Status().Patch(ctx, opsRequest, patch); err != nil {
+			return err
+		}
+		recordOpsEvents(opsRes, condition)
+		return nil
+	}
+
+	recordOpsEvents(opsRes, condition)
 	if opsRequest.IsComplete(phase) {
 		opsRequest.Status.CompletionTimestamp = metav1.Time{Time: time.Now()}
 		// when OpsRequest is completed, remove it from annotation
@@ -79,10 +85,19 @@ func PatchOpsStatusWithOpsDeepCopy(ctx context.Context,
 			return err
 		}
 	}
-	if phase == opsv1alpha1.OpsCreatingPhase && opsRequest.Status.StartTimestamp.IsZero() {
-		opsRequest.Status.StartTimestamp = metav1.Time{Time: time.Now()}
+	return cli.Status().Patch(ctx, opsRequest, client.MergeFrom(opsRequestDeepCopy))
+}
+
+func recordOpsEvents(opsRes *OpsResource, conditions []*metav1.Condition) {
+	eventType := corev1.EventTypeNormal
+	if opsRes.OpsRequest.Status.Phase == opsv1alpha1.OpsFailedPhase {
+		eventType = corev1.EventTypeWarning
 	}
-	return cli.Status().Patch(ctx, opsRequest, patch)
+	for _, condition := range conditions {
+		if condition != nil {
+			opsRes.Recorder.Event(opsRes.OpsRequest, eventType, condition.Reason, condition.Message)
+		}
+	}
 }
 
 // PatchOpsStatus patches OpsRequest.status
@@ -136,19 +151,28 @@ func GetOpsRecorderFromSlice(opsRequestSlice []opsv1alpha1.OpsRecorder,
 	return -1, opsv1alpha1.OpsRecorder{}
 }
 
-// patchOpsRequestToCreating patches OpsRequest.status.phase to Running
 func patchOpsRequestToCreating(reqCtx intctrlutil.RequestCtx,
 	cli client.Client,
 	opsRes *OpsResource,
-	opsDeepCoy *opsv1alpha1.OpsRequest,
 	opsHandler OpsHandler) error {
-	var condition *metav1.Condition
-	validatePassCondition := opsv1alpha1.NewValidatePassedCondition(opsRes.OpsRequest.Name)
-	condition, err := opsHandler.ActionStartedCondition(reqCtx, cli, opsRes)
+	// The controller flushes status changes on errors. Keep the whole preparation
+	// private until the Creating patch succeeds.
+	original := opsRes.OpsRequest
+	candidate := *opsRes
+	candidate.OpsRequest = original.DeepCopy()
+	if err := opsHandler.SaveLastConfiguration(reqCtx, cli, &candidate); err != nil {
+		return err
+	}
+	condition, err := opsHandler.ActionStartedCondition(reqCtx, cli, &candidate)
 	if err != nil {
 		return err
 	}
-	return PatchOpsStatusWithOpsDeepCopy(reqCtx.Ctx, cli, opsRes, opsDeepCoy, opsv1alpha1.OpsCreatingPhase, validatePassCondition, condition)
+	if err := PatchOpsStatusWithOpsDeepCopy(reqCtx.Ctx, cli, &candidate, original, opsv1alpha1.OpsCreatingPhase,
+		opsv1alpha1.NewValidatePassedCondition(original.Name), condition); err != nil {
+		return err
+	}
+	*original = *candidate.OpsRequest
+	return nil
 }
 
 // isOpsRequestFailedPhase checks the OpsRequest phase is Failed

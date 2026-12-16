@@ -22,6 +22,8 @@ Apply all relevant questions when a bounded change combines stages.
 
 Return feedback to the stage that owns the decision. A test can reveal a wrong expectation or design assumption worth revisiting upstream.
 
+In every implementation review and re-review, assess functional correctness and design quality separately. Even when tests pass, read the final diff against the base without relying on the history of fixes. What supported behavior would break if a new state, fallback, or coordination step were removed? Check whether a simpler fix at the source preserves that behavior, including recovery. Flag remnants of discarded designs and distinguish them from required migration paths. Explain the concrete cost or risk of excess complexity. Treat a preference for a simpler alternative alone as non-blocking.
+
 ## Select a review guide
 
 Start with the reported path and use the guide for the affected behavior. The stage questions cover changes outside these cases.

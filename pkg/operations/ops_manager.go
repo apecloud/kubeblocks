@@ -151,12 +151,7 @@ func (opsMgr *OpsManager) doPreConditionAndTransPhaseToCreating(reqCtx intctrlut
 			return intctrlutil.NewFatalError(err.Error())
 		}
 	}
-	opsDeepCopy := opsRes.OpsRequest.DeepCopy()
-	// save last configuration into status.lastConfiguration
-	if err = opsBehaviour.OpsHandler.SaveLastConfiguration(reqCtx, cli, opsRes); err != nil {
-		return err
-	}
-	return patchOpsRequestToCreating(reqCtx, cli, opsRes, opsDeepCopy, opsBehaviour.OpsHandler)
+	return patchOpsRequestToCreating(reqCtx, cli, opsRes, opsBehaviour.OpsHandler)
 }
 
 // Reconcile entry function when OpsRequest.status.phase is Running.

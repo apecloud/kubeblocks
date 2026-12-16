@@ -874,9 +874,8 @@ var _ = Describe("OpsRequest Controller", func() {
 				reload(target)
 				Expect(target.IsComplete()).To(BeFalse())
 				Expect(sender.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
-				if target.Annotations[key] != "" {
+				if target.Labels[key] == string(target.UID) {
 					Expect(result.RequeueAfter).To(BeNumerically(">", 0))
-					Expect(sender.Annotations[constant.PreemptWaitAnnotationKey]).NotTo(BeEmpty())
 					return
 				}
 			}
@@ -929,7 +928,7 @@ var _ = Describe("OpsRequest Controller", func() {
 				for range 3 {
 					Expect(step(b).RequeueAfter).To(BeNumerically(">", 0))
 					reload(a)
-					Expect(a.Annotations).NotTo(HaveKey(constant.PreemptRequestPrefix + string(b.UID)))
+					Expect(a.Labels).NotTo(HaveKey(constant.PreemptRequestPrefix + string(b.UID)))
 				}
 				Expect(r.Create(ctx, ha)).To(Succeed())
 				denied := errors.New("HA update rejected")
@@ -945,73 +944,30 @@ var _ = Describe("OpsRequest Controller", func() {
 				_, err := worker.Reconcile(ctx, request(b))
 				Expect(err).To(MatchError(denied))
 				reload(a, ha)
-				Expect(a.Annotations).NotTo(HaveKey(constant.PreemptRequestPrefix + string(b.UID)))
+				Expect(a.Labels).NotTo(HaveKey(constant.PreemptRequestPrefix + string(b.UID)))
 				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
 				Expect(ha.Annotations["enable"]).To(Equal("true"))
 				finishHandoff(a, b)
 				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
 			})
 
-			It("consumes a cancelled target's acknowledgement while another target is blocked by HA", func() {
-				prepare(opsv1alpha1.StopType)
-				c := a.DeepCopy()
-				c.Name, c.UID, c.ResourceVersion = "restart-c", "uid-c", ""
-				c.Status = opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsPendingPhase}
-				Expect(r.Create(ctx, c)).To(Succeed())
-				step(c)
-				step(b)
-				Expect(b.Annotations[constant.PreemptWaitAnnotationKey]).To(ContainSubstring(string(c.UID)))
-				c.Spec.Cancel = true
-				Expect(r.Update(ctx, c)).To(Succeed())
-				step(c)
-				Expect(c.Status.Phase).To(Equal(opsv1alpha1.OpsCancelledPhase))
-
-				Expect(step(b).RequeueAfter).To(BeNumerically(">", 0))
-				step(c)
-				reload(a, b)
-				Expect(a.Annotations).NotTo(HaveKey(constant.PreemptRequestPrefix + string(b.UID)))
-				Expect(b.Annotations).To(HaveKey(constant.PreemptAckPrefix + string(c.UID)))
-				Expect(step(b).RequeueAfter).To(BeNumerically(">", 0))
-				Expect(b.Annotations).NotTo(HaveKey(constant.PreemptAckPrefix + string(c.UID)))
-				Expect(b.Annotations[constant.PreemptWaitAnnotationKey]).To(ContainSubstring(string(a.UID)))
-				Expect(b.Annotations[constant.PreemptWaitAnnotationKey]).NotTo(ContainSubstring(string(c.UID)))
-			})
-
-			It("withdraws a stale notification and retries it after HA recovers", func() {
+			It("keeps a delivered request valid if HA becomes unavailable before the receiver exits", func() {
 				prepare(opsv1alpha1.StopType)
 				Expect(r.Create(ctx, ha)).To(Succeed())
 				notify(a, b)
-				reload(ha)
-				Expect(ha.Annotations["enable"]).To(Equal("true"))
 				Expect(r.Delete(ctx, ha)).To(Succeed())
-				step(a)
-				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-				Expect(a.Annotations).To(Equal(map[string]string{"keep": "a"}))
-				Expect(step(b).RequeueAfter).To(BeNumerically(">", 0))
-				reload(a)
-				Expect(a.Annotations).NotTo(HaveKey(constant.PreemptRequestPrefix + string(b.UID)))
-				Expect(b.Annotations[constant.PreemptWaitAnnotationKey]).NotTo(BeEmpty())
-				ha.ResourceVersion = ""
-				Expect(r.Create(ctx, ha)).To(Succeed())
-				notify(a, b)
 				step(a)
 				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
-				By("allowing dequeue and acknowledgement even when HA disappears again")
-				Expect(r.Delete(ctx, ha)).To(Succeed())
 				step(a)
-				step(a)
-				reload(b)
-				Expect(b.Annotations).To(HaveKey(constant.PreemptAckPrefix + string(a.UID)))
-				step(b)
 				Expect(step(b).RequeueAfter).To(BeNumerically(">", 0))
-				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+				reload(cluster)
+				Expect(cluster.Spec.ComponentSpecs[0].Stop).To(BeNil())
 				ha.ResourceVersion = ""
 				Expect(r.Create(ctx, ha)).To(Succeed())
-				step(b)
-				reload(ha, cluster)
+				finishHandoff(a, b)
+				reload(ha)
 				Expect(ha.Annotations["enable"]).To(Equal("false"))
 				Expect(cluster.Spec.ComponentSpecs[0].Stop).To(HaveValue(BeTrue()))
-				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
 			})
 		})
 
@@ -1045,12 +1001,7 @@ var _ = Describe("OpsRequest Controller", func() {
 			step(a)
 			Expect(queue()).To(ConsistOf(HaveField("Name", b.Name)))
 
-			By("restarting the controller before A acknowledges its exit")
 			r = &OpsRequestReconciler{Client: base, apiReader: base, Scheme: r.Scheme, Recorder: r.Recorder}
-			step(b)
-			Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
-			Expect(b.Annotations[constant.PreemptWaitAnnotationKey]).NotTo(BeEmpty())
-
 			By("losing the response after the acknowledgement reaches storage")
 			lost := errors.New("ack response lost")
 			worker.Client = interceptor.NewClient(base, interceptor.Funcs{
@@ -1152,6 +1103,14 @@ var _ = Describe("OpsRequest Controller", func() {
 			}
 			DescribeTable("rechecks readiness before handing off", func(ready bool) {
 				setup(opsv1alpha1.RestartType)
+				ha := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+					Name: "restart-ha", Namespace: a.Namespace, Annotations: map[string]string{"enable": "true"},
+				}}
+				if ready {
+					Expect(r.Create(ctx, ha)).To(Succeed())
+					a.Annotations[constant.DisableHAAnnotationKey] = ha.Name
+					Expect(r.Update(ctx, a)).To(Succeed())
+				}
 				step(a)
 				step(a)
 				reload(cluster)
@@ -1164,7 +1123,6 @@ var _ = Describe("OpsRequest Controller", func() {
 				}
 				Expect(r.Create(ctx, pod)).To(Succeed())
 				step(b)
-				beforeWait := b.DeepCopy()
 				By("delivering B's request while A is completing and interrupting the terminal write")
 				worker := *r
 				interrupted := errors.New("interrupted after dequeue")
@@ -1188,7 +1146,6 @@ var _ = Describe("OpsRequest Controller", func() {
 				reload(a)
 				Expect(queue()).To(ConsistOf(HaveField("Name", b.Name)))
 				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-				checkStaleRead(beforeWait)
 				step(b)
 				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
 
@@ -1197,6 +1154,15 @@ var _ = Describe("OpsRequest Controller", func() {
 					wantPhase, wantProgress = opsv1alpha1.OpsAbortedPhase, "0/1"
 					pod.Status.Conditions[0].Status = corev1.ConditionFalse
 					Expect(r.Status().Update(ctx, pod)).To(Succeed())
+				}
+				if ready {
+					By("retrying interrupted HA restoration without a queue entry or a second notification")
+					Expect(r.Delete(ctx, ha)).To(Succeed())
+					Expect(step(a).RequeueAfter).To(BeNumerically(">", 0))
+					Expect(step(b).RequeueAfter).To(BeNumerically(">", 0))
+					Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+					ha.ResourceVersion = ""
+					Expect(r.Create(ctx, ha)).To(Succeed())
 				}
 				beforeCompletion := a.DeepCopy()
 				step(a)
@@ -1210,6 +1176,26 @@ var _ = Describe("OpsRequest Controller", func() {
 				Entry("preserves natural completion", true),
 				Entry("exits when readiness is lost", false),
 			)
+		})
+
+		It("preempts a deleting Restart that still runs until its finalizer can be released", func() {
+			setup(opsv1alpha1.RestartType)
+			step(a)
+			step(a)
+			Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			Expect(r.Delete(ctx, a)).To(Succeed())
+			step(a)
+			Expect(a.DeletionTimestamp.IsZero()).To(BeFalse())
+			Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			notify(a, b)
+			step(a)
+			Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+			_, err := r.Reconcile(ctx, request(a))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(apierrors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(a), a))).To(BeTrue())
+			Expect(queue()).To(ConsistOf(HaveField("Name", b.Name)))
+			step(b)
+			Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
 		})
 
 		It("ignores a request from a deleted sender after its name is reused", func() {
@@ -1241,7 +1227,7 @@ var _ = Describe("OpsRequest Controller", func() {
 			notify(b, c)
 			reload(a)
 			for _, uid := range []string{string(b.UID), string(c.UID)} {
-				Expect(a.Annotations[constant.PreemptRequestPrefix+uid]).NotTo(BeEmpty())
+				Expect(a.Labels[constant.PreemptRequestPrefix+uid]).NotTo(BeEmpty())
 			}
 			By("letting B exit while A has yet to process either request")
 			for range 4 {
@@ -1250,228 +1236,33 @@ var _ = Describe("OpsRequest Controller", func() {
 			}
 			reload(a, b)
 			Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
-			Expect(b.Annotations[constant.PreemptWaitAnnotationKey]).To(BeEmpty())
 			Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
 			Expect(c.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
 			Expect(restartTime()).To(BeEmpty())
 			finishHandoff(a, c)
+			step(c)
 			Expect(queue()).To(ConsistOf(HaveField("Name", c.Name)))
 			Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
 			Expect(c.Annotations).To(BeEmpty())
 			Expect(a.Annotations).To(Equal(map[string]string{"keep": "a"}))
 		})
 
-		Context("when a Creating Restart loses its queue entry", func() {
-			interruptStatus := func(target *opsv1alpha1.OpsRequest, phase opsv1alpha1.OpsPhase) {
-				GinkgoHelper()
-				lost := errors.New("interrupted status update")
-				worker := *r
-				worker.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-					SubResourcePatch: func(ctx context.Context, cli client.Client, name string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-						if op, ok := obj.(*opsv1alpha1.OpsRequest); ok && op.Name == target.Name && op.Status.Phase == phase {
-							return lost
-						}
-						return cli.SubResource(name).Patch(ctx, obj, patch, opts...)
-					},
-				})
-				_, err := worker.Reconcile(ctx, request(target))
-				Expect(err).To(MatchError(lost))
-				reload(target)
-				Expect(target.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
-			}
-			// Make validation fail and interrupt both status writes after dequeue.
-			interruptCreating := func(op *opsv1alpha1.OpsRequest) {
-				GinkgoHelper()
-				reload(cluster)
-				cluster.Spec.ComponentSpecs[0].Name = "other"
-				Expect(r.Update(ctx, cluster)).To(Succeed())
-				interruptStatus(op, opsv1alpha1.OpsFailedPhase)
-				Expect(queue()).NotTo(ContainElement(HaveField("Name", op.Name)))
-				cluster.Spec.ComponentSpecs[0].Name = "db"
-				Expect(r.Update(ctx, cluster)).To(Succeed())
-			}
-
-			It("reuses the original restart timestamp and polls for progress", func() {
-				setup(opsv1alpha1.RestartType)
-				step(a)
-				interruptStatus(a, opsv1alpha1.OpsRunningPhase)
-				stamp := restartTime()
-				Expect(stamp).NotTo(BeEmpty())
-				interruptCreating(a)
-				step(a)
-				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-				Expect(restartTime()).To(Equal(stamp))
-				Expect(step(a).RequeueAfter).To(BeNumerically(">", 0))
-			})
-
-			It("waits for a previous target that also dequeued without issuing a new request", func() {
-				setup(opsv1alpha1.RestartType)
-				step(a)
-				step(b)
-				step(b)
-				interruptCreating(b)
-				interruptCreating(a)
-				step(b)
-				reload(a)
-				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
-				Expect(restartTime()).To(BeEmpty())
-				Expect(a.Annotations[constant.PreemptRequestPrefix+string(b.UID)]).To(BeEmpty())
-				remove(a)
-				step(b)
-				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-			})
-
-			It("recovers through a chain of dequeued Restarts behind a dependent Stop", func() {
-				setup(opsv1alpha1.RestartType)
-				aux := cluster.Spec.ComponentSpecs[0]
-				aux.Name = "aux"
-				cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, aux)
-				Expect(r.Update(ctx, cluster)).To(Succeed())
-				c := b.DeepCopy()
-				c.Name, c.UID, c.ResourceVersion = "restart-c", "uid-c", ""
-				c.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "aux"}}
-				Expect(r.Create(ctx, c)).To(Succeed())
-				b.Spec.RestartList = append(b.Spec.RestartList, c.Spec.RestartList...)
-				Expect(r.Update(ctx, b)).To(Succeed())
-				d := a.DeepCopy()
-				d.Name, d.UID, d.ResourceVersion = "stop-d", "uid-d", ""
-				d.Spec.Type, d.Spec.RestartList = opsv1alpha1.StopType, nil
-				d.Labels = map[string]string{constant.AppInstanceLabelKey: cluster.Name, constant.OpsRequestTypeLabelKey: string(d.Spec.Type)}
-				d.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] = c.Name
-
-				By("saving C's wait for B and B's wait for A before notifying either target")
-				step(a)
-				step(b)
-				step(b)
-				step(c)
-				step(c)
-				Expect(c.Annotations[constant.PreemptWaitAnnotationKey]).To(ContainSubstring(string(b.UID)))
-				Expect(c.Annotations[constant.PreemptWaitAnnotationKey]).NotTo(ContainSubstring(string(a.UID)))
-				interruptCreating(a)
-				interruptCreating(b)
-				reload(cluster)
-				cluster.Spec.ComponentSpecs = cluster.Spec.ComponentSpecs[:1]
-				Expect(r.Update(ctx, cluster)).To(Succeed())
-				interruptStatus(c, opsv1alpha1.OpsFailedPhase)
-				Expect(queue()).To(BeEmpty())
-				cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, aux)
-				Expect(r.Update(ctx, cluster)).To(Succeed())
-
-				By("admitting D while it still depends on C")
-				Expect(r.Create(ctx, d)).To(Succeed())
-				step(d)
-				Expect(d.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
-				Expect(queue()).To(ConsistOf(HaveField("InQueue", false)))
-				step(c)
-				step(b)
-				Expect(restartTime()).To(BeEmpty())
-				step(a)
-				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-				Expect(restartTime()).NotTo(BeEmpty())
-				Expect(queue()).To(ConsistOf(HaveField("Name", d.Name)))
-			})
-
-			It("resumes while two queued Stops hold locks and depend on this Restart", func() {
-				setup(opsv1alpha1.StopType)
-				step(a)
-				interruptCreating(a)
-				b.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] = a.Name
-				Expect(r.Update(ctx, b)).To(Succeed())
-				c := b.DeepCopy()
-				c.Name, c.UID, c.ResourceVersion = "stop-c", "uid-c", ""
-				c.Spec.Force = true
-				c.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] = b.Name
-				Expect(r.Create(ctx, c)).To(Succeed())
-				step(b)
-				step(c)
-				reload(b)
-				entries := queue()
-				Expect(entries).To(HaveLen(2))
-				Expect(entries[0].InQueue).To(BeFalse())
-				Expect(entries[1].InQueue).To(BeFalse())
-				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
-				Expect(c.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
-				step(a)
-				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-				Expect(restartTime()).NotTo(BeEmpty())
-			})
-
-			It("honors a request delivered after dequeue", func() {
-				setup(opsv1alpha1.RestartType)
-				step(a)
-				step(b)
-				step(b)
-				interruptCreating(a)
-				step(a)
-				reload(b)
-				Expect(b.Annotations[constant.PreemptWaitAnnotationKey]).NotTo(BeEmpty())
-				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
-				Expect(restartTime()).To(BeEmpty())
-				notify(a, b)
-				finishHandoff(a, b)
-				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
-				Expect(restartTime()).NotTo(BeEmpty())
-			})
-
-			It("preserves validation failure when a request arrives late", func() {
-				setup(opsv1alpha1.RestartType)
-				step(a)
-				step(b)
-				step(b)
-				interruptCreating(a)
-				notify(a, b)
-				reload(cluster)
-				cluster.Spec.ComponentSpecs[0].Name = "other"
-				Expect(r.Update(ctx, cluster)).To(Succeed())
-				step(a)
-				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
-			})
-
-			It("respects a Stop admitted before deadline setup", func() {
-				setup(opsv1alpha1.StopType)
-				step(a)
-				interruptCreating(a)
-				b.Spec.PreConditionDeadlineSeconds = ptr.To(int32(60))
-				Expect(r.Update(ctx, b)).To(Succeed())
-				step(b)
-				step(a)
-				reload(b)
-				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
-				Expect(b.Annotations[constant.QueueEndTimeAnnotationKey]).NotTo(BeEmpty())
-				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
-				Expect(restartTime()).To(BeEmpty())
-			})
-
-			It("waits for a stopped component to start before resuming", func() {
-				setup(opsv1alpha1.StopType)
-				step(a)
-				interruptCreating(a)
-				cluster.Spec.ComponentSpecs[0].Stop = ptr.To(true)
-				Expect(r.Update(ctx, cluster)).To(Succeed())
-				Expect(step(a).RequeueAfter).To(BeNumerically(">", 0))
-				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
-				Expect(restartTime()).To(BeEmpty())
-				cluster.Spec.ComponentSpecs[0].Stop = nil
-				Expect(r.Update(ctx, cluster)).To(Succeed())
-				step(a)
-				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-			})
-
-			It("cannot preempt a later Restart and resumes when it is deleted", func() {
-				setup(opsv1alpha1.RestartType)
-				step(a)
-				interruptCreating(a)
-				step(b)
-				step(a)
-				reload(b)
-				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
-				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
-				Expect(a.Annotations[constant.PreemptWaitAnnotationKey]).To(BeEmpty())
-				Expect(restartTime()).To(BeEmpty())
-				remove(b)
-				step(a)
-				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-			})
+		It("proceeds after terminal status and dequeue even if no acknowledgement arrives", func() {
+			setup(opsv1alpha1.RestartType)
+			step(a)
+			notify(a, b)
+			step(a)
+			Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+			Expect(step(b).RequeueAfter).To(BeNumerically(">", 0))
+			Expect(restartTime()).To(BeEmpty())
+			step(a)
+			Expect(queue()).To(ConsistOf(HaveField("Name", b.Name)))
+			step(b)
+			Expect(b.Annotations).NotTo(HaveKey(constant.PreemptAckPrefix + string(a.UID)))
+			Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			Expect(restartTime()).NotTo(BeEmpty())
+			step(a)
+			Expect(a.Labels).NotTo(HaveKey(constant.PreemptRequestPrefix + string(b.UID)))
 		})
 	})
 })

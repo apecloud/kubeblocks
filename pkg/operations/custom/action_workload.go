@@ -197,8 +197,9 @@ func (w *WorkloadAction) buildPodSpec(actionCtx ActionContext,
 		// using the component sa.
 		podSpec.ServiceAccountName = w.Comp.ServiceAccountName
 	default:
+		fullCompName := constant.GenerateClusterComponentName(w.Cluster.Name, targetComponentName(w.CustomCompOps, targetPod))
 		saKey := client.ObjectKey{Namespace: w.Cluster.Namespace,
-			Name: constant.GenerateDefaultServiceAccountName(w.Comp.ComponentDef)}
+			Name: constant.GenerateDefaultServiceAccountNameNew(fullCompName)}
 		if exists, _ := intctrlutil.CheckResourceExists(actionCtx.ReqCtx.Ctx, actionCtx.Client, saKey, &corev1.ServiceAccount{}); exists {
 			podSpec.ServiceAccountName = saKey.Name
 		}

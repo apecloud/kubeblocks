@@ -1203,6 +1203,515 @@ var _ = Describe("OpsRequest Controller", func() {
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops1))).ShouldNot(Equal(opsv1alpha1.OpsPendingPhase))
 		})
 	})
+
+	Context("Restart preemption", func() {
+		// Drive each worker separately so a competing reconcile can run at a specific API write.
+		var (
+			r       *OpsRequestReconciler
+			cluster *appsv1.Cluster
+			a, b    *opsv1alpha1.OpsRequest
+		)
+
+		setup := func(kind opsv1alpha1.OpsType) {
+			GinkgoHelper()
+			cluster, b = ownerTestObjects()
+			a = b.DeepCopy()
+			a.Name, a.UID = "restart-a", "uid-a"
+			a.Annotations = map[string]string{"keep": "a"}
+			a.Spec.Type = opsv1alpha1.RestartType
+			a.Labels[constant.OpsRequestTypeLabelKey] = string(a.Spec.Type)
+			a.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "db"}}
+			a.Status.Phase = opsv1alpha1.OpsPendingPhase
+			if kind == opsv1alpha1.RestartType {
+				b = a.DeepCopy()
+				b.Spec.Force = true
+			}
+			b.Name, b.UID = "request-b", "uid-b"
+			b.Annotations = map[string]string{"keep": "b"}
+			b.Status.Phase = opsv1alpha1.OpsPendingPhase
+			scheme := k8sClient.Scheme()
+			base := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(cluster, a).
+				WithObjects(cluster, a, b).Build()
+			r = &OpsRequestReconciler{Client: base, apiReader: base, Scheme: scheme, Recorder: record.NewFakeRecorder(100)}
+		}
+		reload := func(objects ...client.Object) {
+			GinkgoHelper()
+			for _, obj := range objects {
+				Expect(r.Get(ctx, client.ObjectKeyFromObject(obj), obj)).To(Succeed())
+			}
+		}
+		queue := func() []opsv1alpha1.OpsRecorder {
+			GinkgoHelper()
+			reload(cluster)
+			entries, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+			Expect(err).NotTo(HaveOccurred())
+			return entries
+		}
+		restartTime := func() string {
+			GinkgoHelper()
+			reload(cluster)
+			return cluster.Spec.ComponentSpecs[0].Annotations[constant.RestartAnnotationKey]
+		}
+		request := func(op *opsv1alpha1.OpsRequest) reconcile.Request {
+			return reconcile.Request{NamespacedName: client.ObjectKeyFromObject(op)}
+		}
+		step := func(op *opsv1alpha1.OpsRequest) reconcile.Result {
+			GinkgoHelper()
+			result, err := r.Reconcile(ctx, request(op))
+			Expect(err).NotTo(HaveOccurred())
+			reload(op)
+			return result
+		}
+		remove := func(op *opsv1alpha1.OpsRequest) {
+			GinkgoHelper()
+			Expect(r.Delete(ctx, op)).To(Succeed())
+			_, err := r.Reconcile(ctx, request(op))
+			Expect(err).NotTo(HaveOccurred())
+		}
+		notify := func(target, sender *opsv1alpha1.OpsRequest) {
+			GinkgoHelper()
+			key := constant.PreemptRequestPrefix + string(sender.UID)
+			for range 5 {
+				result := step(sender)
+				reload(target)
+				Expect(target.IsComplete()).To(BeFalse())
+				Expect(sender.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+				if target.Annotations[key] != "" {
+					Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+					Expect(sender.Annotations[constant.PreemptWaitAnnotationKey]).NotTo(BeEmpty())
+					return
+				}
+			}
+			Fail("the sender did not notify the target")
+		}
+		finishHandoff := func(target, sender *opsv1alpha1.OpsRequest) {
+			GinkgoHelper()
+			for range 6 {
+				step(target)
+				step(sender)
+				if sender.Status.Phase == opsv1alpha1.OpsRunningPhase {
+					break
+				}
+			}
+			reload(target, cluster)
+			Expect(sender.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		}
+
+		It("rejects a stale Running write and retries a lost acknowledgement after dequeue", func() {
+			setup(opsv1alpha1.RestartType)
+			step(a)
+			By("delivering B's request after A updates the Cluster but before A publishes Running")
+			base := r.Client.(client.WithWatch)
+			worker := *r
+			worker.Client = interceptor.NewClient(base, interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, cli client.Client, name string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if op, ok := obj.(*opsv1alpha1.OpsRequest); ok && op.Status.Phase == opsv1alpha1.OpsRunningPhase {
+						notify(a, b)
+					}
+					return cli.SubResource(name).Patch(ctx, obj, patch, opts...)
+				},
+			})
+			_, err := worker.Reconcile(ctx, request(a))
+			Expect(apierrors.IsConflict(err)).To(BeTrue(), "stale Running write returned %v", err)
+			reload(a)
+			Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+			Expect(restartTime()).NotTo(BeEmpty())
+
+			By("committing Aborted before releasing the queue entry")
+			step(a)
+			Expect(queue()).To(HaveLen(2))
+			Expect(a.IsComplete()).To(BeTrue())
+			Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+			completed := a.Status.CompletionTimestamp
+			Expect(completed.IsZero()).To(BeFalse())
+			step(a)
+			Expect(queue()).To(ConsistOf(HaveField("Name", b.Name)))
+
+			By("restarting the controller before A acknowledges its exit")
+			r = &OpsRequestReconciler{Client: base, apiReader: base, Scheme: r.Scheme, Recorder: r.Recorder}
+			step(b)
+			Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+			Expect(b.Annotations[constant.PreemptWaitAnnotationKey]).NotTo(BeEmpty())
+
+			By("losing the response after the acknowledgement reaches storage")
+			lost := errors.New("ack response lost")
+			worker.Client = interceptor.NewClient(base, interceptor.Funcs{
+				Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if err := cli.Patch(ctx, obj, patch, opts...); err != nil {
+						return err
+					}
+					if obj.GetName() == b.Name {
+						return lost
+					}
+					return nil
+				},
+			})
+			_, err = worker.Reconcile(ctx, request(a))
+			Expect(err).To(MatchError(lost))
+			reload(b)
+			Expect(b.Annotations[constant.PreemptAckPrefix+string(a.UID)]).NotTo(BeEmpty())
+			for range 3 {
+				step(b)
+				step(a)
+			}
+			reload(b)
+			Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+			Expect(a.Status.CompletionTimestamp).To(Equal(completed))
+			Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			Expect(a.Annotations).To(Equal(map[string]string{"keep": "a"}))
+			Expect(b.Annotations).To(Equal(map[string]string{"keep": "b"}))
+		})
+
+		Context("when Stop preempts a pending Restart", func() {
+			BeforeEach(func() { setup(opsv1alpha1.StopType) })
+			checkStop := func() {
+				GinkgoHelper()
+				notify(a, b)
+				reload(cluster)
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
+				Expect(ptr.Deref(cluster.Spec.ComponentSpecs[0].Stop, false)).To(BeFalse())
+				finishHandoff(a, b)
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+				Expect(cluster.Spec.ComponentSpecs[0].Stop).To(HaveValue(BeTrue()))
+				Expect(restartTime()).To(BeEmpty())
+			}
+
+			It("aborts a conflicting Start before waiting for Restart", func() {
+				start := b.DeepCopy()
+				start.Name, start.UID, start.ResourceVersion = "start", "uid-start", ""
+				start.Spec.Type = opsv1alpha1.StartType
+				start.Labels[constant.OpsRequestTypeLabelKey] = string(opsv1alpha1.StartType)
+				Expect(r.Create(ctx, start)).To(Succeed())
+				b.Spec.Force = true
+				Expect(r.Update(ctx, b)).To(Succeed())
+				step(start)
+				step(a)
+				step(b)
+				reload(start, a)
+				Expect(start.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
+				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+				By("resuming Start as soon as Stop yields")
+				step(b)
+				step(start)
+				reload(b, cluster)
+				Expect(start.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+				Expect(ptr.Deref(cluster.Spec.ComponentSpecs[0].Stop, false)).To(BeFalse())
+				checkStop()
+			})
+
+			It("also waits for a Restart queued after Stop", func() {
+				step(b)
+				step(a)
+				checkStop()
+			})
+		})
+
+		Context("when natural completion is interrupted after dequeue", func() {
+			checkStaleRead := func(stale *opsv1alpha1.OpsRequest) {
+				GinkgoHelper()
+				worker := *r
+				worker.apiReader = r.Client
+				worker.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+					Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if op, ok := obj.(*opsv1alpha1.OpsRequest); ok && key == client.ObjectKeyFromObject(stale) {
+							stale.DeepCopyInto(op)
+							return nil
+						}
+						return cli.Get(ctx, key, obj, opts...)
+					},
+					Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+						return errors.New("stale reconcile attempted a Cluster update")
+					},
+					SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+						return errors.New("stale reconcile attempted a status change")
+					},
+				})
+				result, err := worker.Reconcile(ctx, request(stale))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+			}
+			DescribeTable("rechecks readiness before handing off", func(ready bool) {
+				setup(opsv1alpha1.RestartType)
+				step(a)
+				step(a)
+				reload(cluster)
+				cluster.Status.Components["db"] = appsv1.ClusterComponentStatus{
+					Phase: appsv1.RunningComponentPhase, ObservedGeneration: cluster.Generation, UpToDate: true,
+				}
+				Expect(r.Status().Update(ctx, cluster)).To(Succeed())
+				its := &workloads.InstanceSet{
+					ObjectMeta: metav1.ObjectMeta{Namespace: a.Namespace, Name: constant.GenerateClusterComponentName(cluster.Name, "db")},
+					Spec:       workloads.InstanceSetSpec{Replicas: ptr.To(int32(1))},
+					Status: workloads.InstanceSetStatus{InstanceStatus: []workloads.InstanceStatus{{
+						PodName: "demo-db-0", DesiredState: workloads.InstanceDesiredStateActive,
+						CurrentState: workloads.InstanceCurrentStatePresent, UpToDate: true, Ready: true, Available: true,
+					}}},
+				}
+				Expect(r.Create(ctx, its)).To(Succeed())
+				step(b)
+				beforeWait := b.DeepCopy()
+				By("delivering B's request while A is completing and interrupting the terminal write")
+				worker := *r
+				interrupted := errors.New("interrupted after dequeue")
+				worker.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+					Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						err := cli.Get(ctx, key, obj, opts...)
+						if key == client.ObjectKeyFromObject(a) {
+							notify(a, b)
+						}
+						return err
+					},
+					SubResourcePatch: func(ctx context.Context, cli client.Client, name string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						if op, ok := obj.(*opsv1alpha1.OpsRequest); ok && op.Status.Phase == opsv1alpha1.OpsSucceedPhase {
+							return interrupted
+						}
+						return cli.SubResource(name).Patch(ctx, obj, patch, opts...)
+					},
+				})
+				_, err := worker.Reconcile(ctx, request(a))
+				Expect(err).To(MatchError(interrupted))
+				reload(a)
+				Expect(queue()).To(ConsistOf(HaveField("Name", b.Name)))
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+				checkStaleRead(beforeWait)
+				step(b)
+				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+
+				wantPhase, wantProgress := opsv1alpha1.OpsSucceedPhase, "1/1"
+				if !ready {
+					wantPhase, wantProgress = opsv1alpha1.OpsAbortedPhase, "0/1"
+					its.Status.InstanceStatus[0].Ready = false
+					its.Status.InstanceStatus[0].Available = false
+					Expect(r.Update(ctx, its)).To(Succeed())
+				}
+				beforeCompletion := a.DeepCopy()
+				step(a)
+				Expect(a.Status.Phase).To(Equal(wantPhase))
+				Expect(a.Status.Progress).To(Equal(wantProgress))
+				Expect(a.Status.CompletionTimestamp.IsZero()).To(BeFalse())
+				checkStaleRead(beforeCompletion)
+				finishHandoff(a, b)
+				Expect(a.Status.Phase).To(Equal(wantPhase))
+			},
+				Entry("preserves natural completion", true),
+				Entry("exits when readiness is lost", false),
+			)
+		})
+
+		It("ignores a request from a deleted sender after its name is reused", func() {
+			setup(opsv1alpha1.RestartType)
+			step(a)
+			notify(a, b)
+			remove(b)
+			b.UID, b.ResourceVersion, b.Status = "replacement", "", opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsPendingPhase}
+			b.Annotations = nil
+			Expect(r.Create(ctx, b)).To(Succeed())
+			step(b)
+			step(a)
+			step(a)
+			reload(b)
+			Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			Expect(a.Annotations).To(Equal(map[string]string{"keep": "a"}))
+			Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+		})
+
+		It("keeps C waiting for A even after B acknowledges C", func() {
+			setup(opsv1alpha1.RestartType)
+			step(a)
+			notify(a, b)
+			c := b.DeepCopy()
+			c.Name, c.UID, c.ResourceVersion = "restart-c", "uid-c", ""
+			c.Status = opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsPendingPhase}
+			c.Annotations = nil
+			Expect(r.Create(ctx, c)).To(Succeed())
+			notify(b, c)
+			reload(a)
+			for _, uid := range []string{string(b.UID), string(c.UID)} {
+				Expect(a.Annotations[constant.PreemptRequestPrefix+uid]).NotTo(BeEmpty())
+			}
+			By("letting B exit while A has yet to process either request")
+			for range 4 {
+				step(b)
+				step(c)
+			}
+			reload(a, b)
+			Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+			Expect(b.Annotations[constant.PreemptWaitAnnotationKey]).To(BeEmpty())
+			Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+			Expect(c.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+			Expect(restartTime()).To(BeEmpty())
+			finishHandoff(a, c)
+			Expect(queue()).To(ConsistOf(HaveField("Name", c.Name)))
+			Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+			Expect(c.Annotations).To(BeEmpty())
+			Expect(a.Annotations).To(Equal(map[string]string{"keep": "a"}))
+		})
+
+		Context("when a Creating Restart loses its queue entry", func() {
+			interruptStatus := func(target *opsv1alpha1.OpsRequest, phase opsv1alpha1.OpsPhase) {
+				GinkgoHelper()
+				lost := errors.New("interrupted status update")
+				worker := *r
+				worker.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+					SubResourcePatch: func(ctx context.Context, cli client.Client, name string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						if op, ok := obj.(*opsv1alpha1.OpsRequest); ok && op.Name == target.Name && op.Status.Phase == phase {
+							return lost
+						}
+						return cli.SubResource(name).Patch(ctx, obj, patch, opts...)
+					},
+				})
+				_, err := worker.Reconcile(ctx, request(target))
+				Expect(err).To(MatchError(lost))
+				reload(target)
+				Expect(target.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+			}
+			// Make validation fail and interrupt both status writes after dequeue.
+			interruptCreating := func(op *opsv1alpha1.OpsRequest) {
+				GinkgoHelper()
+				reload(cluster)
+				cluster.Spec.ComponentSpecs[0].Name = "other"
+				Expect(r.Update(ctx, cluster)).To(Succeed())
+				interruptStatus(op, opsv1alpha1.OpsFailedPhase)
+				Expect(queue()).NotTo(ContainElement(HaveField("Name", op.Name)))
+				cluster.Spec.ComponentSpecs[0].Name = "db"
+				Expect(r.Update(ctx, cluster)).To(Succeed())
+			}
+
+			It("reuses the original restart timestamp and polls for progress", func() {
+				setup(opsv1alpha1.RestartType)
+				step(a)
+				interruptStatus(a, opsv1alpha1.OpsRunningPhase)
+				stamp := restartTime()
+				Expect(stamp).NotTo(BeEmpty())
+				interruptCreating(a)
+				step(a)
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+				Expect(restartTime()).To(Equal(stamp))
+				Expect(step(a).RequeueAfter).To(BeNumerically(">", 0))
+			})
+
+			It("waits for a previous target that also dequeued without issuing a new request", func() {
+				setup(opsv1alpha1.RestartType)
+				step(a)
+				step(b)
+				step(b)
+				interruptCreating(b)
+				interruptCreating(a)
+				step(b)
+				reload(a)
+				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+				Expect(restartTime()).To(BeEmpty())
+				Expect(a.Annotations[constant.PreemptRequestPrefix+string(b.UID)]).To(BeEmpty())
+				remove(a)
+				step(b)
+				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			})
+
+			It("resumes while two queued Stops hold locks and depend on this Restart", func() {
+				setup(opsv1alpha1.StopType)
+				step(a)
+				interruptCreating(a)
+				b.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] = a.Name
+				Expect(r.Update(ctx, b)).To(Succeed())
+				c := b.DeepCopy()
+				c.Name, c.UID, c.ResourceVersion = "stop-c", "uid-c", ""
+				c.Spec.Force = true
+				c.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] = b.Name
+				Expect(r.Create(ctx, c)).To(Succeed())
+				step(b)
+				step(c)
+				reload(b)
+				entries := queue()
+				Expect(entries).To(HaveLen(2))
+				Expect(entries[0].InQueue).To(BeFalse())
+				Expect(entries[1].InQueue).To(BeFalse())
+				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
+				Expect(c.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
+				step(a)
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+				Expect(restartTime()).NotTo(BeEmpty())
+			})
+
+			It("honors a request delivered after dequeue", func() {
+				setup(opsv1alpha1.RestartType)
+				step(a)
+				step(b)
+				step(b)
+				interruptCreating(a)
+				step(a)
+				reload(b)
+				Expect(b.Annotations[constant.PreemptWaitAnnotationKey]).NotTo(BeEmpty())
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+				Expect(restartTime()).To(BeEmpty())
+				notify(a, b)
+				finishHandoff(a, b)
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+				Expect(restartTime()).NotTo(BeEmpty())
+			})
+
+			It("preserves validation failure when a request arrives late", func() {
+				setup(opsv1alpha1.RestartType)
+				step(a)
+				step(b)
+				step(b)
+				interruptCreating(a)
+				notify(a, b)
+				reload(cluster)
+				cluster.Spec.ComponentSpecs[0].Name = "other"
+				Expect(r.Update(ctx, cluster)).To(Succeed())
+				step(a)
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+			})
+
+			It("respects a Stop admitted before deadline setup", func() {
+				setup(opsv1alpha1.StopType)
+				step(a)
+				interruptCreating(a)
+				b.Spec.PreConditionDeadlineSeconds = ptr.To(int32(60))
+				Expect(r.Update(ctx, b)).To(Succeed())
+				step(b)
+				step(a)
+				reload(b)
+				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
+				Expect(b.Annotations[constant.QueueEndTimeAnnotationKey]).NotTo(BeEmpty())
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+				Expect(restartTime()).To(BeEmpty())
+			})
+
+			It("waits for a stopped component to start before resuming", func() {
+				setup(opsv1alpha1.StopType)
+				step(a)
+				interruptCreating(a)
+				cluster.Spec.ComponentSpecs[0].Stop = ptr.To(true)
+				Expect(r.Update(ctx, cluster)).To(Succeed())
+				Expect(step(a).RequeueAfter).To(BeNumerically(">", 0))
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+				Expect(restartTime()).To(BeEmpty())
+				cluster.Spec.ComponentSpecs[0].Stop = nil
+				Expect(r.Update(ctx, cluster)).To(Succeed())
+				step(a)
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			})
+
+			It("cannot preempt a later Restart and resumes when it is deleted", func() {
+				setup(opsv1alpha1.RestartType)
+				step(a)
+				interruptCreating(a)
+				step(b)
+				step(a)
+				reload(b)
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+				Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+				Expect(a.Annotations[constant.PreemptWaitAnnotationKey]).To(BeEmpty())
+				Expect(restartTime()).To(BeEmpty())
+				remove(b)
+				step(a)
+				Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			})
+		})
+	})
 })
 
 func ownerTestObjects() (*appsv1.Cluster, *opsv1alpha1.OpsRequest) {

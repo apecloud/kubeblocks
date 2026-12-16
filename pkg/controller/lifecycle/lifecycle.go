@@ -41,6 +41,8 @@ type Options struct {
 	RetryPolicy                *appsv1.RetryPolicy
 	Arguments                  [][]string
 	PreConditionObjectSelector client.MatchingLabels
+
+	switchovers Switchovers
 }
 
 type Lifecycle interface {

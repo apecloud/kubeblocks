@@ -1807,3 +1807,112 @@ var _ = Describe("Component Workload Operations Test", func() {
 		})
 	})
 })
+
+func TestNonBlockingSwitchoverBeforeScaleIn(t *testing.T) {
+	ctx := context.Background()
+	comp, synth, scheme := componentConfigFixture(t)
+	synth.Replicas = 3
+	synth.LifecycleActions.Switchover = &appsv1.Action{
+		Exec: &appsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: true,
+		TargetPodSelector: appsv1.OrdinalSelector, MatchingKey: "0",
+	}
+	synth.LifecycleActions.MemberLeave = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"leave"}}}
+	def := &appsv1.ComponentDefinition{}
+	its, err := component.BuildInstanceSet(synth, def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := component.GetCurrentPodNamesByITS(its)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := component.StatusReplicasStatus(its, names, true, false); err != nil {
+		t.Fatal(err)
+	}
+	objects := []client.Object{comp, its}
+	for _, name := range names {
+		objects = append(objects, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: name, UID: types.UID(name), Namespace: comp.Namespace, Labels: comp.Labels,
+		}})
+	}
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(comp, its).WithObjects(objects...).Build()
+	synth.Replicas = 1
+
+	// Both departing replicas select the same agent, which caches one call per action.
+	agent := kbacli.NewMockClient(gomock.NewController(t))
+	kbacli.SetMockClient(agent, nil)
+	t.Cleanup(kbacli.UnsetMockClient)
+	active := ""
+	completed := map[string]bool{}
+	left := map[string]bool{}
+	failLeave := true
+	agent.EXPECT().Action(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(func(_ context.Context, req kbagentproto.ActionRequest) (kbagentproto.ActionResponse, error) {
+		response := func(err error) (kbagentproto.ActionResponse, error) {
+			return kbagentproto.ActionResponse{Error: kbagentproto.Error2Type(err)}, nil
+		}
+		if req.Action == "memberLeave" {
+			name := req.Parameters["KB_LEAVE_MEMBER_POD_NAME"]
+			if !completed[name] {
+				t.Fatalf("memberLeave before switchover finished for %s", name)
+			}
+			if failLeave {
+				failLeave = false
+				return response(kbagentproto.ErrFailed)
+			}
+			left[name] = true
+			return kbagentproto.ActionResponse{}, nil
+		}
+		name := req.Parameters["KB_SWITCHOVER_CURRENT_NAME"]
+		if req.Action != "switchover" || name == comp.Name+"-0" || completed[name] {
+			t.Fatalf("unexpected request: %+v", req)
+		}
+		if req.Query {
+			if active != name {
+				return response(kbagentproto.ErrResultNotFound)
+			}
+			completed[name] = true
+			active = ""
+			return kbagentproto.ActionResponse{}, nil
+		}
+		if active != "" {
+			return response(kbagentproto.ErrBusy)
+		}
+		active = name
+		return response(kbagentproto.ErrInProgress)
+	})
+
+	key := client.ObjectKeyFromObject(comp)
+	for i := 0; i < 12; i++ {
+		current := &appsv1.Component{}
+		if err := cli.Get(ctx, key, current); err != nil {
+			t.Fatal(err)
+		}
+		running := &workloads.InstanceSet{}
+		if err := cli.Get(ctx, key, running); err != nil {
+			t.Fatal(err)
+		}
+		if *running.Spec.Replicas == 1 {
+			if len(left) != 2 {
+				t.Fatalf("premature scale-in: left=%v", left)
+			}
+			if len(current.Annotations) == 0 {
+				return
+			}
+		}
+		b := newComponentPlanBuilder(intctrlutil.RequestCtx{Ctx: ctx, Req: ctrl.Request{NamespacedName: key}, Recorder: record.NewFakeRecorder(20)}, cli).(*componentPlanBuilder)
+		if err := b.Init(); err != nil {
+			t.Fatal(err)
+		}
+		b.transCtx.RunningWorkload = running
+		b.transCtx.SynthesizeComponent = synth
+		b.transCtx.CompDef = def
+		plan, buildErr := b.AddTransformer(&componentWorkloadTransformer{Client: cli}).Build()
+		if buildErr != nil && !intctrlutil.IsRequeueError(buildErr) {
+			t.Fatal(buildErr)
+		}
+		if err := plan.Execute(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Fatalf("scale-in did not converge: completed=%v, left=%v", completed, left)
+}

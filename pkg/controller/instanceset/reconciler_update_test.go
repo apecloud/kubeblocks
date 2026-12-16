@@ -29,6 +29,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/golang/mock/gomock"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -47,6 +48,8 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	"github.com/apecloud/kubeblocks/pkg/kbagent"
+	kbacli "github.com/apecloud/kubeblocks/pkg/kbagent/client"
+	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
 	viper "github.com/apecloud/kubeblocks/pkg/viperx"
 )
 
@@ -1184,5 +1187,80 @@ func TestDirectConfigRollbackPreservesInheritedSameMountReload(t *testing.T) {
 				t.Fatalf("reloads=%v; want inherited B reload for overridden member before restart", spy.configs)
 			}
 		})
+	}
+}
+
+func TestDirectNonBlockingSwitchover(t *testing.T) {
+	its, tree, pods, member := newDirectConfigFixture(t, "named")
+	pod := pods[member]
+	pod.UID = "source"
+	pod.Labels[constant.RoleLabelKey] = "primary"
+	its.Spec.LifecycleActions.Switchover = &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: true}
+	its.Spec.LifecycleActions.TemplateVars = map[string]string{"cluster": "original"}
+	mutateDirectTemplate(t, its, tree, func(tpl *workloads.InstanceTemplate) {
+		tpl.Configs[0].Volume.ConfigMapName = "replacement"
+	})
+	its.Generation++
+	runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
+	agent := kbacli.NewMockClient(gomock.NewController(t))
+	kbacli.SetMockClient(agent, nil)
+	t.Cleanup(kbacli.UnsetMockClient)
+	results := []error{proto.ErrBusy, proto.ErrInProgress, proto.ErrInProgress, proto.ErrResultNotFound, proto.ErrInProgress, nil}
+	queries := []bool{false, false, true, true, false, true}
+	step := 0
+	agent.EXPECT().Action(gomock.Any(), gomock.Any()).Times(len(results)).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+		if req.Action != "switchover" || req.Query != queries[step] || req.Parameters["KB_SWITCHOVER_ROLE"] != "primary" ||
+			req.Parameters["cluster"] != "original" || req.Parameters["KB_SWITCHOVER_CURRENT_NAME"] != member {
+			t.Fatalf("call %d, unexpected request: %+v", step, req)
+		}
+		err := results[step]
+		step++
+		if err != nil {
+			return proto.ActionResponse{Error: proto.Error2Type(err)}, nil
+		}
+		return proto.ActionResponse{}, nil
+	})
+	for i := 0; i <= len(results); i++ {
+		result, err := NewUpdateReconciler().Reconcile(tree)
+		if err != nil || step != i {
+			t.Fatalf("round %d, calls=%d, err=%v", i, step, err)
+		}
+		if i == 2 {
+			pod.Labels[constant.RoleLabelKey] = "secondary"
+			its.Spec.LifecycleActions.TemplateVars["cluster"] = "updated"
+		}
+		obj, err := tree.Get(pod)
+		if err != nil || (i < len(results) && (obj != pod || result.RetryAfter <= 0)) || (i == len(results) && obj != nil) {
+			t.Fatalf("round %d, pod present=%v, result=%v, err=%v", i, obj != nil, result, err)
+		}
+	}
+	if calls, err := lifecycle.LoadSwitchovers(its); err != nil || len(calls) != 0 {
+		t.Fatalf("stale targets: %v, %v", calls, err)
+	}
+}
+
+func TestCancelledSwitchoverOutsideRollingWindow(t *testing.T) {
+	its, tree, pods, member := newDirectConfigFixture(t, "named")
+	pods[member].UID = "source"
+	its.Spec.LifecycleActions.Switchover = &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: true}
+	original := its.Spec.Instances[0].DeepCopy()
+	mutateDirectTemplate(t, its, tree, func(tpl *workloads.InstanceTemplate) {
+		tpl.Configs[0].Volume.ConfigMapName = "replacement"
+	})
+	its.Generation++
+	runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
+	runDirectReconciler(t, NewUpdateReconciler(), tree)
+	if calls, err := lifecycle.LoadSwitchovers(its); err != nil || len(calls) != 1 {
+		t.Fatalf("expected one saved request, got %v, %v", calls, err)
+	}
+	its.Spec.Instances[0] = *original
+	its.Spec.InstanceUpdateStrategy = &workloads.InstanceUpdateStrategy{
+		RollingUpdate: &workloads.RollingUpdate{Replicas: ptr.To(intstr.FromInt32(0))},
+	}
+	its.Generation++
+	runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
+	runDirectReconciler(t, NewUpdateReconciler(), tree)
+	if calls, err := lifecycle.LoadSwitchovers(its); err != nil || len(calls) != 0 {
+		t.Fatalf("request survived a rollback: %v, %v", calls, err)
 	}
 }

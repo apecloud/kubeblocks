@@ -61,6 +61,19 @@ func (r *updateReconciler) PreCondition(tree *kubebuilderx.ObjectTree) *kubebuil
 }
 
 func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilderx.Result, error) {
+	calls, err := lifecycle.LoadSwitchovers(tree.GetRoot())
+	if err != nil {
+		return kubebuilderx.Continue, err
+	}
+	result, err := r.update(tree, calls)
+	if err != nil {
+		return result, err
+	}
+	_, err = calls.Save(tree.GetRoot())
+	return result, err
+}
+
+func (r *updateReconciler) update(tree *kubebuilderx.ObjectTree, calls lifecycle.Switchovers) (kubebuilderx.Result, error) {
 	its, _ := tree.GetRoot().(*workloads.InstanceSet)
 	nameToTemplateMap, err := instancetemplate.BuildInstanceTemplateExtMap(its, tree)
 	if err != nil {
@@ -85,6 +98,10 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 			result = kubebuilderx.RetryAfter(time.Second)
 		}
 	}
+	if its.Spec.LifecycleActions == nil || !its.Spec.LifecycleActions.Switchover.Defined() {
+		clear(calls)
+	}
+	calls.Retain(oldPodList)
 	updateNameSet := oldNameSet.Intersection(newNameSet)
 	if len(updateNameSet) != len(oldNameSet) || len(updateNameSet) != len(newNameSet) {
 		tree.Logger.Info(fmt.Sprintf("InstanceSet %s/%s instances are not aligned", its.Namespace, its.Name))
@@ -94,6 +111,7 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 	// 3. do update
 	// do nothing if update strategy type is 'OnDelete'
 	if its.Spec.InstanceUpdateStrategy != nil && its.Spec.InstanceUpdateStrategy.Type == kbappsv1.OnDeleteStrategyType {
+		clear(calls)
 		return result, nil
 	}
 
@@ -115,8 +133,9 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 	// treat old and Pending pod as a special case, as they can be updated without a consequence
 	// PodUpdatePolicy is ignored here since in-place update for a pending pod doesn't make much sense.
 	for i, pod := range oldPodList {
-		if i >= rollingUpdateQuota {
-			break
+		// Reverted updates must release their targets even outside the current window.
+		if i >= rollingUpdateQuota && calls[pod.UID] == nil {
+			continue
 		}
 		if isTerminating(pod) {
 			continue
@@ -125,7 +144,10 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 		if err != nil {
 			return kubebuilderx.Continue, err
 		}
-		if isPodPending(pod) && updatePolicy != noOpsPolicy {
+		if updatePolicy == noOpsPolicy {
+			delete(calls, pod.UID)
+		}
+		if i < rollingUpdateQuota && isPodPending(pod) && updatePolicy != noOpsPolicy {
 			err = tree.Delete(pod)
 			// wait another reconciliation, so that the following update process won't be confused
 			return result, err
@@ -201,8 +223,10 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 			case safeMetadataOnlyInPlaceUpdate(pod, newPod), safeKBManagedImageOnlyInPlaceUpdate(pod, newPod):
 				err = tree.Update(newMergedPod, kubebuilderx.WithPatch(true))
 			default:
-				if err = r.switchover(tree, its, newMergedPod.(*corev1.Pod)); err != nil {
+				if pending, err := r.switchover(tree, its, newMergedPod.(*corev1.Pod), calls); err != nil {
 					return kubebuilderx.Continue, err
+				} else if pending {
+					return kubebuilderx.RetryAfter(time.Second), nil
 				}
 				err = tree.Update(newMergedPod)
 			}
@@ -213,8 +237,10 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 		case recreatePolicy:
 			if !isTerminating(pod) {
 				tree.Logger.Info("recreate pod", "name", pod.Name, "reason", recreateReason)
-				if err = r.switchover(tree, its, pod); err != nil {
+				if pending, err := r.switchover(tree, its, pod, calls); err != nil {
 					return kubebuilderx.Continue, err
+				} else if pending {
+					return kubebuilderx.RetryAfter(time.Second), nil
 				}
 				if err = tree.Delete(pod); err != nil {
 					return kubebuilderx.Continue, err
@@ -290,23 +316,21 @@ func (r *updateReconciler) isPodCanBeUpdated(tree *kubebuilderx.ObjectTree, its 
 	return true, false
 }
 
-func (r *updateReconciler) switchover(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet, pod *corev1.Pod) error {
+func (r *updateReconciler) switchover(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet, pod *corev1.Pod, calls lifecycle.Switchovers) (bool, error) {
 	if its.Spec.LifecycleActions == nil || its.Spec.LifecycleActions.Switchover == nil {
-		return nil
+		return false, nil
 	}
 
 	lfa, err := newLifecycleAction(its, tree, pod)
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	err = lfa.Switchover(tree.Context, nil, nil, "")
-	if err == nil {
-		tree.Logger.Info("succeed to call switchover action", "pod", pod.Name)
-	} else if !errors.Is(err, lifecycle.ErrActionNotDefined) {
-		tree.Logger.Info("failed to call switchover action, ignore it", "pod", pod.Name, "error", err)
+	if calls.Pending(tree.Context, nil, tree.Logger, lfa, pod) {
+		return true, nil
 	}
-	return nil
+	delete(calls, pod.UID)
+	return false, nil
 }
 
 func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet,

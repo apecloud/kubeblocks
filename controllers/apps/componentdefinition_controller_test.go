@@ -104,7 +104,18 @@ var _ = Describe("ComponentDefinition Controller", func() {
 	})
 
 	Context("non-blocking actions", func() {
-		It("rejects non-blocking mode from every ComponentDefinition action entry", func() {
+		It("accepts blocking and non-blocking switchover", func() {
+			reconciler := &ComponentDefinitionReconciler{}
+			for _, mode := range []bool{false, true} {
+				cmpd := &kbappsv1.ComponentDefinition{}
+				cmpd.Spec.LifecycleActions = &kbappsv1.ComponentLifecycleActions{
+					Switchover: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: mode},
+				}
+				Expect(reconciler.validateLifecycleActions(nil, ctrlutil.RequestCtx{}, cmpd)).To(Succeed())
+			}
+		})
+
+		It("rejects non-blocking mode for other ComponentDefinition actions", func() {
 			testCases := []struct {
 				path string
 				set  func(*kbappsv1.ComponentDefinitionSpec)
@@ -120,9 +131,6 @@ var _ = Describe("ComponentDefinition Controller", func() {
 				}},
 				{"spec.lifecycleActions.availableProbe", func(spec *kbappsv1.ComponentDefinitionSpec) {
 					spec.LifecycleActions = &kbappsv1.ComponentLifecycleActions{AvailableProbe: &kbappsv1.Probe{Action: kbappsv1.Action{NonBlocking: true}}}
-				}},
-				{"spec.lifecycleActions.switchover", func(spec *kbappsv1.ComponentDefinitionSpec) {
-					spec.LifecycleActions = &kbappsv1.ComponentLifecycleActions{Switchover: &kbappsv1.Action{NonBlocking: true}}
 				}},
 				{"spec.lifecycleActions.memberJoin", func(spec *kbappsv1.ComponentDefinitionSpec) {
 					spec.LifecycleActions = &kbappsv1.ComponentLifecycleActions{MemberJoin: &kbappsv1.Action{NonBlocking: true}}

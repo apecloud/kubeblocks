@@ -85,7 +85,14 @@ func (a *kbagent) RoleProbe(ctx context.Context, cli client.Reader, opts *Option
 }
 
 func (a *kbagent) Switchover(ctx context.Context, cli client.Reader, opts *Options, candidate string) error {
-	roleName := a.pod.Labels[constant.RoleLabelKey]
+	spec := a.lifecycleActions.Switchover
+	if opts != nil && opts.switchovers != nil && spec.Defined() {
+		return a.automaticSwitchover(ctx, cli, opts.switchovers)
+	}
+	return a.switchover(ctx, cli, opts, a.pod.Labels[constant.RoleLabelKey], candidate)
+}
+
+func (a *kbagent) switchover(ctx context.Context, cli client.Reader, opts *Options, roleName, candidate string) error {
 	lfa := &switchover{
 		namespace:    a.namespace,
 		clusterName:  a.clusterName,
@@ -94,7 +101,11 @@ func (a *kbagent) Switchover(ctx context.Context, cli client.Reader, opts *Optio
 		currentPod:   a.pod.Name,
 		candidatePod: candidate,
 	}
-	return a.ignoreOutput(a.checkedCallAction(ctx, cli, a.lifecycleActions.Switchover, lfa, opts))
+	spec := a.lifecycleActions.Switchover
+	if cli == nil && spec != nil && spec.PreCondition != nil && *spec.PreCondition != appsv1.ImmediatelyPreConditionType && (opts == nil || !opts.Query) {
+		return ErrPreconditionFailed
+	}
+	return a.ignoreOutput(a.checkedCallAction(ctx, cli, spec, lfa, opts))
 }
 
 func (a *kbagent) MemberJoin(ctx context.Context, cli client.Reader, opts *Options) error {

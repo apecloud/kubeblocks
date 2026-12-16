@@ -6,7 +6,7 @@
 - Identify the target base, supported entry path, and expected user-visible behavior before changing code. For an incident, verify the relevant deployed versions and configuration when they affect the diagnosis. For a regression, show what works on the base and what fails on the proposed revision. For an existing defect, identify the violated contract and reachable trigger.
 - Give each PR one independently verifiable problem. Include the entry, retry, and cleanup changes it needs. Account for every changed production line against that problem. Keep independent findings in separate tracking items with evidence. Include a related fix only when it blocks the agreed outcome or the current change introduces it.
 - Reuse existing owners, interfaces, and lifecycle steps. Get the smallest complete path working before optimizing. Add state, resources, transactions, or abstractions when a demonstrated requirement calls for them.
-- Revisit the design when fixes accumulate. Check whether correcting an earlier decision, an ownership boundary, or the order of writes addresses the cause. Tie each transitional path to a supported scenario and specify when to remove it.
+- Revisit the design when fixes accumulate. Before adding a workaround, check whether revising an earlier decision, correcting ownership, or reordering writes addresses the cause. Keep a transitional path only while a supported scenario needs it, and specify when to remove it.
 - Evaluate compatibility separately against released versions, enabled features, and supported upgrade paths or an explicit migration. Verify affected branches against their own base. Drop compatibility for abandoned intermediate designs in the same unmerged PR.
 
 ## Development workflow

@@ -18,7 +18,7 @@ Use these checks to establish what the final revision demonstrates. Compare the 
 
 **Check.** Reconstruct how the fixture arises from the real entry. Name the routing, persistence, reconciliation, or fallback behavior that would be bypassed by a smaller harness. When relevant, use one example that fails on the old behavior and identifies the earliest violated expectation. Attribute setup failure, test execution failure, compilation, and reproduced behavior separately. Recheck assertions against the final design after changes.
 
-**Decision.** Ask for a reachable case or narrow the claim. Keep required behavior evidence pending when the environment prevented it from running. Retire a fixture or case that exists solely to protect a discarded approach.
+**Decision.** Ask for a reachable case or narrow the claim. Keep required behavior evidence pending when the environment prevented it from running.
 
 **Example.** A Restore test that calls the protection helper covers the helper. To verify the controller route, drive the supported Restore entry and observe the protection taking effect. If envtest fails to start, keep that behavior check pending.
 

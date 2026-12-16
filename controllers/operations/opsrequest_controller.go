@@ -317,26 +317,18 @@ func (r *OpsRequestReconciler) handleUnsuccessfulCompletionOpsRequest(reqCtx int
 func (r *OpsRequestReconciler) reconcileStatusDuringRunningOrCanceling(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
 	opsRequest := opsRes.OpsRequest
 	// wait for OpsRequest.status.phase to Succeed
-	requeueAfter, err := operations.GetOpsManager().Reconcile(reqCtx, r.Client, opsRes)
-	if err != nil {
+	if requeueAfter, err := operations.GetOpsManager().Reconcile(reqCtx, r.Client, opsRes); err != nil {
+		// An interrupted completion may already have dequeued the receiver.
+		// Missing HA configuration has no watch to drive its next retry.
+		if apierrors.IsNotFound(err) && opsRes.HasPreemptionRequest() {
+			return intctrlutil.ResultToP(intctrlutil.RequeueAfter(time.Second, reqCtx.Log, err.Error()))
+		}
 		if !apierrors.IsConflict(err) {
 			r.Recorder.Eventf(opsRequest, corev1.EventTypeWarning, reasonOpsReconcileStatusFailed, "Failed to reconcile the status of OpsRequest: %s", err.Error())
 		}
 		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
-	}
-	// A recovered Restart outside the queue cannot rely on Cluster or
-	// workload events to drive the next progress check.
-	if opsRequest.Spec.Type == opsv1alpha1.RestartType && opsRequest.Status.Phase == opsv1alpha1.OpsRunningPhase &&
-		(requeueAfter == 0 || requeueAfter > time.Second) {
-		queue, err := opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)
-		if err != nil {
-			return nil, err
-		}
-		if i, _ := operations.GetOpsRecorderFromSlice(queue, opsRequest.Name); i < 0 {
-			requeueAfter = time.Second
-		}
-	}
-	if requeueAfter != 0 {
+	} else if requeueAfter != 0 {
+		// if the reconcileAction need requeue, do it
 		return intctrlutil.ResultToP(intctrlutil.RequeueAfter(requeueAfter, reqCtx.Log, ""))
 	}
 	return intctrlutil.ResultToP(intctrlutil.Reconciled())

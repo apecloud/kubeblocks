@@ -58,12 +58,14 @@ import (
 
 type componentParameterPatchClient struct {
 	client.Client
-	patchParameter func() error
+	beforePatch func() error
 }
 
 func (c componentParameterPatchClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 	if _, ok := obj.(*parametersv1alpha1.ComponentParameter); ok {
-		return c.patchParameter()
+		if err := c.beforePatch(); err != nil {
+			return err
+		}
 	}
 	return c.Client.Patch(ctx, obj, patch, opts...)
 }
@@ -712,20 +714,24 @@ var _ = Describe("ComponentParameter Controller", func() {
 
 			By("preserving an override written by someone else after an interrupted submission")
 			interrupted := newRequest("interrupted-before-write", set(defaultCompName, "max_connectionz", "1"))
-			interruptBeforeSubmit := func(key client.ObjectKey, update func(*parametersv1alpha1.ComponentParameter)) {
+			submitWithConcurrentChange := func(key client.ObjectKey, update func(*parametersv1alpha1.ComponentParameter), interrupt error) error {
 				GinkgoHelper()
 				advance(key, opsv1alpha1.OpsCreatingPhase)
-				writeInterrupted := errors.New("interrupted before sending parameter patch")
 				reconciler.Client = componentParameterPatchClient{
 					Client: k8sClient,
-					patchParameter: func() error {
+					beforePatch: func() error {
 						Expect(testapps.GetAndChangeObj(&testCtx, parameterKey(defaultCompName), update)()).To(Succeed())
-						return writeInterrupted
+						return interrupt
 					},
 				}
 				_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-				Expect(err).To(MatchError(writeInterrupted))
 				reconciler.Client = k8sClient
+				return err
+			}
+			interruptBeforeSubmit := func(key client.ObjectKey, update func(*parametersv1alpha1.ComponentParameter)) {
+				GinkgoHelper()
+				writeInterrupted := errors.New("interrupted before sending parameter patch")
+				Expect(submitWithConcurrentChange(key, update, writeInterrupted)).To(MatchError(writeInterrupted))
 			}
 			interruptBeforeSubmit(interrupted, func(cp *parametersv1alpha1.ComponentParameter) {
 				cp.Spec.Desired.Assignments["max_connectionz"] = cfgutil.ToPointer("1")
@@ -867,6 +873,37 @@ var _ = Describe("ComponentParameter Controller", func() {
 			Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", cfgutil.ToPointer("1")))
 			Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("max_connections"))
 			Expect(cp.Status.Validation).To(BeNil())
+
+			conflictOnSubmit := func(key client.ObjectKey, value string) {
+				GinkgoHelper()
+				err := submitWithConcurrentChange(key, func(cp *parametersv1alpha1.ComponentParameter) {
+					cp.Spec.Desired.Assignments["max_connections"] = cfgutil.ToPointer(value)
+				}, nil)
+				Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected a parameter write conflict, got %v", err)
+			}
+
+			By("preserving a concurrent assignment to the requested parameter after a write conflict")
+			conflicting := newRequest("same-key-conflict", set(defaultCompName, "max_connections", "3000"))
+			conflictOnSubmit(conflicting, "2500")
+			conflictHash := waitConfig(defaultCompName, "max_connections=2500")
+			mockReconfigureDone(its.Namespace, its.Name, configSpecName, conflictHash)
+			conflictResult := advance(conflicting, opsv1alpha1.OpsAbortedPhase)
+			Expect(conflictResult.Status.Components[defaultCompName].Reason).To(Equal("ParameterConflict"))
+			Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
+			Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("2500")))
+
+			By("retrying after a write conflict on a different parameter")
+			unrelated := newRequest("different-key-conflict", set(defaultCompName, "general_log", "0"))
+			conflictOnSubmit(unrelated, "3000")
+			advance(unrelated, opsv1alpha1.OpsRunningPhase)
+			hash := waitConfig(defaultCompName, "general_log=0")
+			mockReconfigureDone(its.Namespace, its.Name, configSpecName, hash)
+			advance(unrelated, opsv1alpha1.OpsSucceedPhase)
+			Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
+			Expect(cp.Spec.Desired.Assignments).To(And(
+				HaveKeyWithValue("max_connections", cfgutil.ToPointer("3000")),
+				HaveKeyWithValue("general_log", cfgutil.ToPointer("0")),
+			))
 		})
 
 		It("should let explicit desired remove override assignments", func() {

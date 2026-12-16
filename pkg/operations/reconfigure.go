@@ -277,11 +277,6 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 	}
 	desired := target.applyTo(cp.Spec.Desired)
 	if err := patchReconfigureDesired(ctx, cli, cp, desired); err != nil {
-		if apierrors.IsConflict(err) {
-			if saveErr := saveLastParameters(ctx, cli, ops, name, nil); saveErr != nil {
-				return saveErr
-			}
-		}
 		return err
 	}
 	return saveParameterResult(ctx, cli, ops, name, parametersSubmitted, "")

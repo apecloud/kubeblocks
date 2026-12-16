@@ -21,6 +21,7 @@ package operations
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -96,36 +97,50 @@ func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Cli
 			return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "invalid reconfigure request for component %s: %v", reconfigure.ComponentName, err)
 		}
 	}
-	targets, missing, err := r.resolveTargets(reqCtx.Ctx, cli, resource)
+
+	err := r.submitTargets(reqCtx.Ctx, cli, resource)
+	if err == nil || len(resource.OpsRequest.Status.LastConfiguration.Components) == 0 {
+		return err
+	}
+	// Recover confirmed submissions even when another target is waiting or the deadline has expired.
+	if errors.Is(err, errOpsTimedOut) || intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeNeedWaiting) {
+		if _, _, reconcileErr := r.reconcileTargets(reqCtx, cli, resource); reconcileErr != nil {
+			return reconcileErr
+		}
+	}
+	return err
+}
+
+func (r *reconfigureAction) submitTargets(ctx context.Context, cli client.Client, resource *OpsResource) error {
+	ops := resource.OpsRequest
+	if _, err := opsTimeRemaining(ops); err != nil {
+		// A cached Creating request may predate a confirmed submission or the move to Running.
+		// Check its resource version before deciding what to recover and releasing the queue.
+		patch := client.MergeFromWithOptions(ops, client.MergeFromWithOptimisticLock{})
+		if patchErr := cli.Status().Patch(ctx, ops.DeepCopy(), patch); patchErr != nil {
+			return patchErr
+		}
+		return err
+	}
+	targets, missing, err := r.resolveTargets(ctx, cli, resource)
 	if err != nil {
 		return err
 	}
-	return r.submitTargets(reqCtx, cli, resource, targets, missing)
-}
-
-func (r *reconfigureAction) submitTargets(reqCtx intctrlutil.RequestCtx, cli client.Client, resource *OpsResource, targets map[string]reconfigureTarget, missing []string) error {
-	ops := resource.OpsRequest
 	for _, name := range slices.Sorted(maps.Keys(trackedReconfigureTargets(ops.Status))) {
 		if _, found := targets[name]; !found && !slices.Contains(missing, name) {
 			missing = append(missing, name)
 		}
 	}
 	if len(missing) > 0 {
-		return stopSubmissionsAfterTargetRemoval(reqCtx.Ctx, cli, resource, missing)
+		return stopSubmissionsAfterTargetRemoval(ctx, cli, resource, missing)
 	}
 
-	pending, err := r.prepareSubmissions(reqCtx.Ctx, cli, resource, targets)
+	pending, err := r.prepareSubmissions(ctx, cli, resource, targets)
 	if err != nil {
-		// Continue rollback on submitted targets while waiting for the remaining targets.
-		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeNeedWaiting) && len(ops.Status.LastConfiguration.Components) > 0 {
-			if _, _, reconcileErr := r.reconcileTargets(reqCtx, cli, resource); reconcileErr != nil {
-				return reconcileErr
-			}
-		}
 		return err
 	}
 	for _, name := range slices.Sorted(maps.Keys(pending)) {
-		if err := r.submitTarget(reqCtx.Ctx, cli, ops, name, targets[name], pending[name]); err != nil {
+		if err := r.submitTarget(ctx, cli, ops, name, targets[name], pending[name]); err != nil {
 			return err
 		}
 	}
@@ -256,6 +271,10 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 		return err
 	}
 
+	// Preparing the targets and saving their previous values may span the deadline.
+	if _, err := opsTimeRemaining(ops); err != nil {
+		return err
+	}
 	desired := target.applyTo(cp.Spec.Desired)
 	if err := patchReconfigureDesired(ctx, cli, cp, desired); err != nil {
 		if apierrors.IsConflict(err) {

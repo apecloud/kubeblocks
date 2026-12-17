@@ -109,7 +109,7 @@ func (r *Request) BuildActions() (map[string][]action.Action, error) {
 		}
 
 		// 2. build backup data action
-		backupDataAction, err := r.buildBackupDataAction(r.TargetPods[i], fmt.Sprintf("%s-%s%d", BackupDataJobNamePrefix, r.getActionTargetPrefix(), i))
+		backupDataAction, err := r.buildBackupDataAction(r.TargetPods[i], r.backupDataActionName(i))
 		if err != nil {
 			return nil, err
 		}
@@ -140,13 +140,21 @@ func (r *Request) getActionTargetPrefix() string {
 	return ""
 }
 
+func (r *Request) backupDataActionName(podIndex int) string {
+	return fmt.Sprintf("%s-%s%d", BackupDataJobNamePrefix, r.getActionTargetPrefix(), podIndex)
+}
+
+func (r *Request) preBackupActionName(actionIndex, podIndex int) string {
+	return fmt.Sprintf("%s-%s%d-%d", prebackupJobNamePrefix, r.getActionTargetPrefix(), actionIndex, podIndex)
+}
+
 func (r *Request) buildPreBackupActions(podActions *[]action.Action, targetPod *corev1.Pod, index int) error {
 	if !r.backupActionSetExists() ||
 		len(r.ActionSet.Spec.Backup.PreBackup) == 0 {
 		return nil
 	}
 	for i, preBackup := range r.ActionSet.Spec.Backup.PreBackup {
-		a, err := r.buildAction(targetPod, fmt.Sprintf("%s-%s%d-%d", prebackupJobNamePrefix, r.getActionTargetPrefix(), i, index), &preBackup)
+		a, err := r.buildAction(targetPod, r.preBackupActionName(i, index), &preBackup)
 		if err != nil {
 			return err
 		}

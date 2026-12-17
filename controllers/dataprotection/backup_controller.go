@@ -587,34 +587,32 @@ func prepareBackupExecution(request *dpbackup.Request) error {
 	return nil
 }
 
-// prepareRequestTargetInfo prepares the backup target info for request object.
+// An empty TargetPods result means the archive is waiting for its old worker
+// to exit or for a new target to become ready. Other backups still fail on no match.
 func (r *BackupReconciler) prepareRequestTargetInfo(reqCtx intctrlutil.RequestCtx,
-	request *dpbackup.Request,
-	target *dpv1alpha1.BackupTarget, current *corev1.Pod) error {
-	var selectedPods []string
-	backupStatusTarget := dputils.GetBackupStatusTarget(request.Backup, target.Name)
-	if backupStatusTarget != nil {
-		selectedPods = backupStatusTarget.SelectedTargetPods
+	request *dpbackup.Request, target *dpv1alpha1.BackupTarget, archive *dpbackup.ArchiveTarget) error {
+	request.Target = target
+	request.TargetPods = nil
+	var err error
+	if archive != nil && archive.Stopping {
+		return nil
 	}
-	if request.ParentBackup != nil && target.PodSelector.UseParentSelectedPods && len(selectedPods) == 0 {
-		parentBackupStatusTarget := dputils.GetBackupStatusTarget(request.ParentBackup, target.Name)
-		if parentBackupStatusTarget != nil && len(parentBackupStatusTarget.SelectedTargetPods) > 0 {
-			selectedPods = parentBackupStatusTarget.SelectedTargetPods
+	backupType := dpv1alpha1.BackupType(request.GetBackupType())
+	if archive != nil && archive.Current != nil {
+		// A temporary readiness change does not invalidate an existing worker.
+		request.TargetPods = []*corev1.Pod{archive.Current}
+	} else {
+		request.TargetPods, err = GetTargetPods(reqCtx, r.Client,
+			selectedTargetPodNames(request, target), request.BackupPolicy, target, backupType)
+		if err != nil {
+			return err
 		}
 	}
-	request.Target = target
-	backupType := dpv1alpha1.BackupTypeFull
-	if request.ActionSet != nil {
-		backupType = request.ActionSet.Spec.BackupType
-	}
-	targetPods, err := GetTargetPods(reqCtx, r.Client,
-		selectedPods, request.BackupPolicy, target, backupType)
-	if err != nil {
-		return err
-	}
-	if len(targetPods) == 0 {
-		if backupType == dpv1alpha1.BackupTypeContinuous && current == nil {
-			// stop the sts to un-bound the pvcs when the continuous backup is failed.
+	if len(request.TargetPods) == 0 {
+		if archive != nil {
+			return nil
+		}
+		if backupType == dpv1alpha1.BackupTypeContinuous {
 			if err = dpbackup.StopStatefulSetsWhenFailed(reqCtx.Ctx, r.Client, request.Backup, target.Name); err != nil {
 				return err
 			}
@@ -623,12 +621,6 @@ func (r *BackupReconciler) prepareRequestTargetInfo(reqCtx intctrlutil.RequestCt
 			request.BackupPolicy.Namespace, request.BackupPolicy.Name)
 	}
 
-	// A running archive may still use its target during a readiness fluctuation.
-	// Keep the usual no-available-target error above, but don't stop that worker.
-	if current != nil {
-		targetPods = []*corev1.Pod{current}
-	}
-	request.TargetPods = targetPods
 	saName := target.ServiceAccountName
 	if saName == "" {
 		// TODO: update the mcMgr param
@@ -638,6 +630,18 @@ func (r *BackupReconciler) prepareRequestTargetInfo(reqCtx intctrlutil.RequestCt
 		}
 	}
 	request.WorkerServiceAccount = saName
+	return nil
+}
+
+func selectedTargetPodNames(request *dpbackup.Request, target *dpv1alpha1.BackupTarget) []string {
+	if status := dputils.GetBackupStatusTarget(request.Backup, target.Name); status != nil && len(status.SelectedTargetPods) > 0 {
+		return status.SelectedTargetPods
+	}
+	if request.ParentBackup != nil && target.PodSelector.UseParentSelectedPods {
+		if parent := dputils.GetBackupStatusTarget(request.ParentBackup, target.Name); parent != nil {
+			return parent.SelectedTargetPods
+		}
+	}
 	return nil
 }
 
@@ -735,7 +739,7 @@ func (r *BackupReconciler) handleRunningPhase(
 		return r.updateStatusIfFailed(reqCtx, backup.DeepCopy(), backup, err)
 	}
 	targets := dputils.GetBackupTargets(request.BackupPolicy, request.BackupMethod)
-	archives := make([]dpbackup.ArchiveTarget, len(targets))
+	archives := make([]*dpbackup.ArchiveTarget, len(targets))
 	if continuousBackup {
 		for i := range targets {
 			archives[i], err = request.ReconcileArchiveTarget(&targets[i])
@@ -762,15 +766,17 @@ func (r *BackupReconciler) handleRunningPhase(
 		}
 	)
 	for i := range targets {
-		if err = r.prepareRequestTargetInfo(reqCtx, request, &targets[i], archives[i].Current); err != nil {
+		if err = r.prepareRequestTargetInfo(reqCtx, request, &targets[i], archives[i]); err != nil {
 			waiting, existFailedAction, err = r.syncJobActions(reqCtx.Ctx, request.Backup, err)
 			if err != nil {
 				return r.updateStatusIfFailed(reqCtx, backup, request.Backup, err)
 			}
 			break
 		}
-		if archives[i].Stopping {
-			// The StatefulSet or its Pod will wake us when scale-down completes.
+		if len(request.TargetPods) == 0 {
+			// A healthy sibling can set the Backup back to Running. Keep the
+			// paused target's last actual failure until that action runs again.
+			existFailedAction = existFailedAction || request.HasFailedArchiveAction()
 			waiting = true
 			continue
 		}

@@ -1984,11 +1984,12 @@ func reconcileScaleIn(t *testing.T, cli client.Client, synth *component.Synthesi
 
 func TestScaleInWithChangingMembers(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		missing bool
+		name              string
+		missing, transfer bool
 	}{
-		{"promotion without memberLeave", false},
-		{"blocking with missing member", true},
+		{name: "promotion without memberLeave"},
+		{name: "transfer between departing members", transfer: true},
+		{name: "blocking with missing member", missing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			missing := tc.missing
@@ -2012,12 +2013,19 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 				t.Fatal(err)
 			}
 			cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(comp, its).WithObjects(comp, its).Build()
+			primary := comp.Name + "-0"
+			if tc.transfer {
+				primary = comp.Name + "-1"
+			}
 			for _, name := range names {
 				if missing && name == comp.Name+"-2" {
 					continue
 				}
 				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: comp.Namespace, UID: types.UID(name), Labels: constant.GetCompLabels("db", "mysql")}}
 				pod.Labels[constant.RoleLabelKey] = "secondary"
+				if name == primary {
+					pod.Labels[constant.RoleLabelKey] = "primary"
+				}
 				if err := cli.Create(ctx, pod); err != nil {
 					t.Fatal(err)
 				}
@@ -2028,20 +2036,34 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 			t.Cleanup(kbacli.UnsetMockClient)
 			var first string
 			var leaves, executes int
+			completed := map[string]bool{}
 			switched := false
 			agent.EXPECT().Action(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(func(_ context.Context, req kbagentproto.ActionRequest) (kbagentproto.ActionResponse, error) {
-				if req.Action == "memberLeave" {
+				name := req.Parameters["KB_SWITCHOVER_CURRENT_NAME"]
+				switch {
+				case req.Action == "memberLeave":
 					leaves++
-				} else if !req.Query {
-					name := req.Parameters["KB_SWITCHOVER_CURRENT_NAME"]
+				case req.Query:
+					completed[name] = true
+				default:
 					if executes == 0 {
 						first = name
 					}
 					executes++
-					if name == first && req.Parameters["KB_SWITCHOVER_ROLE"] == "primary" {
+					if req.Parameters["KB_SWITCHOVER_ROLE"] == "primary" {
+						if name != primary {
+							t.Fatalf("unexpected primary %s, want %s", name, primary)
+						}
 						switched = true
+						if tc.transfer {
+							primary = comp.Name + "-1"
+							if name == primary {
+								primary = comp.Name + "-2"
+							}
+						}
 					}
 					if !missing {
+						delete(completed, name)
 						return kbagentproto.ActionResponse{Error: kbagentproto.Error2Type(kbagentproto.ErrInProgress)}, nil
 					}
 				}
@@ -2059,17 +2081,26 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 					return
 				}
 				if *its.Spec.Replicas == 1 {
+					if !completed[comp.Name+"-1"] || !completed[comp.Name+"-2"] {
+						t.Fatalf("scaled in before both switchovers finished: %v", completed)
+					}
 					if !switched {
 						t.Fatal("removed a newly promoted member without switching it")
 					}
 					return
 				}
-				if executes == 2 {
+				if !tc.transfer && executes == 2 {
+					primary = first
+				}
+				for _, name := range names {
 					pod := &corev1.Pod{}
-					if err := cli.Get(ctx, client.ObjectKey{Namespace: comp.Namespace, Name: first}, pod); err != nil {
+					if err := cli.Get(ctx, client.ObjectKey{Namespace: comp.Namespace, Name: name}, pod); err != nil {
 						t.Fatal(err)
 					}
-					pod.Labels[constant.RoleLabelKey] = "primary"
+					pod.Labels[constant.RoleLabelKey] = "secondary"
+					if name == primary {
+						pod.Labels[constant.RoleLabelKey] = "primary"
+					}
 					if err := cli.Update(ctx, pod); err != nil {
 						t.Fatal(err)
 					}

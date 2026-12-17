@@ -69,8 +69,7 @@ func terminalActionError(err error) bool {
 
 const switchoverAnnotation = "apps.kubeblocks.io/switchover-executions"
 
-// Switchovers tracks calls by source Pod UID. During scale-in a completed
-// call is valid for the observed role until the member actually leaves.
+// Switchovers tracks calls by source Pod UID, including completed scale-in calls.
 type Switchovers map[types.UID]*switchoverTargets
 
 type switchoverTargets struct {
@@ -128,11 +127,17 @@ func (s Switchovers) PrepareUpdate(spec *appsv1.Action, source *corev1.Pod, pods
 	if !spec.Defined() {
 		return false
 	}
-	if s[source.UID] != nil || spec.NonBlocking {
+	if spec.NonBlocking {
+		return true
+	}
+	selector, _ := resolveTargetPodSelector(spec)
+	// AllReplicas retains individual retries even after Busy. Without an
+	// outstanding query the current agents determine the reload order.
+	if call := s[source.UID]; call != nil && (selector != appsv1.AllReplicas || call.querying()) {
 		return true
 	}
 	targets, _ := SelectTargetPods(pods, source, spec)
-	if selector, _ := resolveTargetPodSelector(spec); selector == appsv1.AnyReplica && len(targets) > 0 {
+	if selector == appsv1.AnyReplica && len(targets) > 0 {
 		// Reuse the random selection when executing the action.
 		s[source.UID] = &switchoverTargets{Role: source.Labels[constant.RoleLabelKey], Pods: []ActionTargetPod{{Name: targets[0].Name}}}
 	}
@@ -147,6 +152,17 @@ func (c *switchoverTargets) querying() bool {
 	return slices.ContainsFunc(c.Pods, func(p ActionTargetPod) bool { return p.Query })
 }
 
+// Without memberLeave a role can move back and forth between departing
+// members. Revisit a completed source only for a role new to the batch.
+func (s Switchovers) completedRole(role string) bool {
+	for _, call := range s {
+		if call != nil && call.Name == "" && len(call.Pods) == 0 && call.Role == role {
+			return true
+		}
+	}
+	return false
+}
+
 // Pending reports whether an automatic switchover must still be awaited.
 // As with a blocking switchover, a terminal failure is best effort.
 func (s Switchovers) Pending(ctx context.Context, cli client.Reader, logger logr.Logger, lfa Lifecycle, pod *corev1.Pod) bool {
@@ -154,19 +170,24 @@ func (s Switchovers) Pending(ctx context.Context, cli client.Reader, logger logr
 	call := s[pod.UID]
 	if call == nil {
 		call = &switchoverTargets{Role: role}
-	} else if len(call.Pods) == 0 && call.Role == role {
+	} else if len(call.Pods) == 0 && (call.Role == role || s.completedRole(role)) {
 		return false
 	}
 	err := lfa.Switchover(ctx, cli, &Options{switchover: call}, "")
 	if errors.Is(err, ErrActionInProgress) {
-		s[pod.UID] = call
+		// A rejected request alone must not pin the next retry to async ordering.
+		if slices.ContainsFunc(call.Pods, func(p ActionTargetPod) bool { return p.Name != "" }) {
+			s[pod.UID] = call
+		} else {
+			delete(s, pod.UID)
+		}
 		return true
 	}
-	if call.Role != role {
+	if call.Role != role && !s.completedRole(role) {
 		delete(s, pod.UID)
 		return true
 	}
-	s[pod.UID] = &switchoverTargets{Role: role}
+	s[pod.UID] = &switchoverTargets{Role: call.Role}
 	if err == nil {
 		logger.Info("succeed to call switchover action", "pod", pod.Name)
 	} else if !errors.Is(err, ErrActionNotDefined) {
@@ -253,8 +274,8 @@ func (a *kbagent) automaticSwitchover(ctx context.Context, cli client.Reader, ca
 			}
 		}
 		if pending {
-			if selector == appsv1.RoleSelector && err == nil && !p.Query {
-				// Busy and ResultNotFound release the old role binding.
+			if err == nil && !p.Query && selector != appsv1.AllReplicas {
+				// Busy and ResultNotFound allow a fresh target selection.
 				p.Name = ""
 			}
 			remaining = append(remaining, p)

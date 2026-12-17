@@ -1313,8 +1313,16 @@ func TestCancelledSwitchoverOutsideRollingWindow(t *testing.T) {
 	}
 }
 
-func TestBlockingReloadWithUnselectedAsyncAgent(t *testing.T) {
+func TestBlockingReloadBeforeSwitchover(t *testing.T) {
+	t.Run("unselected async agent", func(t *testing.T) { testBlockingReloadBeforeSwitchover(t, "") })
+	for _, selector := range []kbappsv1.TargetPodSelector{kbappsv1.RoleSelector, kbappsv1.AllReplicas} {
+		t.Run(string(selector)+" replaced after Busy", func(t *testing.T) { testBlockingReloadBeforeSwitchover(t, selector) })
+	}
+}
+
+func testBlockingReloadBeforeSwitchover(t *testing.T, selector kbappsv1.TargetPodSelector) {
 	its, tree, pods, member := newDirectConfigFixture(t, "named")
+	pods[member].UID = "source"
 	pods[member].Labels[constant.RoleLabelKey] = "secondary"
 	pods["demo-0"].Labels[constant.RoleLabelKey] = "primary"
 	its.Spec.Roles = []workloads.ReplicaRole{{Name: "primary", UpdatePriority: 2}, {Name: "secondary", UpdatePriority: 1}}
@@ -1324,6 +1332,11 @@ func TestBlockingReloadWithUnselectedAsyncAgent(t *testing.T) {
 	}
 	// Only the other Pod still runs the old async agent.
 	other := pods["demo-0"]
+	other.UID = "original"
+	its.Spec.LifecycleActions.Switchover = &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"switch"}}, TargetPodSelector: selector}
+	if selector == kbappsv1.RoleSelector {
+		its.Spec.LifecycleActions.Switchover.MatchingKey = "primary"
+	}
 	other.Spec.Containers = append(other.Spec.Containers, corev1.Container{Name: kbagent.ContainerName, Image: "agent", Env: env})
 	mutateDirectTemplate(t, its, tree, func(tpl *workloads.InstanceTemplate) {
 		tpl.Configs[0].ConfigHash = ptr.To("new")
@@ -1334,6 +1347,27 @@ func TestBlockingReloadWithUnselectedAsyncAgent(t *testing.T) {
 	agent := kbacli.NewMockClient(gomock.NewController(t))
 	kbacli.SetMockClient(agent, nil)
 	t.Cleanup(kbacli.UnsetMockClient)
+	if selector != "" {
+		// With AllReplicas one target succeeds and only the old agent needs a retry.
+		if selector == kbappsv1.AllReplicas {
+			agent.EXPECT().Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{}, nil)
+		}
+		agent.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+			if req.Action != "switchover" || req.Query {
+				t.Fatalf("unexpected request: %+v", req)
+			}
+			return proto.ActionResponse{Error: proto.Error2Type(proto.ErrBusy)}, nil
+		})
+		if result, err := NewUpdateReconciler().Reconcile(tree); err != nil || result.RetryAfter <= 0 {
+			t.Fatalf("expected retry after Busy: %v, %v", result, err)
+		}
+		other.UID = "replacement"
+		env, err = kbagent.BuildEnv4Server([]proto.Action{{Name: "switchover"}}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		other.Spec.Containers[len(other.Spec.Containers)-1].Env = env
+	}
 	agent.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
 		if req.Action != "reconfigure" || req.Parameters["id"] != "main" {
 			t.Fatalf("unexpected action before reload: %+v", req)

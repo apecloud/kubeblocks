@@ -394,6 +394,9 @@ func (a *kbagent) templateVarsParameters() (map[string]string, error) {
 	return m, nil
 }
 
+// Only failures from the RPC itself can hide an accepted Execute.
+var errActionTransport = errors.New("http error occurred")
+
 func (a *kbagent) callActionWithSelector(ctx context.Context, spec *appsv1.Action, lfa lifecycleAction,
 	req *proto.ActionRequest, opts *Options) ([]byte, error) {
 	pods, err := a.selectTargetPods(spec, opts)
@@ -443,7 +446,7 @@ func (a *kbagent) callActionWithSelector(ctx context.Context, spec *appsv1.Actio
 		_ = cli.Close()
 
 		if err != nil {
-			actionErr := errors.Wrapf(err, "http error occurred when executing action %s at pod %s", lfa.name(), pod.Name)
+			actionErr := fmt.Errorf("%w when executing action %s at pod %s: %w", errActionTransport, lfa.name(), pod.Name, err)
 			if !aggregateErrors {
 				return nil, actionErr
 			}

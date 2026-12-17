@@ -21,6 +21,7 @@ package instanceset
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"slices"
 	"testing"
@@ -1309,5 +1310,37 @@ func TestCancelledSwitchoverOutsideRollingWindow(t *testing.T) {
 	runDirectReconciler(t, NewUpdateReconciler(), tree)
 	if calls, err := lifecycle.LoadSwitchovers(its); err != nil || len(calls) != 0 {
 		t.Fatalf("request survived a rollback: %v, %v", calls, err)
+	}
+}
+
+func TestBlockingReloadWithUnselectedAsyncAgent(t *testing.T) {
+	its, tree, pods, member := newDirectConfigFixture(t, "named")
+	pods[member].Labels[constant.RoleLabelKey] = "secondary"
+	pods["demo-0"].Labels[constant.RoleLabelKey] = "primary"
+	its.Spec.Roles = []workloads.ReplicaRole{{Name: "primary", UpdatePriority: 2}, {Name: "secondary", UpdatePriority: 1}}
+	env, err := kbagent.BuildEnv4Server([]proto.Action{{Name: "switchover", NonBlocking: true}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only the other Pod still runs the old async agent.
+	other := pods["demo-0"]
+	other.Spec.Containers = append(other.Spec.Containers, corev1.Container{Name: kbagent.ContainerName, Image: "agent", Env: env})
+	mutateDirectTemplate(t, its, tree, func(tpl *workloads.InstanceTemplate) {
+		tpl.Configs[0].ConfigHash = ptr.To("new")
+		tpl.Configs[0].Restart = ptr.To(true)
+	})
+	its.Generation++
+	runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
+	agent := kbacli.NewMockClient(gomock.NewController(t))
+	kbacli.SetMockClient(agent, nil)
+	t.Cleanup(kbacli.UnsetMockClient)
+	agent.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+		if req.Action != "reconfigure" || req.Parameters["id"] != "main" {
+			t.Fatalf("unexpected action before reload: %+v", req)
+		}
+		return proto.ActionResponse{Error: proto.Error2Type(proto.ErrFailed)}, nil
+	})
+	if _, err := NewUpdateReconciler().Reconcile(tree); !errors.Is(err, lifecycle.ErrActionFailed) {
+		t.Fatalf("expected reload failure, got %v", err)
 	}
 }

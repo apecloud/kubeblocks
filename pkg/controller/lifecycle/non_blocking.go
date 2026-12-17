@@ -69,8 +69,8 @@ func terminalActionError(err error) bool {
 
 const switchoverAnnotation = "apps.kubeblocks.io/switchover-executions"
 
-// Switchovers tracks active calls by source Pod UID. A completed scale-in
-// entry keeps only the member name, which survives Pod replacement.
+// Switchovers tracks calls by source Pod UID. During scale-in a completed
+// call is valid for the observed role until the member actually leaves.
 type Switchovers map[types.UID]*switchoverTargets
 
 type switchoverTargets struct {
@@ -122,12 +122,25 @@ func (s Switchovers) Retain(pods []*corev1.Pod) {
 	}
 }
 
-// NonBlockingSwitchover accounts for requests in flight and agents still
-// running the previous action definition during a rolling update.
-func NonBlockingSwitchover(spec *appsv1.Action, pending bool, pods ...*corev1.Pod) bool {
-	return spec.Defined() && (pending || spec.NonBlocking || slices.ContainsFunc(pods, func(p *corev1.Pod) bool {
-		return kbagt.IsActionNonBlocking(p, "switchover")
-	}))
+// PrepareUpdate determines whether to wait for switchover before reloading
+// configuration. Only agents selected for this Pod can affect the order.
+func (s Switchovers) PrepareUpdate(spec *appsv1.Action, source *corev1.Pod, pods []*corev1.Pod) bool {
+	if !spec.Defined() {
+		return false
+	}
+	if s[source.UID] != nil || spec.NonBlocking {
+		return true
+	}
+	targets, _ := SelectTargetPods(pods, source, spec)
+	if selector, _ := resolveTargetPodSelector(spec); selector == appsv1.AnyReplica && len(targets) > 0 {
+		// Reuse the random selection when executing the action.
+		s[source.UID] = &switchoverTargets{Role: source.Labels[constant.RoleLabelKey], Pods: []ActionTargetPod{{Name: targets[0].Name}}}
+	}
+	return slices.ContainsFunc(targets, asyncSwitchoverAgent)
+}
+
+func asyncSwitchoverAgent(pod *corev1.Pod) bool {
+	return kbagt.IsActionNonBlocking(pod, "switchover")
 }
 
 func (c *switchoverTargets) querying() bool {
@@ -141,7 +154,7 @@ func (s Switchovers) Pending(ctx context.Context, cli client.Reader, logger logr
 	call := s[pod.UID]
 	if call == nil {
 		call = &switchoverTargets{Role: role}
-	} else if len(call.Pods) == 0 {
+	} else if len(call.Pods) == 0 && call.Role == role {
 		return false
 	}
 	err := lfa.Switchover(ctx, cli, &Options{switchover: call}, "")
@@ -153,7 +166,7 @@ func (s Switchovers) Pending(ctx context.Context, cli client.Reader, logger logr
 		delete(s, pod.UID)
 		return true
 	}
-	s[pod.UID] = &switchoverTargets{Name: pod.Name}
+	s[pod.UID] = &switchoverTargets{Role: role}
 	if err == nil {
 		logger.Info("succeed to call switchover action", "pod", pod.Name)
 	} else if !errors.Is(err, ErrActionNotDefined) {
@@ -172,25 +185,27 @@ func (a *kbagent) automaticSwitchover(ctx context.Context, cli client.Reader, ca
 	frozen.templateVars = call.TemplateVars
 	if !querying {
 		if selector == appsv1.RoleSelector {
-			var retry []ActionTargetPod
+			reselect := false
 			for _, target := range call.Pods {
 				idx := slices.IndexFunc(a.pods, func(p *corev1.Pod) bool { return p.Name == target.Name })
-				if idx < 0 {
+				if idx >= 0 && a.pods[idx].Labels[constant.RoleLabelKey] == role {
 					continue
 				}
-				if a.pods[idx].Labels[constant.RoleLabelKey] == role {
-					retry = append(retry, target)
+				reselect = true
+				if idx < 0 {
 					continue
 				}
 				// A lost Execute response can coincide with demotion. Before
 				// redirecting, wait for the old agent to finish any work.
 				opts := &Options{TargetPodName: target.Name, Query: true}
-				err := IgnoreNotDefined(frozen.switchover(ctx, cli, opts, call.Role, ""))
-				if err != nil && !errors.Is(err, ErrActionResultNotFound) && retrySwitchover(err) {
+				err := frozen.switchover(ctx, cli, opts, call.Role, "")
+				if errors.Is(err, ErrActionInProgress) || errors.Is(err, errActionTransport) {
 					return ErrActionInProgress
 				}
 			}
-			call.Pods = retry
+			if reselect {
+				call.Pods = nil
+			}
 		}
 		// Revisit all targets after a source role change. AnyReplica can
 		// keep its original agent, which serializes Execute retries.
@@ -230,14 +245,18 @@ func (a *kbagent) automaticSwitchover(ctx context.Context, cli client.Reader, ca
 		})
 		if err != nil {
 			failures = append(failures, err)
-			if NonBlockingSwitchover(spec, querying, a.pods[idx]) {
+			if querying || spec.NonBlocking || asyncSwitchoverAgent(a.pods[idx]) {
 				// Retry the same operation. Only InProgress confirms an asynchronous Execute.
-				pending = retrySwitchover(err)
+				pending = errors.Is(err, errActionTransport)
 			} else if selector != appsv1.AllReplicas {
 				break
 			}
 		}
 		if pending {
+			if selector == appsv1.RoleSelector && err == nil && !p.Query {
+				// Busy and ResultNotFound release the old role binding.
+				p.Name = ""
+			}
 			remaining = append(remaining, p)
 		}
 	}
@@ -246,8 +265,4 @@ func (a *kbagent) automaticSwitchover(ctx context.Context, cli client.Reader, ca
 		failures = append(failures, ErrActionInProgress)
 	}
 	return errors.Join(failures...)
-}
-
-func retrySwitchover(err error) bool {
-	return !terminalActionError(err) && !errors.Is(err, ErrActionNotImplemented) && !errors.Is(err, ErrPreconditionFailed)
 }

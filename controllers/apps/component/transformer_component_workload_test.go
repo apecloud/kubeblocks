@@ -1857,13 +1857,14 @@ func testSwitchoverBeforeScaleIn(t *testing.T, cancel bool) {
 	left := map[string]bool{}
 	failLeave := true
 	rejoined := false
+	var replacement *corev1.Pod
 	agent.EXPECT().Action(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(func(_ context.Context, req kbagentproto.ActionRequest) (kbagentproto.ActionResponse, error) {
 		response := func(err error) (kbagentproto.ActionResponse, error) {
 			return kbagentproto.ActionResponse{Error: kbagentproto.Error2Type(err)}, nil
 		}
 		if req.Action == "memberJoin" {
 			name := req.Parameters["KB_JOIN_MEMBER_POD_NAME"]
-			if !cancel || !left[name] || rejoined {
+			if !cancel || !left[name] || rejoined || replacement == nil || !intctrlutil.IsPodReady(replacement) {
 				t.Fatalf("unexpected memberJoin for %s", name)
 			}
 			rejoined = true
@@ -1932,8 +1933,15 @@ func testSwitchoverBeforeScaleIn(t *testing.T, cancel bool) {
 					if err := cli.Create(ctx, pod); err != nil {
 						t.Fatal(err)
 					}
+					replacement = pod
 				}
 				synth.Replicas = int32(len(names))
+			} else if !intctrlutil.IsPodReady(replacement) {
+				// The first reconcile with the replacement must wait for readiness.
+				replacement.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+				if err := cli.Status().Update(ctx, replacement); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if *running.Spec.Replicas != synth.Replicas || len(left) != 1 {
 				t.Fatalf("scale-in continued after cancellation: replicas=%d, left=%v", *running.Spec.Replicas, left)
@@ -1950,20 +1958,124 @@ func testSwitchoverBeforeScaleIn(t *testing.T, cancel bool) {
 				return
 			}
 		}
-		b := newComponentPlanBuilder(intctrlutil.RequestCtx{Ctx: ctx, Req: ctrl.Request{NamespacedName: key}, Recorder: record.NewFakeRecorder(20)}, cli).(*componentPlanBuilder)
-		if err := b.Init(); err != nil {
-			t.Fatal(err)
-		}
-		b.transCtx.RunningWorkload = running
-		b.transCtx.SynthesizeComponent = synth
-		b.transCtx.CompDef = def
-		plan, buildErr := b.AddTransformer(&componentWorkloadTransformer{Client: cli}).Build()
-		if buildErr != nil && !intctrlutil.IsRequeueError(buildErr) {
-			t.Fatal(buildErr)
-		}
-		if err := plan.Execute(); err != nil {
-			t.Fatal(err)
-		}
+		reconcileScaleIn(t, cli, synth, def, running)
 	}
 	t.Fatalf("scale-in did not converge: completed=%v, left=%v", completed, left)
+}
+
+func reconcileScaleIn(t *testing.T, cli client.Client, synth *component.SynthesizedComponent, def *appsv1.ComponentDefinition, running *workloads.InstanceSet) {
+	t.Helper()
+	ctx, key := context.Background(), client.ObjectKeyFromObject(running)
+	b := newComponentPlanBuilder(intctrlutil.RequestCtx{Ctx: ctx, Req: ctrl.Request{NamespacedName: key}, Recorder: record.NewFakeRecorder(20)}, cli).(*componentPlanBuilder)
+	if err := b.Init(); err != nil {
+		t.Fatal(err)
+	}
+	b.transCtx.RunningWorkload = running
+	b.transCtx.SynthesizeComponent = synth
+	b.transCtx.CompDef = def
+	plan, buildErr := b.AddTransformer(&componentWorkloadTransformer{Client: cli}).Build()
+	if buildErr != nil && !intctrlutil.IsRequeueError(buildErr) {
+		t.Fatal(buildErr)
+	}
+	if err := plan.Execute(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestScaleInWithChangingMembers(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		missing bool
+	}{
+		{"promotion without memberLeave", false},
+		{"blocking with missing member", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			missing := tc.missing
+			ctx := context.Background()
+			comp, synth, scheme := componentConfigFixture(t)
+			synth.Replicas = 3
+			synth.LifecycleActions.Switchover = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: !missing}
+			if missing {
+				synth.LifecycleActions.MemberLeave = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"leave"}}}
+			}
+			def := &appsv1.ComponentDefinition{}
+			its, err := component.BuildInstanceSet(synth, def)
+			if err != nil {
+				t.Fatal(err)
+			}
+			names, err := component.GetCurrentPodNamesByITS(its)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := component.StatusReplicasStatus(its, names, false, false); err != nil {
+				t.Fatal(err)
+			}
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(comp, its).WithObjects(comp, its).Build()
+			for _, name := range names {
+				if missing && name == comp.Name+"-2" {
+					continue
+				}
+				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: comp.Namespace, UID: types.UID(name), Labels: constant.GetCompLabels("db", "mysql")}}
+				pod.Labels[constant.RoleLabelKey] = "secondary"
+				if err := cli.Create(ctx, pod); err != nil {
+					t.Fatal(err)
+				}
+			}
+			synth.Replicas = 1
+			agent := kbacli.NewMockClient(gomock.NewController(t))
+			kbacli.SetMockClient(agent, nil)
+			t.Cleanup(kbacli.UnsetMockClient)
+			var first string
+			var leaves, executes int
+			switched := false
+			agent.EXPECT().Action(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(func(_ context.Context, req kbagentproto.ActionRequest) (kbagentproto.ActionResponse, error) {
+				if req.Action == "memberLeave" {
+					leaves++
+				} else if !req.Query {
+					name := req.Parameters["KB_SWITCHOVER_CURRENT_NAME"]
+					if executes == 0 {
+						first = name
+					}
+					executes++
+					if name == first && req.Parameters["KB_SWITCHOVER_ROLE"] == "primary" {
+						switched = true
+					}
+					if !missing {
+						return kbagentproto.ActionResponse{Error: kbagentproto.Error2Type(kbagentproto.ErrInProgress)}, nil
+					}
+				}
+				return kbagentproto.ActionResponse{}, nil
+			})
+			for range 8 {
+				reconcileScaleIn(t, cli, synth, def, its)
+				if err := cli.Get(ctx, client.ObjectKeyFromObject(comp), its); err != nil {
+					t.Fatal(err)
+				}
+				if missing {
+					if executes != 1 || leaves != 1 || *its.Spec.Replicas != 3 {
+						t.Fatalf("executes=%d leaves=%d replicas=%d", executes, leaves, *its.Spec.Replicas)
+					}
+					return
+				}
+				if *its.Spec.Replicas == 1 {
+					if !switched {
+						t.Fatal("removed a newly promoted member without switching it")
+					}
+					return
+				}
+				if executes == 2 {
+					pod := &corev1.Pod{}
+					if err := cli.Get(ctx, client.ObjectKey{Namespace: comp.Namespace, Name: first}, pod); err != nil {
+						t.Fatal(err)
+					}
+					pod.Labels[constant.RoleLabelKey] = "primary"
+					if err := cli.Update(ctx, pod); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			t.Fatal("scale-in did not finish")
+		})
+	}
 }

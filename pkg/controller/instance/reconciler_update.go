@@ -186,7 +186,7 @@ func (r *updateReconciler) update(tree *kubebuilderx.ObjectTree, calls lifecycle
 		// Preserve reload-first ordering for blocking agents. With an async
 		// agent, reload only the latest config when the Pod write can proceed.
 		async := disruptive && inst.Spec.LifecycleActions != nil &&
-			lifecycle.NonBlockingSwitchover(inst.Spec.LifecycleActions.Switchover, calls[pod.UID] != nil, oldPodList...)
+			calls.PrepareUpdate(inst.Spec.LifecycleActions.Switchover, pod, oldPodList)
 		if async {
 			if pending, err := r.switchover(tree, inst, pod, calls); err != nil {
 				return kubebuilderx.Continue, err

@@ -186,7 +186,7 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(joined sets.Set[string], prev
 		}
 		// Scale-in was cancelled. Persist each rejoin before trying another.
 		idx := slices.IndexFunc(pods, func(p *corev1.Pod) bool { return p.Name == saved.Name })
-		if idx < 0 {
+		if idx < 0 || !intctrlutil.IsPodReady(pods[idx]) {
 			return intctrlutil.NewRequeueError(time.Second, "waiting to rejoin "+saved.Name)
 		}
 		if err := r.joinMemberForPod(pods[idx], pods); err != nil {
@@ -204,26 +204,37 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(joined sets.Set[string], prev
 		joined.Delete(pod.Name)
 		if saved := previous[pod.UID]; saved != nil && actions.Switchover.Defined() {
 			calls[pod.UID] = saved
-			// Resume the active source first, regardless of Pod list order.
-			departing = append([]*corev1.Pod{pod}, departing...)
-			continue
+			if len(saved.Pods) > 0 {
+				// Resume the active source first, regardless of Pod list order.
+				departing = append([]*corev1.Pod{pod}, departing...)
+				continue
+			}
 		}
 		departing = append(departing, pod)
 	}
 
-	if actions.MemberLeave != nil && len(joined) > 0 {
-		return intctrlutil.NewRequeueError(time.Second, fmt.Sprintf("waiting for joined replicas to leave: %v", sets.List(joined)))
-	}
 	if len(calls) < len(previous) {
 		return r.saveSwitchovers(calls)
 	}
-	return r.leaveMembers(departing, pods, calls)
+	err = r.leaveMembers(departing, pods, calls)
+	if err == nil && actions.MemberLeave != nil && len(joined) > 0 {
+		err = intctrlutil.NewRequeueError(time.Second, fmt.Sprintf("waiting for joined replicas to leave: %v", sets.List(joined)))
+	}
+	// Persist the last departure too, before the InstanceSet update can conflict.
+	if len(previous) > 0 || errors.Is(err, lifecycle.ErrActionInProgress) {
+		if saveErr := r.saveSwitchovers(calls); saveErr != nil {
+			return saveErr
+		}
+	}
+	if errors.Is(err, lifecycle.ErrActionInProgress) {
+		return intctrlutil.NewRequeueError(time.Second, "waiting for switchover")
+	}
+	return err
 }
 
 func (r *componentWorkloadOps) leaveMembers(departing, pods []*corev1.Pod, calls lifecycle.Switchovers) error {
 	comp := r.synthesizeComp
 	actions := comp.LifecycleActions.ComponentLifecycleActions
-	async := lifecycle.NonBlockingSwitchover(actions.Switchover, len(calls) > 0, pods...)
 	// Leave each member before switching the next one, so it cannot take over again.
 	var leaveErrors []error
 	for _, pod := range departing {
@@ -232,31 +243,23 @@ func (r *componentWorkloadOps) leaveMembers(departing, pods []*corev1.Pod, calls
 			return err
 		}
 		if actions.Switchover != nil && calls.Pending(r.transCtx.Context, r.cli, r.transCtx.Logger, lfa, pod) {
-			if err := r.saveSwitchovers(calls); err != nil {
-				return err
-			}
-			return intctrlutil.NewRequeueError(time.Second, "waiting for switchover")
+			return lifecycle.ErrActionInProgress
 		}
 		if actions.MemberLeave == nil {
 			continue
 		}
-		if err := r.leaveMemberForPod(pod, lfa); err != nil {
+		if err := r.leaveMemberForPod(pod, lfa, calls); err != nil {
 			delete(calls, pod.UID)
 			leaveErrors = append(leaveErrors, err)
 		}
 	}
 	if len(leaveErrors) > 0 {
-		if async {
-			if err := r.saveSwitchovers(calls); err != nil {
-				return err
-			}
-		}
 		return intctrlutil.NewRequeueError(time.Second, fmt.Sprintf("%v", leaveErrors))
 	}
 	return nil
 }
 
-func (r *componentWorkloadOps) leaveMemberForPod(pod *corev1.Pod, lfa lifecycle.Lifecycle) error {
+func (r *componentWorkloadOps) leaveMemberForPod(pod *corev1.Pod, lfa lifecycle.Lifecycle, calls lifecycle.Switchovers) error {
 	err := lfa.MemberLeave(r.transCtx.Context, r.cli, nil)
 	if err != nil && !errors.Is(err, lifecycle.ErrActionNotDefined) {
 		r.reportMemberActionFailure(pod, memberLeaveFailureFingerprintAnnotationKey,
@@ -265,6 +268,9 @@ func (r *componentWorkloadOps) leaveMemberForPod(pod *corev1.Pod, lfa lifecycle.
 	}
 	r.clearMemberActionFailureFingerprint(pod, memberLeaveFailureFingerprintAnnotationKey)
 	if err == nil {
+		if call := calls[pod.UID]; call != nil {
+			call.Name = pod.Name
+		}
 		r.transCtx.Logger.Info("succeed to call leave member action", "pod", pod.Name)
 	}
 	return nil

@@ -47,8 +47,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kbappsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
@@ -171,6 +173,8 @@ func (r *BackupReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&appsv1.StatefulSet{}).
 		Owns(&batchv1.Job{}).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.filterBackupPods)).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.continuousBackupsForPod),
+			builder.WithPredicates(predicate.Funcs{UpdateFunc: targetPodChanged})).
 		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(r.parseBackupJob)).
 		Watches(&kbappsv1.Cluster{}, handler.EnqueueRequestsFromMapFunc(r.filterContinuousBackupsOfCluster))
 
@@ -193,7 +197,8 @@ func (r *BackupReconciler) filterBackupPods(ctx context.Context, obj client.Obje
 		return requests
 	}
 	for _, v := range obj.GetOwnerReferences() {
-		if (v.Kind == constant.StatefulSetKind && v.Name == backupName) || v.Kind == constant.JobKind {
+		// Named targets and long backup names can produce a different StatefulSet name.
+		if (v.Kind == constant.StatefulSetKind && boolptr.IsSetToTrue(v.Controller)) || v.Kind == constant.JobKind {
 			requests = append(requests, reconcile.Request{
 				NamespacedName: types.NamespacedName{
 					Namespace: obj.GetNamespace(),
@@ -204,6 +209,25 @@ func (r *BackupReconciler) filterBackupPods(ctx context.Context, obj client.Obje
 		}
 	}
 	return requests
+}
+
+// Apply this filter only to target Pods. Worker container failures still need
+// to wake the backup even when none of the target selection inputs change.
+func targetPodChanged(e event.UpdateEvent) bool {
+	old, pod := e.ObjectOld.(*corev1.Pod), e.ObjectNew.(*corev1.Pod)
+	return old.UID != pod.UID || !old.DeletionTimestamp.Equal(pod.DeletionTimestamp) ||
+		old.Spec.NodeName != pod.Spec.NodeName || old.Status.Phase != pod.Status.Phase ||
+		intctrlutil.IsPodReady(old) != intctrlutil.IsPodReady(pod) ||
+		!reflect.DeepEqual(old.Labels, pod.Labels)
+}
+
+func (r *BackupReconciler) continuousBackupsForPod(ctx context.Context, obj client.Object) []reconcile.Request {
+	labels := obj.GetLabels()
+	if labels[constant.AppManagedByLabelKey] != constant.AppName || labels[constant.AppInstanceLabelKey] == "" {
+		return nil
+	}
+	// Include newly eligible instances and Pods that just lost their role.
+	return r.continuousBackupsForCluster(ctx, obj.GetNamespace(), labels[constant.AppInstanceLabelKey])
 }
 
 func (r *BackupReconciler) parseBackupJob(_ context.Context, object client.Object) []reconcile.Request {
@@ -236,15 +260,19 @@ func (r *BackupReconciler) filterContinuousBackupsOfCluster(ctx context.Context,
 		return nil
 	}
 
+	return r.continuousBackupsForCluster(ctx, cluster.Namespace, cluster.Name)
+}
+
+func (r *BackupReconciler) continuousBackupsForCluster(ctx context.Context, namespace, name string) []reconcile.Request {
 	backupList := &dpv1alpha1.BackupList{}
 	if err := r.Client.List(ctx, backupList,
-		client.InNamespace(cluster.Namespace),
+		client.InNamespace(namespace),
 		client.MatchingLabels{
-			constant.AppInstanceLabelKey: cluster.Name,
+			constant.AppInstanceLabelKey: name,
 			dptypes.BackupTypeLabelKey:   string(dpv1alpha1.BackupTypeContinuous),
 		}); err != nil {
 		log.FromContext(ctx).Error(err, "failed to list the continuous backups of the cluster",
-			"cluster", client.ObjectKeyFromObject(cluster))
+			"cluster", client.ObjectKey{Namespace: namespace, Name: name})
 		return nil
 	}
 
@@ -385,8 +413,12 @@ func (r *BackupReconciler) handleNewPhase(
 	reqCtx intctrlutil.RequestCtx,
 	backup *dpv1alpha1.Backup) (ctrl.Result, error) {
 
-	request, err := r.prepareBackupRequest(reqCtx, backup)
+	request, err := r.resolveBackupRequest(reqCtx, backup)
 	if err != nil {
+		return r.updateStatusIfFailed(reqCtx, backup.DeepCopy(), backup, err)
+	}
+
+	if err = prepareBackupExecution(request); err != nil {
 		return r.updateStatusIfFailed(reqCtx, backup.DeepCopy(), backup, err)
 	}
 
@@ -415,7 +447,7 @@ func (r *BackupReconciler) recordBackupStatusTargets(
 	reqCtx intctrlutil.RequestCtx,
 	request *dpbackup.Request) error {
 	prepareTarget := func(target *dpv1alpha1.BackupTarget) error {
-		if err := r.prepareRequestTargetInfo(reqCtx, request, target); err != nil {
+		if err := r.prepareRequestTargetInfo(reqCtx, request, target, nil); err != nil {
 			return err
 		}
 		request.PreparedTargets = append(request.PreparedTargets, dpbackup.PreparedTarget{
@@ -475,9 +507,9 @@ func (r *BackupReconciler) recordBackupStatusTargets(
 	return err
 }
 
-// prepareBackupRequest prepares a request for a backup, with all references to
-// other kubernetes objects, and validate them.
-func (r *BackupReconciler) prepareBackupRequest(
+// Resolve the target and action before checking execution prerequisites. A
+// stale archive must be able to release its claims even if the repo is down.
+func (r *BackupReconciler) resolveBackupRequest(
 	reqCtx intctrlutil.RequestCtx,
 	backup *dpv1alpha1.Backup) (*dpbackup.Request, error) {
 	request := &dpbackup.Request{
@@ -529,41 +561,36 @@ func (r *BackupReconciler) prepareBackupRequest(
 		request.ActionSet = actionSet
 	}
 
-	// check encryption config
-	if backupPolicy.Spec.EncryptionConfig != nil {
-		if err := checkEncryptionConfig(reqCtx.Ctx, backupPolicy.Spec.EncryptionConfig, r.Client, backupPolicy.Namespace); err != nil {
-			return nil, fmt.Errorf("failed to validate backupPolicy's encryption config: %w", err)
-		}
-	}
-
 	request.BackupPolicy = backupPolicy
 	request.BackupMethod = backupMethod
+	return request, nil
+}
 
-	if !snapshotVolumes {
-		// if use volume snapshot, ignore backup repo
-		if err = HandleBackupRepo(request); err != nil {
-			return nil, err
+func prepareBackupExecution(request *dpbackup.Request) error {
+	if request.BackupPolicy.Spec.EncryptionConfig != nil {
+		if err := checkEncryptionConfig(request.Ctx, request.BackupPolicy.Spec.EncryptionConfig, request.Client, request.BackupPolicy.Namespace); err != nil {
+			return fmt.Errorf("failed to validate backupPolicy's encryption config: %w", err)
 		}
 	}
-
+	if !request.SnapshotVolumes {
+		if err := HandleBackupRepo(request); err != nil {
+			return err
+		}
+	}
 	switch dpv1alpha1.BackupType(request.GetBackupType()) {
 	case dpv1alpha1.BackupTypeIncremental:
-		// requires backup repo info to validate parent backup
-		request, err = prepare4Incremental(request)
+		_, err := prepare4Incremental(request)
+		return err
 	case dpv1alpha1.BackupTypeContinuous:
-		err = validateContinuousBackup(backup, reqCtx, request.Client)
+		return validateContinuousBackup(request.Backup, request.RequestCtx, request.Client)
 	}
-	if err != nil {
-		return nil, err
-	}
-
-	return request, nil
+	return nil
 }
 
 // prepareRequestTargetInfo prepares the backup target info for request object.
 func (r *BackupReconciler) prepareRequestTargetInfo(reqCtx intctrlutil.RequestCtx,
 	request *dpbackup.Request,
-	target *dpv1alpha1.BackupTarget) error {
+	target *dpv1alpha1.BackupTarget, current *corev1.Pod) error {
 	var selectedPods []string
 	backupStatusTarget := dputils.GetBackupStatusTarget(request.Backup, target.Name)
 	if backupStatusTarget != nil {
@@ -586,7 +613,7 @@ func (r *BackupReconciler) prepareRequestTargetInfo(reqCtx intctrlutil.RequestCt
 		return err
 	}
 	if len(targetPods) == 0 {
-		if backupType == dpv1alpha1.BackupTypeContinuous {
+		if backupType == dpv1alpha1.BackupTypeContinuous && current == nil {
 			// stop the sts to un-bound the pvcs when the continuous backup is failed.
 			if err = dpbackup.StopStatefulSetsWhenFailed(reqCtx.Ctx, r.Client, request.Backup, target.Name); err != nil {
 				return err
@@ -596,6 +623,11 @@ func (r *BackupReconciler) prepareRequestTargetInfo(reqCtx intctrlutil.RequestCt
 			request.BackupPolicy.Namespace, request.BackupPolicy.Name)
 	}
 
+	// A running archive may still use its target during a readiness fluctuation.
+	// Keep the usual no-available-target error above, but don't stop that worker.
+	if current != nil {
+		targetPods = []*corev1.Pod{current}
+	}
 	request.TargetPods = targetPods
 	saName := target.ServiceAccountName
 	if saName == "" {
@@ -698,14 +730,26 @@ func (r *BackupReconciler) handleRunningPhase(
 			return intctrlutil.Reconciled()
 		}
 	}
-	request, err := r.prepareBackupRequest(reqCtx, backup)
+	request, err := r.resolveBackupRequest(reqCtx, backup)
 	if err != nil {
+		return r.updateStatusIfFailed(reqCtx, backup.DeepCopy(), backup, err)
+	}
+	targets := dputils.GetBackupTargets(request.BackupPolicy, request.BackupMethod)
+	archives := make([]dpbackup.ArchiveTarget, len(targets))
+	if continuousBackup {
+		for i := range targets {
+			archives[i], err = request.ReconcileArchiveTarget(&targets[i])
+			if err != nil {
+				return intctrlutil.RequeueWithError(err, reqCtx.Log, "checking continuous backup target")
+			}
+		}
+	}
+	if err = prepareBackupExecution(request); err != nil {
 		return r.updateStatusIfFailed(reqCtx, backup.DeepCopy(), backup, err)
 	}
 	if err = r.syncContinuousBackupEncryptionConfig(reqCtx, backup, request.BackupPolicy); err != nil {
 		return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "sync continuous backup encryption config failed")
 	}
-	targets := dputils.GetBackupTargets(request.BackupPolicy, request.BackupMethod)
 	var (
 		existFailedAction bool
 		waiting           bool
@@ -718,12 +762,17 @@ func (r *BackupReconciler) handleRunningPhase(
 		}
 	)
 	for i := range targets {
-		if err = r.prepareRequestTargetInfo(reqCtx, request, &targets[i]); err != nil {
+		if err = r.prepareRequestTargetInfo(reqCtx, request, &targets[i], archives[i].Current); err != nil {
 			waiting, existFailedAction, err = r.syncJobActions(reqCtx.Ctx, request.Backup, err)
 			if err != nil {
 				return r.updateStatusIfFailed(reqCtx, backup, request.Backup, err)
 			}
 			break
+		}
+		if archives[i].Stopping {
+			// The StatefulSet or its Pod will wake us when scale-down completes.
+			waiting = true
+			continue
 		}
 		// there are actions not completed, continue to handle following actions
 		actions, err := request.BuildActions()

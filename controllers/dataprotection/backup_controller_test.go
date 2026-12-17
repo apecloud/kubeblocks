@@ -2200,6 +2200,19 @@ var _ = Describe("Backup Controller test", func() {
 		})
 
 		Context("create continuous backup", func() {
+			// envtest has no StatefulSet controller. Use the actual worker template and
+			// owner so the backup controller can observe the same Pod as in a cluster.
+			createArchivePod := func(sts *appsv1.StatefulSet) *corev1.Pod {
+				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+					Namespace: sts.Namespace, Name: sts.Name + "-0", Labels: sts.Spec.Template.Labels,
+				}, Spec: *sts.Spec.Template.Spec.DeepCopy()}
+				pod.Spec.NodeName = pod.Spec.NodeSelector[corev1.LabelHostname]
+				pod.Spec.TerminationGracePeriodSeconds = pointer.Int64(0)
+				Expect(controllerutil.SetControllerReference(sts, pod, k8sClient.Scheme())).To(Succeed())
+				Expect(testCtx.CreateObj(ctx, pod)).To(Succeed())
+				return pod
+			}
+
 			It("should fail when continuous backup don't have backupschedule label", func() {
 				By("create actionset with continuous backuptype")
 				actionSet := testdp.NewFakeActionSet(&testCtx, nil)
@@ -2272,21 +2285,12 @@ var _ = Describe("Backup Controller test", func() {
 					}
 					fetched.Annotations[dptypes.SkipReconciliationAnnotationKey] = "true"
 				})).Should(Succeed())
-				failedPod := &corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      failedStatefulSetKey.Name + "-0",
-						Namespace: failedStatefulSetKey.Namespace,
-						Labels:    map[string]string{testCtx.TestObjLabelKey: "true"},
-					},
-					Spec: corev1.PodSpec{
-						Containers:    []corev1.Container{{Name: "backup", Image: testapps.ApeCloudMySQLImage}},
-						RestartPolicy: corev1.RestartPolicyAlways,
-					},
-				}
-				Expect(testCtx.CreateObj(ctx, failedPod)).Should(Succeed())
+				sts := &appsv1.StatefulSet{}
+				Expect(k8sClient.Get(ctx, failedStatefulSetKey, sts)).To(Succeed())
+				failedPod := createArchivePod(sts)
 				Expect(testapps.ChangeObjStatus(&testCtx, failedPod, func() {
 					failedPod.Status.ContainerStatuses = []corev1.ContainerStatus{{
-						Name: "backup",
+						Name: dpbackup.BackupDataContainerName,
 						State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
 							Reason:  "CrashLoopBackOff",
 							Message: "archive action failed",
@@ -2314,6 +2318,131 @@ var _ = Describe("Backup Controller test", func() {
 					g.Expect(phases[runningStatefulSetKey.Name]).To(Equal(dpv1alpha1.ActionPhaseRunning))
 				})).Should(Succeed())
 			})
+
+			const (
+				recreate      = "recreate"
+				switchover    = "switchover"
+				preferPrimary = "preferPrimary"
+			)
+			DescribeTable("releases the old archive PVC", func(scenario string) {
+				ns := testCtx.DefaultNamespace
+				makeTarget := func(name, node, role, claim string) *corev1.Pod {
+					volume := corev1.Volume{Name: testdp.DataVolumeName, VolumeSource: corev1.VolumeSource{
+						PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim},
+					}}
+					pod := testapps.NewPodFactory(ns, name).
+						AddAppInstanceLabel(testdp.ClusterName).AddAppComponentLabel(testdp.ComponentName).
+						AddAppManagedByLabel().AddRoleLabel(role).AddNodeName(node).AddVolume(volume).
+						AddContainer(corev1.Container{Name: "db", Image: testapps.ApeCloudMySQLImage}).
+						Apply(func(p *corev1.Pod) { p.Spec.TerminationGracePeriodSeconds = pointer.Int64(0) }).
+						Create(&testCtx).GetObject()
+					Expect(testapps.ChangeObjStatus(&testCtx, pod, func() {
+						pod.Status.Phase = corev1.PodRunning
+						testk8s.MockPodAvailable(pod, metav1.Now())
+					})).To(Succeed())
+					return pod
+				}
+				old := makeTarget("db-0", "node-a", "primary", clusterInfo.TargetPVC)
+				var next *corev1.Pod
+				if scenario != recreate {
+					next = makeTarget("db-1", "node-b", "secondary", "data-"+testdp.ClusterName+"-"+testdp.ComponentName+"-1")
+				}
+				testdp.NewFakeActionSet(&testCtx, func(as *dpv1alpha1.ActionSet) {
+					as.Spec.BackupType = dpv1alpha1.BackupTypeContinuous
+				})
+				testdp.NewFakeStorageProvider(&testCtx, nil)
+				testdp.NewFakeBackupRepo(&testCtx, nil)
+				testdp.NewFakeBackupPolicy(&testCtx, func(bp *dpv1alpha1.BackupPolicy) {
+					selector := bp.Spec.Target.PodSelector
+					selector.MatchLabels[constant.RoleLabelKey] = "primary"
+					if scenario == preferPrimary {
+						selector.FallbackLabelSelector = selector.LabelSelector.DeepCopy()
+						selector.MatchLabels[constant.RoleLabelKey] = "preferred"
+					}
+				})
+				schedule := testdp.NewFakeBackupSchedule(&testCtx, func(s *dpv1alpha1.BackupSchedule) {
+					s.Spec.Schedules[0].Enabled = pointer.Bool(true)
+				})
+				key := client.ObjectKey{Namespace: ns, Name: dpbackup.GenerateCRNameByBackupSchedule(schedule, testdp.BackupMethodName)}
+				sts := &appsv1.StatefulSet{}
+				Eventually(func() error { return k8sClient.Get(ctx, key, sts) }).Should(Succeed())
+				Expect(sts.Spec.Template.Spec.NodeSelector[corev1.LabelHostname]).To(Equal("node-a"))
+
+				worker := createArchivePod(sts)
+				checkReplicas := func(count int32, node string) func(Gomega) {
+					return testapps.CheckObj(&testCtx, key, func(g Gomega, current *appsv1.StatefulSet) {
+						g.Expect(*current.Spec.Replicas).To(Equal(count))
+						g.Expect(current.Spec.Template.Spec.NodeSelector[corev1.LabelHostname]).To(Equal(node))
+					})
+				}
+
+				checkBackup := func(phase dpv1alpha1.BackupPhase) func(Gomega) {
+					return testapps.CheckObj(&testCtx, key, func(g Gomega, backup *dpv1alpha1.Backup) {
+						g.Expect(backup.Status.Phase).To(Equal(phase))
+						if phase == dpv1alpha1.BackupPhaseFailed {
+							g.Expect(backup.Status.FailureReason).To(ContainSubstring("failed to get target pods"))
+						}
+						g.Expect(backup.Status.Actions).To(HaveLen(1))
+						g.Expect(backup.Status.Actions[0].Phase).To(Equal(dpv1alpha1.ActionPhaseRunning))
+					})
+				}
+				Eventually(checkBackup(dpv1alpha1.BackupPhaseRunning)).Should(Succeed())
+				if scenario == switchover {
+					By("making another instance eligible at the same priority")
+					Expect(testapps.ChangeObj(&testCtx, next, func(p *corev1.Pod) {
+						p.Labels[constant.RoleLabelKey] = "primary"
+					})).To(Succeed())
+				}
+				if scenario != preferPrimary {
+					By("keeping the archive when its target is temporarily not ready")
+					Expect(testapps.ChangeObjStatus(&testCtx, old, func() {
+						old.Status.Conditions[0].Status = corev1.ConditionFalse
+					})).To(Succeed())
+					if scenario == recreate {
+						Eventually(checkBackup(dpv1alpha1.BackupPhaseFailed)).Should(Succeed())
+					}
+					Consistently(checkReplicas(1, "node-a"), time.Second).Should(Succeed())
+					Expect(testapps.ChangeObjStatus(&testCtx, old, func() {
+						testk8s.MockPodAvailable(old, metav1.Now())
+					})).To(Succeed())
+					Eventually(checkBackup(dpv1alpha1.BackupPhaseRunning)).Should(Succeed())
+				}
+
+				switch scenario {
+				case recreate:
+					By("deleting the only target without a ready replacement")
+					Expect(k8sClient.Delete(ctx, old, client.GracePeriodSeconds(0))).To(Succeed())
+				case switchover:
+					By("removing the archive target's role")
+					Expect(testapps.ChangeObj(&testCtx, old, func(p *corev1.Pod) {
+						p.Labels[constant.RoleLabelKey] = "secondary"
+					})).To(Succeed())
+				case preferPrimary:
+					By("making a preferred instance available without touching the fallback or its worker")
+					Expect(testapps.ChangeObj(&testCtx, next, func(p *corev1.Pod) {
+						p.Labels[constant.RoleLabelKey] = "preferred"
+					})).To(Succeed())
+				}
+				Eventually(checkReplicas(0, "node-a")).Should(Succeed())
+				Consistently(checkReplicas(0, "node-a"), time.Second).Should(Succeed())
+
+				By("resuming with the new instance's data volume only after the old Pod is gone")
+				Expect(k8sClient.Delete(ctx, worker, client.GracePeriodSeconds(0))).To(Succeed())
+				if scenario == recreate {
+					next = makeTarget("db-0", "node-b", "primary", clusterInfo.TargetPVC)
+				}
+				Eventually(checkReplicas(1, "node-b")).Should(Succeed())
+				Eventually(checkBackup(dpv1alpha1.BackupPhaseRunning)).Should(Succeed())
+				Expect(k8sClient.Get(ctx, key, sts)).To(Succeed())
+				Expect(sts.Spec.Template.Spec.Volumes).To(ContainElement(next.Spec.Volumes[0]))
+				if scenario != recreate {
+					Expect(sts.Spec.Template.Spec.Volumes).NotTo(ContainElement(old.Spec.Volumes[0]))
+				}
+			},
+				Entry("when the only target is recreated on a different node", recreate),
+				Entry("before switching to another ready instance", switchover),
+				Entry("when a preferred instance supersedes the fallback", preferPrimary),
+			)
 
 			It("continue reconcile when continuous backup is Failed after fixing the issue", func() {
 				By("create actionset and backupRepo for continuous backup")

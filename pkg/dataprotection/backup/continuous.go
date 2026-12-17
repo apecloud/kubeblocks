@@ -36,62 +36,85 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/dataprotection/utils/boolptr"
 )
 
-// ArchiveTarget describes the worker observed in this reconcile. A zero value
-// allows normal target selection.
+// ArchiveTarget describes an archive sharing its target's PVCs. A nil result
+// leaves target selection and failure handling to the regular backup path.
 type ArchiveTarget struct {
 	Current  *corev1.Pod
 	Stopping bool
 }
 
+// HasFailedArchiveAction checks only the current target's actions. Any selects
+// one Pod (index zero), and a pre-backup failure can precede worker creation.
+func (r *Request) HasFailedArchiveAction() bool {
+	for _, act := range r.Status.Actions {
+		if act.Phase != dpv1alpha1.ActionPhaseFailed {
+			continue
+		}
+		if act.Name == r.backupDataActionName(0) {
+			return true
+		}
+		for i := range r.ActionSet.Spec.Backup.PreBackup {
+			if act.Name == r.preBackupActionName(i, 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ReconcileArchiveTarget releases stale data volumes before a replacement
 // target is selected. Updating the template alone can leave an unready worker
 // blocking its own StatefulSet rollout.
-func (r *Request) ReconcileArchiveTarget(target *dpv1alpha1.BackupTarget) (ArchiveTarget, error) {
+func (r *Request) ReconcileArchiveTarget(target *dpv1alpha1.BackupTarget) (*ArchiveTarget, error) {
+	volumes := r.BackupMethod.TargetVolumes
 	if target.PodSelector == nil || target.PodSelector.Strategy != dpv1alpha1.PodSelectionStrategyAny ||
-		r.BackupMethod.TargetVolumes == nil || !r.backupActionSetExists() ||
+		volumes == nil || (len(volumes.Volumes) == 0 && len(volumes.VolumeMounts) == 0) ||
+		!r.backupActionSetExists() ||
 		r.ActionSet.Spec.Backup.BackupData == nil ||
 		!boolptr.IsSetToTrue(r.ActionSet.Spec.Backup.BackupData.RunOnTargetPodNode) {
-		return ArchiveTarget{}, nil
+		return nil, nil
 	}
 	key := client.ObjectKey{Namespace: r.Namespace, Name: GenerateBackupStatefulSetName(r.Backup, target.Name, BackupDataJobNamePrefix)}
+	archive := &ArchiveTarget{}
 	sts := &appsv1.StatefulSet{}
 	if exists, err := intctrlutil.CheckResourceExists(r.Ctx, r.Client, key, sts); err != nil || !exists {
-		return ArchiveTarget{}, err
+		return archive, err
 	}
 	if !metav1.IsControlledBy(sts, r.Backup) {
-		return ArchiveTarget{}, fmt.Errorf("StatefulSet %s is not owned by backup %s", key, r.Name)
+		return nil, fmt.Errorf("StatefulSet %s is not owned by backup %s", key, r.Name)
 	}
 	key.Name += "-0"
 	worker := &corev1.Pod{}
 	exists, err := intctrlutil.CheckResourceExists(r.Ctx, r.Client, key, worker)
 	if err != nil {
-		return ArchiveTarget{}, err
+		return nil, err
 	}
 	if exists && !metav1.IsControlledBy(worker, sts) {
-		return ArchiveTarget{}, fmt.Errorf("archive Pod %s is not owned by StatefulSet %s", key, sts.Name)
-	}
-	if sts.Spec.Replicas != nil && *sts.Spec.Replicas == 0 {
-		return ArchiveTarget{Stopping: exists || sts.Status.Replicas > 0}, nil
+		return nil, fmt.Errorf("archive Pod %s is not owned by StatefulSet %s", key, sts.Name)
 	}
 	if !exists {
 		// The controller may recreate a missing worker from its old template.
 		worker.Spec = sts.Spec.Template.Spec
 	}
-	claims := targetClaims(worker, r.BackupMethod.TargetVolumes)
+	claims := targetClaims(worker, volumes)
 	if len(claims) == 0 {
-		return ArchiveTarget{}, nil
+		return nil, nil
+	}
+	if sts.Spec.Replicas != nil && *sts.Spec.Replicas == 0 {
+		archive.Stopping = exists || sts.Status.Replicas > 0
+		return archive, nil
 	}
 	current, err := r.archiveTargetPod(worker, target.PodSelector, claims)
 	if err != nil {
-		return ArchiveTarget{}, err
+		return nil, err
 	}
 	if current != nil && exists {
-		return ArchiveTarget{Current: current}, nil
+		archive.Current = current
+	} else if current == nil || !intctrlutil.IsPodReady(current) {
+		archive.Stopping = true
+		return archive, stopBackupStatefulSet(r.Ctx, r.Client, sts)
 	}
-	if current != nil && intctrlutil.IsPodReady(current) {
-		return ArchiveTarget{}, nil
-	}
-	return ArchiveTarget{Stopping: true}, stopBackupStatefulSet(r.Ctx, r.Client, sts)
+	return archive, nil
 }
 
 // Only compare the target's volume names and claims, excluding the backup repository.

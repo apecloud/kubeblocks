@@ -176,37 +176,56 @@ func (r *BackupReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 func (r *BackupReconciler) filterBackupPods(ctx context.Context, obj client.Object) []reconcile.Request {
-	var requests []reconcile.Request
 	labels := obj.GetLabels()
 	if v, ok := labels[constant.AppManagedByLabelKey]; !ok || v != dptypes.AppName {
-		return requests
+		return nil
 	}
 	backupName, ok := labels[dptypes.BackupNameLabelKey]
 	if !ok {
-		return requests
+		return nil
 	}
+	key := client.ObjectKey{Namespace: obj.GetNamespace(), Name: backupName}
 	for _, v := range obj.GetOwnerReferences() {
-		// Named targets and long backup names can produce a different StatefulSet name.
-		if (v.Kind == constant.StatefulSetKind && boolptr.IsSetToTrue(v.Controller)) || v.Kind == constant.JobKind {
-			requests = append(requests, reconcile.Request{
-				NamespacedName: types.NamespacedName{
-					Namespace: obj.GetNamespace(),
-					Name:      backupName,
-				},
-			})
-			break
+		if v.Kind == constant.JobKind || (v.Kind == constant.StatefulSetKind && v.Name == backupName) {
+			return []reconcile.Request{{NamespacedName: key}}
+		}
+		// An archive with a named target or a long backup name can have a
+		// different StatefulSet name. Its Pod deletion must also wake the backup.
+		if v.Kind == constant.StatefulSetKind && boolptr.IsSetToTrue(v.Controller) {
+			backup := &dpv1alpha1.Backup{}
+			if err := r.Client.Get(ctx, key, backup); err != nil {
+				if client.IgnoreNotFound(err) != nil {
+					log.FromContext(ctx).Error(err, "failed to get archive backup", "backup", key)
+				}
+				continue
+			}
+			if r.watchesArchivePods(ctx, backup) {
+				return []reconcile.Request{{NamespacedName: key}}
+			}
 		}
 	}
-	return requests
+	return nil
+}
+
+func (r *BackupReconciler) watchesArchivePods(ctx context.Context, backup *dpv1alpha1.Backup) bool {
+	usesPVC, err := dpbackup.HasArchiveTargetPVC(ctx, r.Client, backup)
+	if err != nil {
+		// Let reconciliation retry the read instead of losing the event.
+		log.FromContext(ctx).Error(err, "failed to check archive target volumes", "backup", backup.Name)
+		return true
+	}
+	return usesPVC
 }
 
 // Apply this filter only to target Pods. Worker container failures still need
 // to wake the backup even when none of the target selection inputs change.
+// Losing readiness alone does not require releasing a volume. Becoming ready
+// can make a replacement or a preferred instance available.
 func targetPodChanged(e event.UpdateEvent) bool {
 	old, pod := e.ObjectOld.(*corev1.Pod), e.ObjectNew.(*corev1.Pod)
 	return old.UID != pod.UID || !old.DeletionTimestamp.Equal(pod.DeletionTimestamp) ||
 		old.Spec.NodeName != pod.Spec.NodeName || old.Status.Phase != pod.Status.Phase ||
-		intctrlutil.IsPodReady(old) != intctrlutil.IsPodReady(pod) ||
+		(!intctrlutil.IsPodReady(old) && intctrlutil.IsPodReady(pod)) ||
 		!reflect.DeepEqual(old.Labels, pod.Labels)
 }
 
@@ -216,7 +235,7 @@ func (r *BackupReconciler) continuousBackupsForPod(ctx context.Context, obj clie
 		return nil
 	}
 	// Include newly eligible instances and Pods that just lost their role.
-	return r.continuousBackupsForCluster(ctx, obj.GetNamespace(), labels[constant.AppInstanceLabelKey])
+	return r.continuousBackupsForCluster(ctx, obj.GetNamespace(), labels[constant.AppInstanceLabelKey], true)
 }
 
 func (r *BackupReconciler) parseBackupJob(_ context.Context, object client.Object) []reconcile.Request {
@@ -249,10 +268,10 @@ func (r *BackupReconciler) filterContinuousBackupsOfCluster(ctx context.Context,
 		return nil
 	}
 
-	return r.continuousBackupsForCluster(ctx, cluster.Namespace, cluster.Name)
+	return r.continuousBackupsForCluster(ctx, cluster.Namespace, cluster.Name, false)
 }
 
-func (r *BackupReconciler) continuousBackupsForCluster(ctx context.Context, namespace, name string) []reconcile.Request {
+func (r *BackupReconciler) continuousBackupsForCluster(ctx context.Context, namespace, name string, fromPod bool) []reconcile.Request {
 	backupList := &dpv1alpha1.BackupList{}
 	if err := r.Client.List(ctx, backupList,
 		client.InNamespace(namespace),
@@ -267,6 +286,9 @@ func (r *BackupReconciler) continuousBackupsForCluster(ctx context.Context, name
 
 	requests := make([]reconcile.Request, 0, len(backupList.Items))
 	for i := range backupList.Items {
+		if fromPod && !r.watchesArchivePods(ctx, &backupList.Items[i]) {
+			continue
+		}
 		requests = append(requests, reconcile.Request{
 			NamespacedName: client.ObjectKeyFromObject(&backupList.Items[i]),
 		})
@@ -535,29 +557,23 @@ func prepareBackupExecution(request *dpbackup.Request) error {
 	return nil
 }
 
-// An empty TargetPods result means the archive is waiting for its old worker
-// to exit or for a new target to become ready. Other backups still fail on no match.
+func noTargetPodsError(policy *dpv1alpha1.BackupPolicy) error {
+	return fmt.Errorf("failed to get target pods by backup policy %s/%s", policy.Namespace, policy.Name)
+}
+
 func (r *BackupReconciler) prepareRequestTargetInfo(reqCtx intctrlutil.RequestCtx,
 	request *dpbackup.Request, target *dpv1alpha1.BackupTarget, archive *dpbackup.ArchiveTarget) error {
 	request.Target = target
-	request.TargetPods = nil
-	var err error
-	if archive != nil && archive.Stopping {
-		return nil
-	}
 	backupType := dpv1alpha1.BackupType(request.GetBackupType())
-	if archive != nil && archive.Current != nil {
-		// A temporary readiness change does not invalidate an existing worker.
-		request.TargetPods = []*corev1.Pod{archive.Current}
-	} else {
-		request.TargetPods, err = GetTargetPods(reqCtx, r.Client,
-			selectedTargetPodNames(request, target), request.BackupPolicy, target, backupType)
-		if err != nil {
-			return err
-		}
+	pods, err := GetTargetPods(reqCtx, r.Client,
+		selectedTargetPodNames(request, target), request.BackupPolicy, target, backupType)
+	if err != nil {
+		return err
 	}
-	if len(request.TargetPods) == 0 {
+	request.TargetPods = pods
+	if len(pods) == 0 {
 		if archive != nil {
+			// Defer this error until the other targets have had a chance to run.
 			return nil
 		}
 		if backupType == dpv1alpha1.BackupTypeContinuous {
@@ -565,8 +581,11 @@ func (r *BackupReconciler) prepareRequestTargetInfo(reqCtx intctrlutil.RequestCt
 				return err
 			}
 		}
-		return fmt.Errorf("failed to get target pods by backup policy %s/%s",
-			request.BackupPolicy.Namespace, request.BackupPolicy.Name)
+		return noTargetPodsError(request.BackupPolicy)
+	}
+	if archive != nil && archive.Current != nil {
+		// Keep a valid worker even if selection favors another instance at the same priority.
+		request.TargetPods = []*corev1.Pod{archive.Current}
 	}
 
 	saName := target.ServiceAccountName
@@ -695,6 +714,7 @@ func (r *BackupReconciler) handleRunningPhase(
 		return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "sync continuous backup encryption config failed")
 	}
 	var (
+		missingTarget     bool
 		existFailedAction bool
 		waiting           bool
 		actionCtx         = action.ActionContext{
@@ -710,9 +730,10 @@ func (r *BackupReconciler) handleRunningPhase(
 			return r.updateStatusIfFailed(reqCtx, backup, request.Backup, err)
 		}
 		if len(request.TargetPods) == 0 {
-			// A healthy sibling can set the Backup back to Running. Keep the
-			// paused target's last actual failure until that action runs again.
-			existFailedAction = existFailedAction || request.HasFailedArchiveAction()
+			missingTarget = true
+			continue
+		}
+		if archives[i] != nil && archives[i].Stopping {
 			waiting = true
 			continue
 		}
@@ -748,9 +769,8 @@ func (r *BackupReconciler) handleRunningPhase(
 			}
 		}
 	}
-	if continuousBackup && existFailedAction {
-		return r.updateStatusIfFailed(reqCtx, backup, request.Backup,
-			fmt.Errorf("there are failed actions, you can obtain the more information in the status.actions"))
+	if missingTarget {
+		return r.updateStatusIfFailed(reqCtx, backup, request.Backup, noTargetPodsError(request.BackupPolicy))
 	}
 	if waiting {
 		// reset time related fields for continuous backup

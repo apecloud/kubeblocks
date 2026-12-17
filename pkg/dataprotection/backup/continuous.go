@@ -20,6 +20,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package backup
 
 import (
+	"context"
 	"fmt"
 	"maps"
 
@@ -43,23 +44,36 @@ type ArchiveTarget struct {
 	Stopping bool
 }
 
-// HasFailedArchiveAction checks only the current target's actions. Any selects
-// one Pod (index zero), and a pre-backup failure can precede worker creation.
-func (r *Request) HasFailedArchiveAction() bool {
-	for _, act := range r.Status.Actions {
-		if act.Phase != dpv1alpha1.ActionPhaseFailed {
+// HasArchiveTargetPVC restricts target Pod notifications to continuous workers
+// that actually use data claims. The repository PVC alone is not a target claim.
+func HasArchiveTargetPVC(ctx context.Context, cli client.Client, backup *dpv1alpha1.Backup) (bool, error) {
+	method := backup.Status.BackupMethod
+	if method == nil || method.TargetVolumes == nil {
+		return false, nil
+	}
+	targets := backup.Status.Targets
+	if backup.Status.Target != nil {
+		targets = []dpv1alpha1.BackupStatusTarget{*backup.Status.Target}
+	}
+	for i := range targets {
+		target := &targets[i]
+		if target.PodSelector == nil || target.PodSelector.Strategy != dpv1alpha1.PodSelectionStrategyAny {
 			continue
 		}
-		if act.Name == r.backupDataActionName(0) {
-			return true
+		sts := &appsv1.StatefulSet{}
+		key := client.ObjectKey{Namespace: backup.Namespace, Name: GenerateBackupStatefulSetName(backup, target.Name, BackupDataJobNamePrefix)}
+		exists, err := intctrlutil.CheckResourceExists(ctx, cli, key, sts)
+		if err != nil {
+			return false, err
 		}
-		for i := range r.ActionSet.Spec.Backup.PreBackup {
-			if act.Name == r.preBackupActionName(i, 0) {
-				return true
-			}
+		if !exists || !metav1.IsControlledBy(sts, backup) {
+			continue
+		}
+		if len(targetClaims(&corev1.Pod{Spec: sts.Spec.Template.Spec}, method.TargetVolumes)) > 0 {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // ReconcileArchiveTarget releases stale data volumes before a replacement

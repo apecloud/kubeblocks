@@ -49,6 +49,8 @@ type StatefulSetAction struct {
 	// ObjectMeta is the metadata of the volume snapshot.
 	ObjectMeta metav1.ObjectMeta
 	Replicas   *int32
+	// StopOnFailure allows a failed archive to release its PVC for failover.
+	StopOnFailure bool
 
 	PodSpec *corev1.PodSpec
 
@@ -102,7 +104,11 @@ func (s *StatefulSetAction) Execute(ctx ActionContext) (actionStatus *dpv1alpha1
 			StartTimestamp: &metav1.Time{Time: time.Now()},
 		}, nil
 	}
+	failed := s.stsIsFailed(ctx)
 	sts.Spec.Replicas = s.Replicas
+	if failed && s.StopOnFailure {
+		sts.Spec.Replicas = new(int32)
+	}
 	sts.Spec.Template.Spec = *s.PodSpec
 
 	// update the statefulSet
@@ -117,7 +123,7 @@ func (s *StatefulSetAction) Execute(ctx ActionContext) (actionStatus *dpv1alpha1
 	}
 	s.Backup.Status.Phase = dpv1alpha1.BackupPhaseRunning
 	actionStatus.ObjectRef, _ = ref.GetReference(ctx.Scheme, sts)
-	if s.stsIsFailed(ctx) {
+	if failed {
 		actionStatus.Phase = dpv1alpha1.ActionPhaseFailed
 		actionStatus.FailureReason = fmt.Sprintf("pod %s-0 is not running", sts.Name)
 	}

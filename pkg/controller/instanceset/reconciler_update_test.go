@@ -1208,42 +1208,52 @@ func TestDirectNonBlockingSwitchover(t *testing.T) {
 	agent := kbacli.NewMockClient(gomock.NewController(t))
 	kbacli.SetMockClient(agent, nil)
 	t.Cleanup(kbacli.UnsetMockClient)
-	results := []error{proto.ErrBusy, proto.ErrInProgress, proto.ErrInProgress, proto.ErrResultNotFound, proto.ErrInProgress, nil}
-	queries := []bool{false, false, true, true, false, true}
-	roles := []string{"secondary", "primary", "primary", "primary", "secondary", "secondary"}
-	vars := []string{"original", "accepted", "accepted", "accepted", "updated", "updated"}
+	steps := []struct {
+		query         bool
+		role, cluster string
+		result        error
+	}{
+		{false, "secondary", "original", proto.ErrBusy},
+		{false, "primary", "accepted", proto.ErrInProgress},
+		{true, "primary", "accepted", proto.ErrInProgress},
+		{true, "primary", "accepted", proto.ErrResultNotFound},
+		{false, "secondary", "updated", proto.ErrInProgress},
+		{true, "secondary", "updated", nil},
+		{false, "primary", "updated", proto.ErrInProgress},
+		{true, "primary", "updated", nil},
+	}
 	step, reloads := 0, 0
 	agent.EXPECT().Action(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
 		if req.Action == "reconfigure" {
-			if step != len(results) || req.Parameters["id"] != "latest" {
+			if step != len(steps) || req.Parameters["id"] != "latest" {
 				t.Fatalf("unexpected reload at step %d: %v", step, req.Parameters)
 			}
 			reloads++
 			return proto.ActionResponse{}, nil
 		}
-		if step >= len(results) || req.Action != "switchover" || req.Query != queries[step] || req.Parameters["KB_SWITCHOVER_ROLE"] != roles[step] ||
-			req.Parameters["cluster"] != vars[step] || req.Parameters["KB_SWITCHOVER_CURRENT_NAME"] != member {
+		if step >= len(steps) || req.Action != "switchover" || req.Query != steps[step].query || req.Parameters["KB_SWITCHOVER_ROLE"] != steps[step].role ||
+			req.Parameters["cluster"] != steps[step].cluster || req.Parameters["KB_SWITCHOVER_CURRENT_NAME"] != member {
 			t.Fatalf("call %d, unexpected request: %+v", step, req)
 		}
-		err := results[step]
+		err := steps[step].result
 		step++
 		if err != nil {
 			return proto.ActionResponse{Error: proto.Error2Type(err)}, nil
 		}
 		return proto.ActionResponse{}, nil
 	})
-	for i := 1; i <= len(results); i++ {
+	for i := 1; i <= len(steps); i++ {
 		result, err := NewUpdateReconciler().Reconcile(tree)
 		if err != nil || step != i {
 			t.Fatalf("round %d, calls=%d, err=%v", i, step, err)
 		}
-		if i == 1 {
+		switch i {
+		case 1:
 			// Busy did not accept the request. Use the observed role at the next Execute.
 			pod.Labels[constant.RoleLabelKey] = "primary"
 			pods["demo-0"].Labels[constant.RoleLabelKey] = "secondary"
 			its.Spec.LifecycleActions.TemplateVars["cluster"] = "accepted"
-		}
-		if i == 2 {
+		case 2:
 			// Only Query must retain the accepted fingerprint.
 			pods["demo-0"].Labels[constant.RoleLabelKey] = "primary"
 			pod.Labels[constant.RoleLabelKey] = "secondary"
@@ -1254,9 +1264,13 @@ func TestDirectNonBlockingSwitchover(t *testing.T) {
 			})
 			its.Generation++
 			runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
+		case 5:
+			// A successful query for the old secondary cannot authorize deleting the new primary.
+			pod.Labels[constant.RoleLabelKey] = "primary"
+			pods["demo-0"].Labels[constant.RoleLabelKey] = "secondary"
 		}
 		obj, err := tree.Get(pod)
-		if err != nil || (i < len(results) && (obj != pod || result.RetryAfter <= 0)) || (i == len(results) && obj != nil) {
+		if err != nil || (i < len(steps) && (obj != pod || result.RetryAfter <= 0)) || (i == len(steps) && obj != nil) {
 			t.Fatalf("round %d, pod present=%v, result=%v, err=%v", i, obj != nil, result, err)
 		}
 	}

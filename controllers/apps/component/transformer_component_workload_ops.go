@@ -204,7 +204,7 @@ func (r *componentWorkloadOps) leaveMembers(departing, pods []*corev1.Pod, calls
 	actions := comp.LifecycleActions.ComponentLifecycleActions
 	// Each agent caches one result per action. Finish one source at a time,
 	// and don't change membership while a scale-in can still be cancelled.
-	async := len(calls) > 0 || lifecycle.NonBlockingSwitchover(actions.Switchover, pods)
+	async := lifecycle.NonBlockingSwitchover(actions.Switchover, len(calls) > 0, pods...)
 	var leaveErrors []error
 	var members []lifecycle.Lifecycle
 	for _, pod := range departing {

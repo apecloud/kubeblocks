@@ -29,6 +29,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/go-logr/logr"
 	"github.com/golang/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -266,6 +267,35 @@ var _ = Describe("lifecycle", func() {
 			Entry("non-blocking with all replicas", true, appsv1.AllReplicas),
 			Entry("old async agents selected by role during a switch to blocking", false, appsv1.RoleSelector),
 		)
+
+		It("revisits all targets after the source changes role during a partial retry", func() {
+			lifecycleActions.Switchover = &appsv1.Action{
+				Exec: &appsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: true, TargetPodSelector: appsv1.AllReplicas,
+			}
+			pods = []*corev1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "db-0", UID: "source", Labels: map[string]string{constant.RoleLabelKey: "secondary"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "db-1"}},
+			}
+			lfa, err := New(namespace, clusterName, compName, lifecycleActions, nil, pods[0], pods)
+			Expect(err).NotTo(HaveOccurred())
+			progress := proto.ActionResponse{Error: proto.Error2Type(proto.ErrInProgress)}
+			mockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
+				gomock.InOrder(
+					recorder.Action(gomock.Any(), gomock.Any()).Return(progress, nil).Times(2),
+					recorder.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{}, nil),
+					recorder.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{Error: proto.Error2Type(proto.ErrResultNotFound)}, nil),
+					recorder.Action(gomock.Any(), gomock.Any()).Return(progress, nil).Times(2),
+				)
+			})
+			calls := Switchovers{}
+			for range 2 {
+				Expect(calls.Pending(ctx, k8sClient, logr.Discard(), lfa, pods[0])).To(BeTrue())
+			}
+			Expect(calls["source"].Pods).To(Equal([]ActionTargetPod{{Name: "db-1"}}))
+			pods[0].Labels[constant.RoleLabelKey] = "primary"
+			Expect(calls.Pending(ctx, k8sClient, logr.Discard(), lfa, pods[0])).To(BeTrue())
+			Expect(calls["source"].Pods).To(ConsistOf(ActionTargetPod{Name: "db-0", Query: true}, ActionTargetPod{Name: "db-1", Query: true}))
+		})
 
 		It("selects the current primary after Busy and queries the accepting agent after demotion", func() {
 			lifecycleActions.Switchover = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: true, TargetPodSelector: appsv1.RoleSelector, MatchingKey: "primary"}

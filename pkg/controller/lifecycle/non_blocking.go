@@ -121,20 +121,28 @@ func (s Switchovers) Retain(pods []*corev1.Pod) {
 	}
 }
 
-// NonBlockingSwitchover also covers old agents during a switch to blocking.
-func NonBlockingSwitchover(spec *appsv1.Action, pods []*corev1.Pod) bool {
-	return spec.Defined() && (spec.NonBlocking || slices.ContainsFunc(pods, func(p *corev1.Pod) bool {
+// NonBlockingSwitchover accounts for requests in flight and agents still
+// running the previous action definition during a rolling update.
+func NonBlockingSwitchover(spec *appsv1.Action, pending bool, pods ...*corev1.Pod) bool {
+	return spec.Defined() && (pending || spec.NonBlocking || slices.ContainsFunc(pods, func(p *corev1.Pod) bool {
 		return kbagt.IsActionNonBlocking(p, "switchover")
 	}))
+}
+
+func (c *switchoverTargets) querying() bool {
+	return slices.ContainsFunc(c.Pods, func(p ActionTargetPod) bool { return p.Query })
 }
 
 // Pending reports whether an automatic switchover must still be awaited.
 // As with a blocking switchover, a terminal failure is best effort.
 func (s Switchovers) Pending(ctx context.Context, cli client.Reader, logger logr.Logger, lfa Lifecycle, pod *corev1.Pod) bool {
+	role := pod.Labels[constant.RoleLabelKey]
 	call := s[pod.UID]
-	if call == nil {
-		call = &switchoverTargets{}
-	} else if len(call.Pods) == 0 && call.Role == pod.Labels[constant.RoleLabelKey] {
+	// A role change invalidates all completed targets, including those
+	// already dropped from a partial retry. Finish outstanding queries first.
+	if call == nil || (call.Role != role && !call.querying()) {
+		call = &switchoverTargets{Role: role}
+	} else if len(call.Pods) == 0 {
 		return false
 	}
 	err := lfa.Switchover(ctx, cli, &Options{switchover: call}, "")
@@ -142,8 +150,11 @@ func (s Switchovers) Pending(ctx context.Context, cli client.Reader, logger logr
 		s[pod.UID] = call
 		return true
 	}
-	// A later promotion invalidates an earlier completion in a scale-in batch.
-	s[pod.UID] = &switchoverTargets{Role: pod.Labels[constant.RoleLabelKey]}
+	if call.Role != role {
+		delete(s, pod.UID)
+		return true
+	}
+	s[pod.UID] = &switchoverTargets{Role: role}
 	if err == nil {
 		logger.Info("succeed to call switchover action", "pod", pod.Name)
 	} else if !errors.Is(err, ErrActionNotDefined) {
@@ -156,7 +167,7 @@ func (a *kbagent) automaticSwitchover(ctx context.Context, cli client.Reader, ca
 	spec := a.lifecycleActions.Switchover
 	// A query must use the accepted request's fingerprint. Finish those queries
 	// before retrying Busy or ResultNotFound targets with current parameters.
-	querying := slices.ContainsFunc(call.Pods, func(p ActionTargetPod) bool { return p.Query })
+	querying := call.querying()
 	selector, role := resolveTargetPodSelector(spec)
 	if !querying {
 		call.Role = a.pod.Labels[constant.RoleLabelKey]
@@ -190,7 +201,8 @@ func (a *kbagent) automaticSwitchover(ctx context.Context, cli client.Reader, ca
 			remaining = append(remaining, p)
 			continue
 		}
-		if !slices.ContainsFunc(a.pods, func(pod *corev1.Pod) bool { return pod.Name == p.Name }) {
+		idx := slices.IndexFunc(a.pods, func(pod *corev1.Pod) bool { return pod.Name == p.Name })
+		if idx < 0 {
 			failures = append(failures, fmt.Errorf("switchover target %s disappeared", p.Name))
 			continue
 		}
@@ -199,9 +211,10 @@ func (a *kbagent) automaticSwitchover(ctx context.Context, cli client.Reader, ca
 		})
 		if err != nil {
 			failures = append(failures, err)
-			if querying || spec.NonBlocking {
-				// A transport error does not establish that an action finished.
+			if NonBlockingSwitchover(spec, querying, a.pods[idx]) {
+				// The agent may have accepted Execute before its response was lost.
 				pending = !terminalActionError(err) && !errors.Is(err, ErrActionNotImplemented) && !errors.Is(err, ErrPreconditionFailed)
+				p.Query = pending
 			} else if selector != appsv1.AllReplicas {
 				break
 			}
@@ -212,8 +225,8 @@ func (a *kbagent) automaticSwitchover(ctx context.Context, cli client.Reader, ca
 	}
 	call.Pods = remaining
 	if len(remaining) > 0 {
-		if !slices.ContainsFunc(remaining, func(p ActionTargetPod) bool { return p.Query }) {
-			call.Role, call.TemplateVars = "", nil
+		if !call.querying() {
+			call.TemplateVars = nil
 		}
 		failures = append(failures, ErrActionInProgress)
 	}

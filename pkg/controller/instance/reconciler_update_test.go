@@ -281,14 +281,17 @@ func newInstanceUpdateFixture(t *testing.T) (*workloads.Instance, *corev1.Pod, *
 
 func TestInstanceNonBlockingSwitchover(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		nonBlocking bool
-		asyncAgent  bool
+		name         string
+		nonBlocking  bool
+		asyncAgent   bool
+		lostResponse bool
 	}{
-		{"blocking", false, false},
-		{"non-blocking", true, true},
-		{"old agent still runs asynchronously during a switch to blocking", false, true},
-		{"old agent still blocks during a switch to non-blocking", true, false},
+		{"blocking", false, false, false},
+		{"non-blocking", true, true, false},
+		{"old agent still runs asynchronously during a switch to blocking", false, true, false},
+		{"old agent still blocks during a switch to non-blocking", true, false, false},
+		{"lost execute response from an old async agent", false, true, true},
+		{"lost execute response from a blocking agent", false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inst, pod, tree := newInstanceUpdateFixture(t)
@@ -326,6 +329,9 @@ func TestInstanceNonBlockingSwitchover(t *testing.T) {
 					return proto.ActionResponse{}, nil
 				}
 				queries = append(queries, req.Query)
+				if tc.lostResponse && len(queries) == 1 {
+					return proto.ActionResponse{}, errors.New("connection reset after execute")
+				}
 				if req.Query || !tc.asyncAgent {
 					return proto.ActionResponse{Error: proto.Error2Type(proto.ErrTimedOut)}, nil
 				}

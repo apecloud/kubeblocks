@@ -130,44 +130,77 @@ func (s Switchovers) PrepareUpdate(spec *appsv1.Action, source *corev1.Pod, pods
 	if spec.NonBlocking {
 		return true
 	}
-	selector, _ := resolveTargetPodSelector(spec)
-	if call := s[source.UID]; call != nil {
-		// A blocking replacement cannot answer the old agent's Query. Retry
-		// on the current role holders after any other queries finish.
-		for i, target := range call.Pods {
-			if selector != appsv1.RoleSelector || !target.Query {
-				continue
-			}
-			idx := slices.IndexFunc(pods, func(p *corev1.Pod) bool { return p.Name == target.Name })
-			if idx >= 0 {
-				async, found := kbagt.ActionNonBlocking(pods[idx], "switchover")
-				call.Pods[i].Query = !found || async
-			}
-		}
-		if call.querying() {
-			return true
-		}
-		if selector == appsv1.RoleSelector {
-			delete(s, source.UID)
-		}
-		// Any retries on the same agent. Its current mode determines reload order.
-		if selector == appsv1.AnyReplica && len(call.Pods) == 1 {
-			return slices.ContainsFunc(pods, func(p *corev1.Pod) bool {
-				return p.Name == call.Pods[0].Name && asyncSwitchoverAgent(p)
-			})
-		}
+	call := s[source.UID]
+	if call == nil {
+		call = &switchoverTargets{}
 	}
-	targets, _ := SelectTargetPods(pods, source, spec)
-	if selector == appsv1.AnyReplica && len(targets) > 0 {
-		// Reuse the random selection when executing the action.
-		s[source.UID] = &switchoverTargets{Role: source.Labels[constant.RoleLabelKey], Pods: []ActionTargetPod{{Name: targets[0].Name}}}
+	if err := call.prepare(spec, source, pods); err != nil {
+		return false
 	}
-	return slices.ContainsFunc(targets, asyncSwitchoverAgent)
+	// Keep the same selection for Execute, including a random AnyReplica.
+	s[source.UID] = call
+	return call.querying() || slices.ContainsFunc(call.Pods, func(target ActionTargetPod) bool {
+		return target.asyncSwitchoverAgent(pods)
+	})
 }
 
-func asyncSwitchoverAgent(pod *corev1.Pod) bool {
-	async, _ := kbagt.ActionNonBlocking(pod, "switchover")
-	return async
+func (p ActionTargetPod) findPod(pods []*corev1.Pod) *corev1.Pod {
+	for _, pod := range pods {
+		if pod.Name == p.Name {
+			return pod
+		}
+	}
+	return nil
+}
+
+func (p ActionTargetPod) asyncSwitchoverAgent(pods []*corev1.Pod) bool {
+	pod := p.findPod(pods)
+	if pod == nil {
+		return false
+	}
+	// An unknown mode cannot invalidate an outstanding query.
+	async, found := kbagt.ActionNonBlocking(pod, "switchover")
+	return async || (!found && p.Query)
+}
+
+// prepare keeps accepted requests pinned until they can be retried with
+// current parameters. Both scale-in and updates use the same target rules.
+func (c *switchoverTargets) prepare(spec *appsv1.Action, source *corev1.Pod, pods []*corev1.Pod) error {
+	selector, _ := resolveTargetPodSelector(spec)
+	if c.querying() {
+		// A missing agent or blocking replacement cannot answer an old
+		// query. Finish any other queries before selecting current role holders.
+		for i, target := range c.Pods {
+			if target.Query && !target.asyncSwitchoverAgent(pods) {
+				c.Pods[i].Query = false
+			}
+		}
+		if c.querying() {
+			return nil
+		}
+		if selector == appsv1.RoleSelector {
+			c.Pods = nil
+		}
+	}
+	role := source.Labels[constant.RoleLabelKey]
+	if role != c.Role && selector != appsv1.AnyReplica {
+		c.Pods = nil
+	}
+	c.Role = role
+	if len(c.Pods) > 0 {
+		return nil
+	}
+	targets, err := SelectTargetPods(pods, source, spec)
+	if err != nil {
+		return err
+	}
+	if len(targets) == 0 {
+		return fmt.Errorf("no available pod to execute switchover")
+	}
+	for _, pod := range targets {
+		c.Pods = append(c.Pods, ActionTargetPod{Name: pod.Name})
+	}
+	return nil
 }
 
 func (c *switchoverTargets) querying() bool {
@@ -212,34 +245,16 @@ func (s Switchovers) Pending(ctx context.Context, cli client.Reader, logger logr
 
 func (a *kbagent) automaticSwitchover(ctx context.Context, cli client.Reader, call *switchoverTargets) error {
 	spec := a.lifecycleActions.Switchover
-	// A query must use the accepted request's fingerprint. Finish those queries
-	// before retrying Busy or ResultNotFound targets with current parameters.
+	if err := call.prepare(spec, a.pod, a.pods); err != nil {
+		return err
+	}
 	querying := call.querying()
-	selector, _ := resolveTargetPodSelector(spec)
+	if !querying {
+		call.TemplateVars = a.templateVars
+	}
 	frozen := *a
 	frozen.templateVars = call.TemplateVars
-	if !querying {
-		// Revisit all targets after a source role change. AnyReplica can
-		// keep its original agent, which serializes Execute retries.
-		if call.Role != a.pod.Labels[constant.RoleLabelKey] && selector != appsv1.AnyReplica {
-			call.Pods = nil
-		}
-		call.Role = a.pod.Labels[constant.RoleLabelKey]
-		call.TemplateVars = a.templateVars
-		frozen.templateVars = a.templateVars
-		if len(call.Pods) == 0 {
-			pods, err := a.selectTargetPods(spec, nil)
-			if err != nil {
-				return err
-			}
-			if len(pods) == 0 {
-				return fmt.Errorf("no available pod to execute switchover")
-			}
-			for _, pod := range pods {
-				call.Pods = append(call.Pods, ActionTargetPod{Name: pod.Name})
-			}
-		}
-	}
+	selector, _ := resolveTargetPodSelector(spec)
 	var remaining []ActionTargetPod
 	var failures []error
 	for _, p := range call.Pods {
@@ -247,8 +262,7 @@ func (a *kbagent) automaticSwitchover(ctx context.Context, cli client.Reader, ca
 			remaining = append(remaining, p)
 			continue
 		}
-		idx := slices.IndexFunc(a.pods, func(pod *corev1.Pod) bool { return pod.Name == p.Name })
-		if idx < 0 {
+		if p.findPod(a.pods) == nil {
 			failures = append(failures, fmt.Errorf("switchover target %s disappeared", p.Name))
 			continue
 		}
@@ -257,7 +271,7 @@ func (a *kbagent) automaticSwitchover(ctx context.Context, cli client.Reader, ca
 		})
 		if err != nil {
 			failures = append(failures, err)
-			if querying || spec.NonBlocking || asyncSwitchoverAgent(a.pods[idx]) {
+			if querying || spec.NonBlocking || p.asyncSwitchoverAgent(a.pods) {
 				pending = errors.Is(err, errActionTransport)
 				// A role can move before the retry. Query the original request
 				// before selecting another holder after a lost Execute response.

@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -52,6 +53,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
+	"github.com/apecloud/kubeblocks/pkg/kbagent"
 	kbacli "github.com/apecloud/kubeblocks/pkg/kbagent/client"
 	kbagentproto "github.com/apecloud/kubeblocks/pkg/kbagent/proto"
 	testapps "github.com/apecloud/kubeblocks/pkg/testutil/apps"
@@ -1986,6 +1988,8 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 	for _, tc := range []struct {
 		name                                          string
 		missing, transfer, external, delayed, pending bool
+		clearOldRole                                  bool
+		promoteOnQuery                                string
 		retainedFrom                                  string
 	}{
 		{name: "promotion without memberLeave"},
@@ -1993,8 +1997,11 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 		{name: "transfer with delayed role labels", transfer: true, delayed: true},
 		{name: "transfer with delayed labels and pending query", transfer: true, delayed: true, pending: true},
 		{name: "promotion after transfer to retained member", external: true},
-		{name: "promotion while transfer to retained member is pending", external: true, delayed: true},
-		{name: "promotion with another poll before transfer completes", external: true, delayed: true, pending: true},
+		{name: "transfer observed while the next member is pending", external: true, delayed: true, promoteOnQuery: "-3"},
+		{name: "promotion while transfer to retained member is pending", external: true, promoteOnQuery: "-2"},
+		{name: "promotion with another poll before transfer completes", external: true, promoteOnQuery: "-2", pending: true},
+		{name: "promotion with old role cleared during query", external: true, promoteOnQuery: "-2", pending: true, clearOldRole: true},
+		{name: "promotion with old role cleared after query", external: true, clearOldRole: true},
 		{name: "first member transfers to retained member", retainedFrom: "-1"},
 		{name: "transfer to retained member", retainedFrom: "-3"},
 		{name: "transfer to retained member while query pending", retainedFrom: "-3", delayed: true},
@@ -2005,7 +2012,7 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 			ctx := context.Background()
 			comp, synth, scheme := componentConfigFixture(t)
 			synth.Replicas = 3
-			if tc.external || retained {
+			if retained || (tc.external && !tc.clearOldRole) {
 				synth.Replicas = 4
 			}
 			synth.LifecycleActions.Switchover = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: !missing}
@@ -2024,7 +2031,6 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 			if err := component.StatusReplicasStatus(its, names, false, false); err != nil {
 				t.Fatal(err)
 			}
-			cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(comp, its).WithObjects(comp, its).Build()
 			primary := comp.Name + "-0"
 			switch {
 			case tc.transfer:
@@ -2034,6 +2040,17 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 			case tc.external:
 				primary = comp.Name + "-2"
 			}
+			// List order can change between starting a query and observing a promotion.
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(comp, its).WithObjects(comp, its).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						err := c.List(ctx, list, opts...)
+						if pods, ok := list.(*corev1.PodList); ok && tc.promoteOnQuery != "" && primary == comp.Name+"-1" {
+							slices.Reverse(pods.Items)
+						}
+						return err
+					},
+				}).Build()
 			observed := primary
 			for _, name := range names {
 				if missing && name == comp.Name+"-2" {
@@ -2067,7 +2084,7 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 						delayQuery = false
 						return kbagentproto.ActionResponse{Error: kbagentproto.Error2Type(kbagentproto.ErrInProgress)}, nil
 					}
-					if tc.external && tc.delayed && name == comp.Name+"-2" && req.Parameters["KB_SWITCHOVER_ROLE"] == "primary" && primary == comp.Name+"-0" {
+					if tc.promoteOnQuery != "" && name == comp.Name+tc.promoteOnQuery && primary == comp.Name+"-0" && !switched[comp.Name+"-1"] {
 						primary = comp.Name + "-1"
 						delayQuery = tc.pending
 						return kbagentproto.ActionResponse{Error: kbagentproto.Error2Type(kbagentproto.ErrInProgress)}, nil
@@ -2096,7 +2113,7 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 							}
 						}
 					}
-					if tc.external && !tc.delayed && name == comp.Name+"-3" {
+					if tc.external && tc.promoteOnQuery == "" && name == comp.Name+"-3" {
 						// The former secondary takes over after leadership left the batch.
 						primary = comp.Name + "-1"
 					}
@@ -2130,9 +2147,12 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 					}
 					return
 				}
-				if tc.transfer && tc.delayed && observed != primary {
+				if tc.delayed && (tc.transfer || (tc.external && !completed[comp.Name+"-2"])) && observed != primary {
 					observed = primary
 					continue
+				}
+				if tc.clearOldRole && tc.promoteOnQuery == "" && completed[comp.Name+"-2"] && !switched[comp.Name+"-1"] {
+					primary = comp.Name + "-1"
 				}
 				if !retained && !tc.external && !tc.transfer && executes == 2 {
 					primary = first
@@ -2146,6 +2166,10 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 					if name == primary {
 						pod.Labels[constant.RoleLabelKey] = "primary"
 					}
+					// Exclusive-role cleanup precedes the old primary's next role probe.
+					if tc.clearOldRole && name == comp.Name+"-2" && (delayQuery || primary == comp.Name+"-0") {
+						delete(pod.Labels, constant.RoleLabelKey)
+					}
 					if err := cli.Update(ctx, pod); err != nil {
 						t.Fatal(err)
 					}
@@ -2154,4 +2178,89 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 			t.Fatal("scale-in did not finish")
 		})
 	}
+}
+
+func TestScaleInWithBlockingReplacement(t *testing.T) {
+	t.Run("same name", func(t *testing.T) { testScaleInWithBlockingReplacement(t, false) })
+	t.Run("new role holder", func(t *testing.T) { testScaleInWithBlockingReplacement(t, true) })
+}
+
+func testScaleInWithBlockingReplacement(t *testing.T, failover bool) {
+	ctx := context.Background()
+	comp, synth, scheme := componentConfigFixture(t)
+	synth.Replicas = 3
+	synth.LifecycleActions.Switchover = &appsv1.Action{
+		Exec:              &appsv1.ExecAction{Command: []string{"switch"}},
+		TargetPodSelector: appsv1.RoleSelector, MatchingKey: "primary",
+	}
+	synth.LifecycleActions.MemberLeave = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"leave"}}}
+	def := &appsv1.ComponentDefinition{}
+	its, err := component.BuildInstanceSet(synth, def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: comp.Name + "-2", Namespace: comp.Namespace, UID: "source", Labels: constant.GetCompLabels("db", "mysql")}}
+	source.Labels[constant.RoleLabelKey] = "secondary"
+	peer := source.DeepCopy()
+	peer.Name, peer.UID = comp.Name+"-1", "peer"
+	target := source.DeepCopy()
+	target.Name, target.UID = comp.Name+"-0", "original"
+	target.Labels[constant.RoleLabelKey] = "primary"
+	if err := component.StatusReplicasStatus(its, []string{target.Name, peer.Name, source.Name}, false, false); err != nil {
+		t.Fatal(err)
+	}
+	agentContainer := func(async bool) corev1.Container {
+		env, err := kbagent.BuildEnv4Server([]kbagentproto.Action{{Name: "switchover", NonBlocking: async}}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return corev1.Container{Name: kbagent.ContainerName, Image: "agent", Env: env}
+	}
+	target.Spec.Containers = []corev1.Container{agentContainer(true)}
+	peer.Spec.Containers = []corev1.Container{agentContainer(false)}
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(comp, its).WithObjects(comp, its, source, target, peer).Build()
+	synth.Replicas = 2
+	agent := kbacli.NewMockClient(gomock.NewController(t))
+	kbacli.SetMockClient(agent, nil)
+	t.Cleanup(kbacli.UnsetMockClient)
+	// The old agent may never have received Execute. Its blocking replacement
+	// must execute the action before the source leaves.
+	agent.EXPECT().Action(gomock.Any(), gomock.Any()).Return(kbagentproto.ActionResponse{}, context.DeadlineExceeded)
+	reconcileScaleIn(t, cli, synth, def, its)
+	if err := cli.Delete(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	if failover {
+		if err := cli.Get(ctx, client.ObjectKeyFromObject(peer), peer); err != nil {
+			t.Fatal(err)
+		}
+		peer.Labels[constant.RoleLabelKey] = "primary"
+		if err := cli.Update(ctx, peer); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		target.UID, target.ResourceVersion = "replacement", ""
+		target.Spec.Containers[0] = agentContainer(false)
+		if err := cli.Create(ctx, target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, action := range []string{"switchover", "memberLeave"} {
+		agent.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req kbagentproto.ActionRequest) (kbagentproto.ActionResponse, error) {
+			if req.Query || req.Action != action {
+				t.Fatalf("expected %s Execute, got %+v", action, req)
+			}
+			return kbagentproto.ActionResponse{}, nil
+		})
+	}
+	for range 3 {
+		reconcileScaleIn(t, cli, synth, def, its)
+		if err := cli.Get(ctx, client.ObjectKeyFromObject(comp), its); err != nil {
+			t.Fatal(err)
+		}
+		if *its.Spec.Replicas == synth.Replicas {
+			return
+		}
+	}
+	t.Fatal("scale-in did not finish")
 }

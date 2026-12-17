@@ -183,16 +183,19 @@ func (r *updateReconciler) update(tree *kubebuilderx.ObjectTree, calls lifecycle
 		}
 
 		disruptive := (updatePolicy == inPlaceUpdatePolicy && len(opts) == 0) || (updatePolicy == recreatePolicy && !isTerminating(pod))
-		// Preserve reload-first ordering for blocking agents. With an async
-		// agent, reload only the latest config when the Pod write can proceed.
-		async := disruptive && inst.Spec.LifecycleActions != nil &&
-			calls.PrepareUpdate(inst.Spec.LifecycleActions.Switchover, pod, oldPodList)
-		if async {
-			if pending, err := r.switchover(tree, inst, pod, calls); err != nil {
+		var lfa lifecycle.Lifecycle
+		async := false
+		if disruptive && inst.Spec.LifecycleActions != nil && inst.Spec.LifecycleActions.Switchover != nil {
+			lfa, err = newLifecycleAction(inst, oldPodList, pod)
+			if err != nil {
 				return kubebuilderx.Continue, err
-			} else if pending {
-				return kubebuilderx.RetryAfter(time.Second), nil
 			}
+			async = calls.PrepareUpdate(inst.Spec.LifecycleActions.Switchover, pod, oldPodList)
+		}
+		// Blocking agents reload first. While polling, defer the reload until
+		// the Pod change can proceed with the latest configuration.
+		if async && calls.PendingUpdate(tree.Context, tree.Logger, lfa, pod) {
+			return kubebuilderx.RetryAfter(time.Second), nil
 		}
 		allUpdated, err := r.reconfigure(tree, inst, pod, desiredPod)
 		if err != nil {
@@ -202,12 +205,8 @@ func (r *updateReconciler) update(tree *kubebuilderx.ObjectTree, calls lifecycle
 			continue
 		}
 
-		if disruptive && !async {
-			if pending, err := r.switchover(tree, inst, pod, calls); err != nil {
-				return kubebuilderx.Continue, err
-			} else if pending {
-				return kubebuilderx.RetryAfter(time.Second), nil
-			}
+		if lfa != nil && !async && calls.PendingUpdate(tree.Context, tree.Logger, lfa, pod) {
+			return kubebuilderx.RetryAfter(time.Second), nil
 		}
 		switch updatePolicy {
 		case inPlaceUpdatePolicy:
@@ -229,20 +228,6 @@ func (r *updateReconciler) update(tree *kubebuilderx.ObjectTree, calls lifecycle
 		return kubebuilderx.RetryAfter(time.Second * time.Duration(inst.Spec.MinReadySeconds)), nil
 	}
 	return kubebuilderx.Continue, nil
-}
-
-func (r *updateReconciler) switchover(tree *kubebuilderx.ObjectTree, inst *workloads.Instance, pod *corev1.Pod, calls lifecycle.Switchovers) (bool, error) {
-	if inst.Spec.LifecycleActions == nil || inst.Spec.LifecycleActions.Switchover == nil {
-		return false, nil
-	}
-
-	// FIXME: select all available pods
-	lfa, err := newLifecycleAction(inst, []*corev1.Pod{pod}, pod)
-	if err != nil {
-		return false, err
-	}
-
-	return calls.PendingUpdate(tree.Context, tree.Logger, lfa, pod), nil
 }
 
 func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, inst *workloads.Instance, pod, desiredPod *corev1.Pod) (bool, error) {

@@ -198,7 +198,7 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(joined sets.Set[string], prev
 	}
 
 	retainedRoles := sets.New[string]()
-	var departing []*corev1.Pod
+	var departing, unstarted []*corev1.Pod
 	for _, pod := range pods {
 		if !joined.Has(pod.Name) {
 			if role := pod.Labels[constant.RoleLabelKey]; role != "" && r.desiredCompPodNameSet.Has(pod.Name) {
@@ -210,31 +210,40 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(joined sets.Set[string], prev
 		if saved := previous[pod.UID]; saved != nil && actions.Switchover.Defined() {
 			calls[pod.UID] = saved
 			if len(saved.Pods) > 0 {
-				// Resume the active source first, regardless of Pod list order.
 				departing = append([]*corev1.Pod{pod}, departing...)
-				continue
+			} else {
+				departing = append(departing, pod)
 			}
+		} else {
+			unstarted = append(unstarted, pod)
 		}
-		departing = append(departing, pod)
 	}
 
 	if len(calls) < len(previous) {
 		return r.saveSwitchovers(calls)
 	}
+	// Resume the active call and recheck completed members before a new
+	// call can suspend the batch, regardless of Pod list order.
+	departing = append(departing, unstarted...)
 	err = r.leaveMembers(departing, pods, calls)
 	if actions.MemberLeave == nil && len(previous) > 0 && len(retainedRoles) > 0 {
-		// A shared role hasn't left the batch while any departing member
-		// still holds it. Only forget roles that moved entirely out of the batch.
+		// Only completed calls and calls started from this Pod list reflect
+		// the current batch. A pending query can still carry a former role.
 		handledRoles := sets.New[string]()
-		for _, pod := range departing {
-			retainedRoles.Delete(pod.Labels[constant.RoleLabelKey])
-			if call := calls[pod.UID]; call != nil {
+		for uid, call := range calls {
+			if len(call.Pods) == 0 || previous[uid] == nil {
 				handledRoles.Insert(call.Role)
 			}
 		}
 		for _, pod := range departing {
+			call := calls[pod.UID]
+			if call == nil || len(call.Pods) != 0 {
+				continue
+			}
 			role := pod.Labels[constant.RoleLabelKey]
-			if call := calls[pod.UID]; call != nil && len(call.Pods) == 0 && retainedRoles.Has(call.Role) && handledRoles.Has(role) {
+			// Once a role has moved to a retained Pod, retire it even if
+			// the old holder is still waiting for its next role label.
+			if retainedRoles.Has(call.Role) && (role == "" || handledRoles.Has(role)) {
 				call.Role = role
 			}
 		}

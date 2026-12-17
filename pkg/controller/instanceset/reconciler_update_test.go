@@ -508,7 +508,7 @@ var _ = Describe("update reconciler test", func() {
 
 			spy := &lifecycleCallSpy{}
 			origNewLifecycleAction := newLifecycleAction
-			newLifecycleAction = func(_ *workloads.InstanceSet, _ *kubebuilderx.ObjectTree, _ *corev1.Pod) (lifecycle.Lifecycle, error) {
+			newLifecycleAction = func(_ *workloads.InstanceSet, _ []*corev1.Pod, _ *corev1.Pod) (lifecycle.Lifecycle, error) {
 				return spy, nil
 			}
 			defer func() { newLifecycleAction = origNewLifecycleAction }()
@@ -583,7 +583,7 @@ var _ = Describe("update reconciler test", func() {
 
 			spy := &lifecycleCallSpy{}
 			origNewLifecycleAction := newLifecycleAction
-			newLifecycleAction = func(_ *workloads.InstanceSet, _ *kubebuilderx.ObjectTree, _ *corev1.Pod) (lifecycle.Lifecycle, error) {
+			newLifecycleAction = func(_ *workloads.InstanceSet, _ []*corev1.Pod, _ *corev1.Pod) (lifecycle.Lifecycle, error) {
 				return spy, nil
 			}
 			defer func() { newLifecycleAction = origNewLifecycleAction }()
@@ -1004,7 +1004,7 @@ func installDirectConfigSpy(t *testing.T) *directConfigSpy {
 	t.Helper()
 	spy := &directConfigSpy{}
 	original := newLifecycleAction
-	newLifecycleAction = func(_ *workloads.InstanceSet, _ *kubebuilderx.ObjectTree, _ *corev1.Pod) (lifecycle.Lifecycle, error) {
+	newLifecycleAction = func(_ *workloads.InstanceSet, _ []*corev1.Pod, _ *corev1.Pod) (lifecycle.Lifecycle, error) {
 		return spy, nil
 	}
 	t.Cleanup(func() { newLifecycleAction = original })
@@ -1449,5 +1449,35 @@ func testBlockingReloadBeforeSwitchover(t *testing.T, selector kbappsv1.TargetPo
 	runDirectReconciler(t, NewUpdateReconciler(), tree)
 	if obj, err := tree.Get(pods[member]); err != nil || obj != nil {
 		t.Fatalf("expected source deletion after switchover, got %v, %v", obj, err)
+	}
+}
+
+func TestParallelBlockingSwitchover(t *testing.T) {
+	its, tree, pods, member := newDirectConfigFixture(t, "named")
+	pods[member].UID, pods["demo-0"].UID = "first", "second"
+	its.Spec.InstanceUpdateStrategy = &workloads.InstanceUpdateStrategy{RollingUpdate: &workloads.RollingUpdate{MaxUnavailable: ptr.To(intstr.FromInt32(2))}}
+	its.Spec.PodUpgradePolicy = kbappsv1.ReCreatePodUpdatePolicyType
+	its.Spec.PodUpdatePolicy = kbappsv1.ReCreatePodUpdatePolicyType
+	its.Spec.LifecycleActions.Switchover = &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"switch"}}, TargetPodSelector: kbappsv1.AnyReplica}
+	its.Spec.Template.Spec.Containers[0].Image = "mysql:new"
+	its.Generation++
+	runDirectReconciler(t, NewValidationReconciler(), tree)
+	runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
+	agent := kbacli.NewMockClient(gomock.NewController(t))
+	kbacli.SetMockClient(agent, nil)
+	t.Cleanup(kbacli.UnsetMockClient)
+	// Any may choose either Pod for the first call. The second call has only
+	// one candidate left in the tree.
+	var sources []string
+	agent.EXPECT().Action(gomock.Any(), gomock.Any()).Times(2).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+		if req.Action != "switchover" || req.Query {
+			t.Fatalf("expected switchover Execute, got %+v", req)
+		}
+		sources = append(sources, req.Parameters["KB_SWITCHOVER_CURRENT_NAME"])
+		return proto.ActionResponse{}, nil
+	})
+	runDirectReconciler(t, NewUpdateReconciler(), tree)
+	if len(tree.List(&corev1.Pod{})) != 0 || !slices.Contains(sources, member) || !slices.Contains(sources, "demo-0") {
+		t.Fatalf("expected both Pods to switch before recreation, got %v", sources)
 	}
 }

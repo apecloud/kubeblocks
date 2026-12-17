@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -29,6 +30,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -47,6 +49,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	"github.com/apecloud/kubeblocks/pkg/controller/graph"
+	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	kbacli "github.com/apecloud/kubeblocks/pkg/kbagent/client"
@@ -613,7 +616,7 @@ var _ = Describe("Component Workload Operations Test", func() {
 			pod1.Labels[constant.RoleLabelKey] = "leader"
 
 			By("executing leave member for leader")
-			Expect(ops.leaveMemberForPod(pod1, pods)).Should(Succeed())
+			Expect(ops.leaveMembers([]*corev1.Pod{pod1}, pods, lifecycle.Switchovers{})).Should(Succeed())
 		})
 
 		It("should emit events when member leave fails", func() {
@@ -633,7 +636,7 @@ var _ = Describe("Component Workload Operations Test", func() {
 			ops.transCtx.Component = comp
 			ops.transCtx.EventRecorder = eventRecorder
 
-			Expect(ops.leaveMemberForPod(pod1, pods)).ShouldNot(Succeed())
+			Expect(ops.leaveMembers([]*corev1.Pod{pod1}, pods, lifecycle.Switchovers{})).ShouldNot(Succeed())
 			Expect(eventRecorder.events).Should(HaveLen(1))
 			for _, event := range eventRecorder.events {
 				Expect(event.reason).Should(Equal(memberLeaveFailedEventReason))
@@ -1811,7 +1814,8 @@ var _ = Describe("Component Workload Operations Test", func() {
 func TestNonBlockingSwitchoverBeforeScaleIn(t *testing.T) {
 	ctx := context.Background()
 	comp, synth, scheme := componentConfigFixture(t)
-	synth.Replicas = 3
+	synth.Replicas = 17
+	synth.TemplateVars = map[string]string{"config": strings.Repeat("a", 16384)}
 	synth.LifecycleActions.Switchover = &appsv1.Action{
 		Exec: &appsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: true,
 		TargetPodSelector: appsv1.OrdinalSelector, MatchingKey: "0",
@@ -1838,7 +1842,7 @@ func TestNonBlockingSwitchoverBeforeScaleIn(t *testing.T) {
 	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(comp, its).WithObjects(objects...).Build()
 	synth.Replicas = 1
 
-	// Both departing replicas select the same agent, which caches one call per action.
+	// All departing replicas select the same agent, which caches one call per action.
 	agent := kbacli.NewMockClient(gomock.NewController(t))
 	kbacli.SetMockClient(agent, nil)
 	t.Cleanup(kbacli.UnsetMockClient)
@@ -1852,6 +1856,9 @@ func TestNonBlockingSwitchoverBeforeScaleIn(t *testing.T) {
 		}
 		if req.Action == "memberLeave" {
 			name := req.Parameters["KB_LEAVE_MEMBER_POD_NAME"]
+			if len(completed) != len(names)-1 {
+				t.Fatalf("memberLeave for %s while another switchover is pending", name)
+			}
 			if !completed[name] {
 				t.Fatalf("memberLeave before switchover finished for %s", name)
 			}
@@ -1875,14 +1882,14 @@ func TestNonBlockingSwitchoverBeforeScaleIn(t *testing.T) {
 			return kbagentproto.ActionResponse{}, nil
 		}
 		if active != "" {
-			return response(kbagentproto.ErrBusy)
+			t.Fatalf("overlapping switchovers for %s and %s", active, name)
 		}
 		active = name
 		return response(kbagentproto.ErrInProgress)
 	})
 
 	key := client.ObjectKeyFromObject(comp)
-	for i := 0; i < 12; i++ {
+	for i := 0; i < 40; i++ {
 		current := &appsv1.Component{}
 		if err := cli.Get(ctx, key, current); err != nil {
 			t.Fatal(err)
@@ -1891,8 +1898,11 @@ func TestNonBlockingSwitchoverBeforeScaleIn(t *testing.T) {
 		if err := cli.Get(ctx, key, running); err != nil {
 			t.Fatal(err)
 		}
+		if err := validation.ValidateAnnotationsSize(current.Annotations); err != nil {
+			t.Fatal(err)
+		}
 		if *running.Spec.Replicas == 1 {
-			if len(left) != 2 {
+			if len(left) != len(names)-1 {
 				t.Fatalf("premature scale-in: left=%v", left)
 			}
 			if len(current.Annotations) == 0 {

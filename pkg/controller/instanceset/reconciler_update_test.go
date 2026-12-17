@@ -1194,11 +1194,14 @@ func TestDirectNonBlockingSwitchover(t *testing.T) {
 	its, tree, pods, member := newDirectConfigFixture(t, "named")
 	pod := pods[member]
 	pod.UID = "source"
-	pod.Labels[constant.RoleLabelKey] = "primary"
+	pod.Labels[constant.RoleLabelKey] = "secondary"
+	its.Spec.Roles = []workloads.ReplicaRole{{Name: "primary", UpdatePriority: 2}, {Name: "secondary", UpdatePriority: 1}}
+	pods["demo-0"].Labels[constant.RoleLabelKey] = "primary"
 	its.Spec.LifecycleActions.Switchover = &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: true}
 	its.Spec.LifecycleActions.TemplateVars = map[string]string{"cluster": "original"}
 	mutateDirectTemplate(t, its, tree, func(tpl *workloads.InstanceTemplate) {
-		tpl.Configs[0].Volume.ConfigMapName = "replacement"
+		tpl.Configs[0].ConfigHash = ptr.To("new")
+		tpl.Configs[0].Restart = ptr.To(true)
 	})
 	its.Generation++
 	runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
@@ -1207,10 +1210,19 @@ func TestDirectNonBlockingSwitchover(t *testing.T) {
 	t.Cleanup(kbacli.UnsetMockClient)
 	results := []error{proto.ErrBusy, proto.ErrInProgress, proto.ErrInProgress, proto.ErrResultNotFound, proto.ErrInProgress, nil}
 	queries := []bool{false, false, true, true, false, true}
-	step := 0
-	agent.EXPECT().Action(gomock.Any(), gomock.Any()).Times(len(results)).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
-		if req.Action != "switchover" || req.Query != queries[step] || req.Parameters["KB_SWITCHOVER_ROLE"] != "primary" ||
-			req.Parameters["cluster"] != "original" || req.Parameters["KB_SWITCHOVER_CURRENT_NAME"] != member {
+	roles := []string{"secondary", "primary", "primary", "primary", "secondary", "secondary"}
+	vars := []string{"original", "accepted", "accepted", "accepted", "updated", "updated"}
+	step, reloads := 0, 0
+	agent.EXPECT().Action(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+		if req.Action == "reconfigure" {
+			if step != len(results) || req.Parameters["id"] != "latest" {
+				t.Fatalf("unexpected reload at step %d: %v", step, req.Parameters)
+			}
+			reloads++
+			return proto.ActionResponse{}, nil
+		}
+		if step >= len(results) || req.Action != "switchover" || req.Query != queries[step] || req.Parameters["KB_SWITCHOVER_ROLE"] != roles[step] ||
+			req.Parameters["cluster"] != vars[step] || req.Parameters["KB_SWITCHOVER_CURRENT_NAME"] != member {
 			t.Fatalf("call %d, unexpected request: %+v", step, req)
 		}
 		err := results[step]
@@ -1220,19 +1232,36 @@ func TestDirectNonBlockingSwitchover(t *testing.T) {
 		}
 		return proto.ActionResponse{}, nil
 	})
-	for i := 0; i <= len(results); i++ {
+	for i := 1; i <= len(results); i++ {
 		result, err := NewUpdateReconciler().Reconcile(tree)
 		if err != nil || step != i {
 			t.Fatalf("round %d, calls=%d, err=%v", i, step, err)
 		}
+		if i == 1 {
+			// Busy did not accept the request. Use the observed role at the next Execute.
+			pod.Labels[constant.RoleLabelKey] = "primary"
+			pods["demo-0"].Labels[constant.RoleLabelKey] = "secondary"
+			its.Spec.LifecycleActions.TemplateVars["cluster"] = "accepted"
+		}
 		if i == 2 {
+			// Only Query must retain the accepted fingerprint.
+			pods["demo-0"].Labels[constant.RoleLabelKey] = "primary"
 			pod.Labels[constant.RoleLabelKey] = "secondary"
 			its.Spec.LifecycleActions.TemplateVars["cluster"] = "updated"
+			mutateDirectTemplate(t, its, tree, func(tpl *workloads.InstanceTemplate) {
+				tpl.Configs[0].ConfigHash = ptr.To("latest")
+				tpl.Configs[0].Parameters["id"] = "latest"
+			})
+			its.Generation++
+			runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
 		}
 		obj, err := tree.Get(pod)
 		if err != nil || (i < len(results) && (obj != pod || result.RetryAfter <= 0)) || (i == len(results) && obj != nil) {
 			t.Fatalf("round %d, pod present=%v, result=%v, err=%v", i, obj != nil, result, err)
 		}
+	}
+	if reloads != 1 {
+		t.Fatalf("reloads during switchover: %d", reloads)
 	}
 	if calls, err := lifecycle.LoadSwitchovers(its); err != nil || len(calls) != 0 {
 		t.Fatalf("stale targets: %v, %v", calls, err)
@@ -1243,6 +1272,10 @@ func TestCancelledSwitchoverOutsideRollingWindow(t *testing.T) {
 	its, tree, pods, member := newDirectConfigFixture(t, "named")
 	pods[member].UID = "source"
 	its.Spec.LifecycleActions.Switchover = &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: true}
+	agent := kbacli.NewMockClient(gomock.NewController(t))
+	kbacli.SetMockClient(agent, nil)
+	t.Cleanup(kbacli.UnsetMockClient)
+	agent.EXPECT().Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{Error: proto.Error2Type(proto.ErrInProgress)}, nil)
 	original := its.Spec.Instances[0].DeepCopy()
 	mutateDirectTemplate(t, its, tree, func(tpl *workloads.InstanceTemplate) {
 		tpl.Configs[0].Volume.ConfigMapName = "replacement"

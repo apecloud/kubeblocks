@@ -86,8 +86,8 @@ func (a *kbagent) RoleProbe(ctx context.Context, cli client.Reader, opts *Option
 
 func (a *kbagent) Switchover(ctx context.Context, cli client.Reader, opts *Options, candidate string) error {
 	spec := a.lifecycleActions.Switchover
-	if opts != nil && opts.switchovers != nil && spec.Defined() {
-		return a.automaticSwitchover(ctx, cli, opts.switchovers)
+	if opts != nil && opts.switchover != nil && spec.Defined() {
+		return a.automaticSwitchover(ctx, cli, opts.switchover)
 	}
 	return a.switchover(ctx, cli, opts, a.pod.Labels[constant.RoleLabelKey], candidate)
 }

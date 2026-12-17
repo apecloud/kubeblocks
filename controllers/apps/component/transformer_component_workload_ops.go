@@ -58,7 +58,6 @@ type componentWorkloadOps struct {
 	protoITS              *workloads.InstanceSet
 	desiredCompPodNameSet sets.Set[string]
 	runningItsPodNameSet  sets.Set[string]
-	switchovers           lifecycle.Switchovers
 }
 
 func newComponentWorkloadOps(transCtx *componentTransformContext,
@@ -95,7 +94,7 @@ func (r *componentWorkloadOps) horizontalScale() error {
 		out = r.desiredCompPodNameSet.Difference(r.runningItsPodNameSet)
 	)
 	if in.Len() == 0 {
-		if err := r.saveSwitchovers(); err != nil {
+		if err := r.saveSwitchovers(nil); err != nil {
 			return err
 		}
 	}
@@ -149,8 +148,8 @@ func (r *componentWorkloadOps) scaleIn() error {
 
 // Persist only the Component metadata while waiting. The desired InstanceSet
 // already excludes the departing replicas and must not be published yet.
-func (r *componentWorkloadOps) saveSwitchovers() error {
-	changed, err := r.switchovers.Save(r.component)
+func (r *componentWorkloadOps) saveSwitchovers(calls lifecycle.Switchovers) error {
+	changed, err := calls.Save(r.component)
 	if err != nil || !changed {
 		return err
 	}
@@ -168,95 +167,92 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(deleteReplicas, joinedReplica
 
 	deleteReplicasSet := sets.New(deleteReplicas...)
 	joinedReplicasSet := sets.New(joinedReplicas...)
-	hasMemberLeaveDefined := r.synthesizeComp.LifecycleActions.ComponentLifecycleActions != nil && r.synthesizeComp.LifecycleActions.MemberLeave != nil
-	r.transCtx.Logger.Info("leave member at scaling-in", "delete replicas", deleteReplicas,
-		"joined replicas", joinedReplicas, "has member-leave action defined", hasMemberLeaveDefined)
-
+	actions := r.synthesizeComp.LifecycleActions.ComponentLifecycleActions
+	if actions == nil || (actions.Switchover == nil && actions.MemberLeave == nil) {
+		return nil
+	}
 	previous, err := lifecycle.LoadSwitchovers(r.component)
 	if err != nil {
 		return err
 	}
-	r.switchovers = lifecycle.Switchovers{}
-	leaveErrors := make([]error, 0)
-	pending := false
+	calls := lifecycle.Switchovers{}
+	var departing []*corev1.Pod
 	for _, pod := range pods {
-		if deleteReplicasSet.Has(pod.Name) {
-			if joinedReplicasSet.Has(pod.Name) { // else: hasn't joined yet, no need to leave
-				actions := r.synthesizeComp.LifecycleActions.ComponentLifecycleActions
-				if target := previous[pod.UID]; target != nil && actions != nil && actions.Switchover.Defined() {
-					r.switchovers[pod.UID] = target
-				}
-				err = r.leaveMemberForPod(pod, pods)
-				if errors.Is(err, lifecycle.ErrActionInProgress) {
-					pending = true
-				} else if err != nil {
-					leaveErrors = append(leaveErrors, err)
-				}
-				joinedReplicasSet.Delete(pod.Name)
-			}
-			deleteReplicasSet.Delete(pod.Name)
+		if !deleteReplicasSet.Has(pod.Name) || !joinedReplicasSet.Has(pod.Name) {
+			continue
 		}
+		joinedReplicasSet.Delete(pod.Name)
+		if saved := previous[pod.UID]; saved != nil && actions.Switchover.Defined() {
+			calls[pod.UID] = saved
+			if len(saved.Pods) > 0 {
+				// Resume the active source first, regardless of Pod list order.
+				departing = append([]*corev1.Pod{pod}, departing...)
+				continue
+			}
+		}
+		departing = append(departing, pod)
 	}
 
-	if pending || len(leaveErrors) > 0 || len(joinedReplicasSet) > 0 {
-		if err := r.saveSwitchovers(); err != nil {
+	if actions.MemberLeave != nil && len(joinedReplicasSet) > 0 {
+		return intctrlutil.NewRequeueError(time.Second, fmt.Sprintf("waiting for joined replicas to leave: %v", sets.List(joinedReplicasSet)))
+	}
+	return r.leaveMembers(departing, pods, calls)
+}
+
+func (r *componentWorkloadOps) leaveMembers(departing, pods []*corev1.Pod, calls lifecycle.Switchovers) error {
+	comp := r.synthesizeComp
+	actions := comp.LifecycleActions.ComponentLifecycleActions
+	// Each agent caches one result per action. Finish one source at a time,
+	// and don't change membership while a scale-in can still be cancelled.
+	async := len(calls) > 0 || lifecycle.NonBlockingSwitchover(actions.Switchover, pods)
+	var leaveErrors []error
+	var members []lifecycle.Lifecycle
+	for _, pod := range departing {
+		lfa, err := lifecycle.New(comp.Namespace, comp.ClusterName, comp.Name, actions, comp.TemplateVars, pod, pods)
+		if err != nil {
 			return err
 		}
+		if actions.Switchover != nil && calls.Pending(r.transCtx.Context, r.cli, r.transCtx.Logger, lfa, pod) {
+			if err := r.saveSwitchovers(calls); err != nil {
+				return err
+			}
+			return intctrlutil.NewRequeueError(time.Second, "waiting for switchover")
+		}
+		if actions.MemberLeave == nil {
+			continue
+		}
+		if async {
+			members = append(members, lfa)
+		} else if err := r.leaveMemberForPod(pod, lfa); err != nil {
+			leaveErrors = append(leaveErrors, err)
+		}
 	}
-	if pending {
-		return intctrlutil.NewRequeueError(time.Second, "waiting for switchover")
-	}
-	if hasMemberLeaveDefined && len(joinedReplicasSet) > 0 {
-		leaveErrors = append(leaveErrors,
-			fmt.Errorf("some replicas have joined but not leaved since the Pod object is not exist: %v", sets.List(joinedReplicasSet)))
+	for i, lfa := range members {
+		if err := r.leaveMemberForPod(departing[i], lfa); err != nil {
+			leaveErrors = append(leaveErrors, err)
+		}
 	}
 	if len(leaveErrors) > 0 {
+		if async {
+			if err := r.saveSwitchovers(calls); err != nil {
+				return err
+			}
+		}
 		return intctrlutil.NewRequeueError(time.Second, fmt.Sprintf("%v", leaveErrors))
 	}
 	return nil
 }
 
-func (r *componentWorkloadOps) leaveMemberForPod(pod *corev1.Pod, pods []*corev1.Pod) error {
-	var (
-		synthesizedComp  = r.synthesizeComp
-		lifecycleActions = synthesizedComp.LifecycleActions
-	)
-
-	leaveMember := func(lfa lifecycle.Lifecycle, pod *corev1.Pod) error {
-		if lifecycleActions.MemberLeave == nil {
-			return nil
-		}
-		err := lfa.MemberLeave(r.transCtx.Context, r.cli, nil)
-		if err != nil {
-			if errors.Is(err, lifecycle.ErrActionNotDefined) {
-				r.clearMemberActionFailureFingerprint(pod, memberLeaveFailureFingerprintAnnotationKey)
-				return nil
-			}
-			r.reportMemberActionFailure(pod, memberLeaveFailureFingerprintAnnotationKey,
-				memberLeaveFailedEventReason, "memberLeave", fmt.Errorf("pod %s: %w", pod.Name, err))
-			return err
-		}
-		r.clearMemberActionFailureFingerprint(pod, memberLeaveFailureFingerprintAnnotationKey)
+func (r *componentWorkloadOps) leaveMemberForPod(pod *corev1.Pod, lfa lifecycle.Lifecycle) error {
+	err := lfa.MemberLeave(r.transCtx.Context, r.cli, nil)
+	if err != nil && !errors.Is(err, lifecycle.ErrActionNotDefined) {
+		r.reportMemberActionFailure(pod, memberLeaveFailureFingerprintAnnotationKey,
+			memberLeaveFailedEventReason, "memberLeave", fmt.Errorf("pod %s: %w", pod.Name, err))
+		return err
+	}
+	r.clearMemberActionFailureFingerprint(pod, memberLeaveFailureFingerprintAnnotationKey)
+	if err == nil {
 		r.transCtx.Logger.Info("succeed to call leave member action", "pod", pod.Name)
-		return nil
-	}
-
-	if lifecycleActions.ComponentLifecycleActions == nil ||
-		(lifecycleActions.Switchover == nil && lifecycleActions.MemberLeave == nil) {
-		return nil
-	}
-
-	lfa, err := lifecycle.New(synthesizedComp.Namespace, synthesizedComp.ClusterName, synthesizedComp.Name,
-		lifecycleActions.ComponentLifecycleActions, synthesizedComp.TemplateVars, pod, pods)
-	if err != nil {
-		return err
-	}
-
-	if lifecycleActions.Switchover != nil && r.switchovers.Pending(r.transCtx.Context, r.cli, r.transCtx.Logger, lfa, pod) {
-		return lifecycle.ErrActionInProgress
-	}
-	if err = leaveMember(lfa, pod); err != nil {
-		return err
 	}
 	return nil
 }

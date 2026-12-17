@@ -167,6 +167,32 @@ func (r *updateReconciler) update(tree *kubebuilderx.ObjectTree, calls lifecycle
 			updatePolicy = recreatePolicy
 		}
 
+		var opts []kubebuilderx.ObjectOption
+		if updatePolicy == inPlaceUpdatePolicy {
+			supportResizeSubResource, err := intctrlutil.SupportResizeSubResource()
+			if err != nil {
+				tree.Logger.Error(err, "check support resize sub resource error")
+				return kubebuilderx.Continue, err
+			}
+			switch {
+			case !equalResourcesInPlaceFields(pod, desiredPod) && supportResizeSubResource:
+				opts = append(opts, kubebuilderx.WithSubResource("resize"))
+			case safeMetadataOnlyInPlaceUpdate(pod, desiredPod), safeKBManagedImageOnlyInPlaceUpdate(pod, desiredPod):
+				opts = append(opts, kubebuilderx.WithPatch(true))
+			}
+		}
+
+		disruptive := (updatePolicy == inPlaceUpdatePolicy && len(opts) == 0) || (updatePolicy == recreatePolicy && !isTerminating(pod))
+		// Preserve reload-first ordering for blocking agents. With an async
+		// agent, reload only the latest config when the Pod write can proceed.
+		async := disruptive && inst.Spec.LifecycleActions != nil && (calls[pod.UID] != nil || lifecycle.NonBlockingSwitchover(inst.Spec.LifecycleActions.Switchover, oldPodList))
+		if async {
+			if pending, err := r.switchover(tree, inst, pod, calls); err != nil {
+				return kubebuilderx.Continue, err
+			} else if pending {
+				return kubebuilderx.RetryAfter(time.Second), nil
+			}
+		}
 		allUpdated, err := r.reconfigure(tree, inst, pod, desiredPod)
 		if err != nil {
 			return kubebuilderx.Continue, err
@@ -175,38 +201,20 @@ func (r *updateReconciler) update(tree *kubebuilderx.ObjectTree, calls lifecycle
 			continue
 		}
 
+		if disruptive && !async {
+			if pending, err := r.switchover(tree, inst, pod, calls); err != nil {
+				return kubebuilderx.Continue, err
+			} else if pending {
+				return kubebuilderx.RetryAfter(time.Second), nil
+			}
+		}
 		switch updatePolicy {
 		case inPlaceUpdatePolicy:
-			newMergedPod := copyAndMerge(pod, desiredPod)
-			supportResizeSubResource, err := intctrlutil.SupportResizeSubResource()
-			if err != nil {
-				tree.Logger.Error(err, "check support resize sub resource error")
-				return kubebuilderx.Continue, err
-			}
-
-			switch {
-			case !equalResourcesInPlaceFields(pod, desiredPod) && supportResizeSubResource:
-				err = tree.Update(newMergedPod, kubebuilderx.WithSubResource("resize"))
-			case safeMetadataOnlyInPlaceUpdate(pod, desiredPod), safeKBManagedImageOnlyInPlaceUpdate(pod, desiredPod):
-				err = tree.Update(newMergedPod, kubebuilderx.WithPatch(true))
-			default:
-				if pending, err := r.switchover(tree, inst, newMergedPod.(*corev1.Pod), calls); err != nil {
-					return kubebuilderx.Continue, err
-				} else if pending {
-					return kubebuilderx.RetryAfter(time.Second), nil
-				}
-				err = tree.Update(newMergedPod)
-			}
-			if err != nil {
+			if err = tree.Update(copyAndMerge(pod, desiredPod), opts...); err != nil {
 				return kubebuilderx.Continue, err
 			}
 		case recreatePolicy:
 			if !isTerminating(pod) {
-				if pending, err := r.switchover(tree, inst, pod, calls); err != nil {
-					return kubebuilderx.Continue, err
-				} else if pending {
-					return kubebuilderx.RetryAfter(time.Second), nil
-				}
 				if err = tree.Delete(pod); err != nil {
 					return kubebuilderx.Continue, err
 				}

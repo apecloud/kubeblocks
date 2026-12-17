@@ -42,7 +42,7 @@ type Options struct {
 	Arguments                  [][]string
 	PreConditionObjectSelector client.MatchingLabels
 
-	switchovers Switchovers
+	switchover *switchoverTargets
 }
 
 type Lifecycle interface {

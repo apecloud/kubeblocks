@@ -38,6 +38,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
+	"github.com/apecloud/kubeblocks/pkg/kbagent"
 	kbacli "github.com/apecloud/kubeblocks/pkg/kbagent/client"
 	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
 )
@@ -293,6 +294,13 @@ func TestInstanceNonBlockingSwitchover(t *testing.T) {
 			inst, pod, tree := newInstanceUpdateFixture(t)
 			inst.Spec.LifecycleActions.Switchover = &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: tc.nonBlocking}
 			inst.Spec.Template.Spec.Containers[0].Image = "mysql:9"
+			env, err := kbagent.BuildEnv4Server([]proto.Action{{Name: "switchover", NonBlocking: tc.asyncAgent}}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runningAgent := corev1.Container{Name: kbagent.ContainerName, Image: "agent", Env: env}
+			pod.Spec.Containers = append(pod.Spec.Containers, runningAgent)
+			inst.Spec.Template.Spec.Containers = append(inst.Spec.Template.Spec.Containers, runningAgent)
 			resize := intctrlutil.SupportResizeSubResource
 			intctrlutil.SupportResizeSubResource = func() (bool, error) { return false, nil }
 			t.Cleanup(func() { intctrlutil.SupportResizeSubResource = resize })
@@ -305,11 +313,18 @@ func TestInstanceNonBlockingSwitchover(t *testing.T) {
 				wantQueries = append(wantQueries, true)
 			}
 			rounds := len(wantQueries)
-			if tc.nonBlocking {
-				rounds++ // persist targets first
-			}
+			inst.Spec.Configs[0].Reconfigure = &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reload"}}}
+			inst.Spec.Configs[0].ConfigHash = ptr.To("new")
+			reloads := 0
 			queries := []bool{}
-			agent.EXPECT().Action(gomock.Any(), gomock.Any()).Times(len(wantQueries)).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+			agent.EXPECT().Action(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+				if req.Action == "reconfigure" {
+					if (tc.asyncAgent || tc.nonBlocking) && len(queries) != len(wantQueries) {
+						t.Fatal("reloaded during switchover")
+					}
+					reloads++
+					return proto.ActionResponse{}, nil
+				}
 				queries = append(queries, req.Query)
 				if req.Query || !tc.asyncAgent {
 					return proto.ActionResponse{Error: proto.Error2Type(proto.ErrTimedOut)}, nil
@@ -334,10 +349,28 @@ func TestInstanceNonBlockingSwitchover(t *testing.T) {
 					t.Fatalf("best-effort timeout blocked in-place update: %s", image)
 				}
 			}
+			if reloads != 1 {
+				t.Fatalf("reloaded config %d times", reloads)
+			}
 			calls, err := lifecycle.LoadSwitchovers(inst)
 			if err != nil || len(calls) != 0 || !reflect.DeepEqual(queries, wantQueries) {
 				t.Fatalf("queries=%v, saved targets=%v, error=%v", queries, calls, err)
 			}
 		})
+	}
+}
+
+func TestBlockingReloadFailurePreventsSwitchover(t *testing.T) {
+	inst, pod, tree, spy := newInstanceConfigUpdateFixture(t)
+	inst.Spec.Configs[0].ConfigHash = ptr.To("new")
+	inst.Spec.Configs[0].Restart = ptr.To(true)
+	spy.reloadErr = errors.New("reload failed")
+	for range 2 {
+		if _, err := NewUpdateReconciler().Reconcile(tree); !errors.Is(err, spy.reloadErr) {
+			t.Fatal(err)
+		}
+	}
+	if obj, err := tree.Get(pod); err != nil || obj == nil || spy.switchoverCalls != 0 {
+		t.Fatalf("pod=%v, switchovers=%d, err=%v", obj, spy.switchoverCalls, err)
 	}
 }

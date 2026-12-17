@@ -20,13 +20,16 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package backup
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	dpv1alpha1 "github.com/apecloud/kubeblocks/apis/dataprotection/v1alpha1"
@@ -47,7 +50,30 @@ func TestReconcileArchiveTarget(t *testing.T) {
 		{"different claim on the same node", "node-0", "replacement", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, pod := newRequestTestFixture(t)
+			scheme := runtime.NewScheme()
+			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, dpv1alpha1.AddToScheme(scheme))
+			require.NoError(t, appsv1.AddToScheme(scheme))
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "db-0", Namespace: "ns", Labels: map[string]string{constant.RoleLabelKey: "leader"}},
+				Spec: corev1.PodSpec{
+					NodeName:   "node-0",
+					Containers: []corev1.Container{{Name: "db"}},
+					Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{
+						PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-pvc"},
+					}}},
+				},
+			}
+			r := &Request{
+				Client:       fake.NewClientBuilder().WithScheme(scheme).Build(),
+				Backup:       &dpv1alpha1.Backup{ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: pod.Namespace, UID: "1234567890abcdef"}},
+				BackupPolicy: &dpv1alpha1.BackupPolicy{},
+				BackupRepo:   &dpv1alpha1.BackupRepo{},
+				BackupMethod: &dpv1alpha1.BackupMethod{},
+				Target:       &dpv1alpha1.BackupTarget{Name: "target"},
+				TargetPods:   []*corev1.Pod{pod},
+			}
+			r.Ctx = context.Background()
 			r.Req.Namespace = r.Namespace
 			r.Target.PodSelector = &dpv1alpha1.PodSelector{
 				Strategy:      dpv1alpha1.PodSelectionStrategyAny,
@@ -60,8 +86,6 @@ func TestReconcileArchiveTarget(t *testing.T) {
 					JobActionSpec: dpv1alpha1.JobActionSpec{RunOnTargetPodNode: boolptr.True()},
 				}},
 			}}
-			scheme := r.Client.Scheme()
-			require.NoError(t, appsv1.AddToScheme(scheme))
 			archive, err := r.buildBackupDataAction(pod, "archive")
 			require.NoError(t, err)
 			act := archive.(*action.StatefulSetAction)

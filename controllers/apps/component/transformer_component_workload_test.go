@@ -1984,15 +1984,17 @@ func reconcileScaleIn(t *testing.T, cli client.Client, synth *component.Synthesi
 
 func TestScaleInWithChangingMembers(t *testing.T) {
 	for _, tc := range []struct {
-		name                                 string
-		missing, transfer, external, delayed bool
-		retainedFrom                         string
+		name                                          string
+		missing, transfer, external, delayed, pending bool
+		retainedFrom                                  string
 	}{
 		{name: "promotion without memberLeave"},
 		{name: "transfer between departing members", transfer: true},
 		{name: "transfer with delayed role labels", transfer: true, delayed: true},
+		{name: "transfer with delayed labels and pending query", transfer: true, delayed: true, pending: true},
 		{name: "promotion after transfer to retained member", external: true},
 		{name: "promotion while transfer to retained member is pending", external: true, delayed: true},
+		{name: "promotion with another poll before transfer completes", external: true, delayed: true, pending: true},
 		{name: "first member transfers to retained member", retainedFrom: "-1"},
 		{name: "transfer to retained member", retainedFrom: "-3"},
 		{name: "transfer to retained member while query pending", retainedFrom: "-3", delayed: true},
@@ -2061,12 +2063,13 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 				case req.Action == "memberLeave":
 					leaves++
 				case req.Query:
-					if delayQuery && req.Parameters["KB_SWITCHOVER_ROLE"] == "primary" {
+					if delayQuery && (tc.transfer || req.Parameters["KB_SWITCHOVER_ROLE"] == "primary") {
 						delayQuery = false
 						return kbagentproto.ActionResponse{Error: kbagentproto.Error2Type(kbagentproto.ErrInProgress)}, nil
 					}
 					if tc.external && tc.delayed && name == comp.Name+"-2" && req.Parameters["KB_SWITCHOVER_ROLE"] == "primary" && primary == comp.Name+"-0" {
 						primary = comp.Name + "-1"
+						delayQuery = tc.pending
 						return kbagentproto.ActionResponse{Error: kbagentproto.Error2Type(kbagentproto.ErrInProgress)}, nil
 					}
 					completed[name] = true
@@ -2075,6 +2078,9 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 						first = name
 					}
 					executes++
+					if tc.transfer {
+						delayQuery = tc.pending
+					}
 					if req.Parameters["KB_SWITCHOVER_ROLE"] == "primary" {
 						if name != primary {
 							t.Fatalf("unexpected primary %s, want %s", name, primary)

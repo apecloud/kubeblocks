@@ -171,16 +171,9 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(joined sets.Set[string], prev
 	}
 
 	calls := lifecycle.Switchovers{}
-	handledRoles := sets.New[string]()
 	// Membership follows the replica name, even after Pod replacement.
 	for uid, saved := range previous {
-		if saved == nil {
-			continue
-		}
-		if len(saved.Pods) == 0 {
-			handledRoles.Insert(saved.Role)
-		}
-		if saved.Name == "" {
+		if saved == nil || saved.Name == "" {
 			continue
 		}
 		if joined.Has(saved.Name) {
@@ -215,11 +208,6 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(joined sets.Set[string], prev
 		}
 		joined.Delete(pod.Name)
 		if saved := previous[pod.UID]; saved != nil && actions.Switchover.Defined() {
-			// Without memberLeave a role may circulate within the batch. Only
-			// revisit a completed member for a role not handled by the batch.
-			if actions.MemberLeave == nil && len(saved.Pods) == 0 && !handledRoles.Has(pod.Labels[constant.RoleLabelKey]) {
-				continue
-			}
 			calls[pod.UID] = saved
 			if len(saved.Pods) > 0 {
 				// Resume the active source first, regardless of Pod list order.
@@ -235,10 +223,14 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(joined sets.Set[string], prev
 	}
 	err = r.leaveMembers(departing, pods, calls)
 	if actions.MemberLeave == nil && len(previous) > 0 && len(retainedRoles) > 0 {
-		// Once a role has moved to a retained member, a later promotion back
-		// into the batch is new. Keep the completed calls for unchanged roles.
-		for _, call := range calls {
-			handledRoles.Insert(call.Role)
+		// A shared role hasn't left the batch while any departing member
+		// still holds it. Only forget roles that moved entirely out of the batch.
+		handledRoles := sets.New[string]()
+		for _, pod := range departing {
+			retainedRoles.Delete(pod.Labels[constant.RoleLabelKey])
+			if call := calls[pod.UID]; call != nil {
+				handledRoles.Insert(call.Role)
+			}
 		}
 		for _, pod := range departing {
 			role := pod.Labels[constant.RoleLabelKey]
@@ -265,10 +257,20 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(joined sets.Set[string], prev
 func (r *componentWorkloadOps) leaveMembers(departing, pods []*corev1.Pod, calls lifecycle.Switchovers) error {
 	comp := r.synthesizeComp
 	actions := comp.LifecycleActions.ComponentLifecycleActions
+	// Role labels can lag a transfer. Resume the active call before deciding
+	// whether a completed member has taken on a new role.
+	completedRoles := sets.New[string]()
+	for _, call := range calls {
+		if len(call.Pods) == 0 {
+			completedRoles.Insert(call.Role)
+		}
+	}
+
 	// Leave each member before switching the next one, so it cannot take over again.
 	var leaveErrors []error
 	for _, pod := range departing {
-		if call := calls[pod.UID]; actions.MemberLeave == nil && call != nil && len(call.Pods) == 0 {
+		if call := calls[pod.UID]; actions.MemberLeave == nil && call != nil && len(call.Pods) == 0 &&
+			completedRoles.Has(pod.Labels[constant.RoleLabelKey]) {
 			continue
 		}
 		lfa, err := lifecycle.New(comp.Namespace, comp.ClusterName, comp.Name, actions, comp.TemplateVars, pod, pods)

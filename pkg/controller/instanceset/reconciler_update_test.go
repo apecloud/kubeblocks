@@ -1423,14 +1423,6 @@ func testBlockingReloadBeforeSwitchover(t *testing.T, selector kbappsv1.TargetPo
 			t.Fatal(err)
 		}
 		other.Spec.Containers[len(other.Spec.Containers)-1].Env = env
-		if lost {
-			agent.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
-				if req.Action != "switchover" || !req.Query {
-					t.Fatalf("unexpected Execute before reload: %+v", req)
-				}
-				return proto.ActionResponse{Error: proto.Error2Type(proto.ErrBadRequest)}, nil
-			})
-		}
 	}
 	agent.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
 		if req.Action != "reconfigure" || req.Parameters["id"] != "main" {
@@ -1440,5 +1432,22 @@ func testBlockingReloadBeforeSwitchover(t *testing.T, selector kbappsv1.TargetPo
 	})
 	if _, err := NewUpdateReconciler().Reconcile(tree); !errors.Is(err, lifecycle.ErrActionFailed) {
 		t.Fatalf("expected reload failure, got %v", err)
+	}
+	if !lost {
+		return
+	}
+	// The old Execute may never have reached the agent. After a successful
+	// reload the replacement must execute the action before source deletion.
+	for _, action := range []string{"reconfigure", "switchover"} {
+		agent.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+			if req.Action != action || req.Query {
+				t.Fatalf("expected %s Execute, got %+v", action, req)
+			}
+			return proto.ActionResponse{}, nil
+		})
+	}
+	runDirectReconciler(t, NewUpdateReconciler(), tree)
+	if obj, err := tree.Get(pods[member]); err != nil || obj != nil {
+		t.Fatalf("expected source deletion after switchover, got %v, %v", obj, err)
 	}
 }

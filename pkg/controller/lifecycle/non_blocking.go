@@ -132,8 +132,23 @@ func (s Switchovers) PrepareUpdate(spec *appsv1.Action, source *corev1.Pod, pods
 	}
 	selector, _ := resolveTargetPodSelector(spec)
 	if call := s[source.UID]; call != nil {
+		// A blocking replacement cannot answer the old agent's Query. Retry
+		// on the current role holders after any other queries finish.
+		for i, target := range call.Pods {
+			if selector != appsv1.RoleSelector || !target.Query {
+				continue
+			}
+			idx := slices.IndexFunc(pods, func(p *corev1.Pod) bool { return p.Name == target.Name })
+			if idx >= 0 {
+				async, found := kbagt.ActionNonBlocking(pods[idx], "switchover")
+				call.Pods[i].Query = !found || async
+			}
+		}
 		if call.querying() {
 			return true
+		}
+		if selector == appsv1.RoleSelector {
+			delete(s, source.UID)
 		}
 		// Any retries on the same agent. Its current mode determines reload order.
 		if selector == appsv1.AnyReplica && len(call.Pods) == 1 {
@@ -151,7 +166,8 @@ func (s Switchovers) PrepareUpdate(spec *appsv1.Action, source *corev1.Pod, pods
 }
 
 func asyncSwitchoverAgent(pod *corev1.Pod) bool {
-	return kbagt.IsActionNonBlocking(pod, "switchover")
+	async, _ := kbagt.ActionNonBlocking(pod, "switchover")
+	return async
 }
 
 func (c *switchoverTargets) querying() bool {

@@ -308,16 +308,18 @@ var _ = Describe("lifecycle", func() {
 			Expect(calls["source"].Pods).To(ConsistOf(ActionTargetPod{Name: "db-0", Query: true}, ActionTargetPod{Name: "db-1", Query: true}))
 		})
 
-		It("waits for a demoted agent after losing the Execute response", func() {
+		It("queries the original request after losing the Execute response despite changed parameters and demotion", func() {
 			lifecycleActions.Switchover = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: true, TargetPodSelector: appsv1.RoleSelector, MatchingKey: "primary"}
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "db-0", UID: "source", Labels: map[string]string{constant.RoleLabelKey: "primary"}}}
-			lfa, err := New(namespace, clusterName, compName, lifecycleActions, nil, pod, []*corev1.Pod{pod})
+			vars := map[string]string{"config": "original"}
+			lfa, err := New(namespace, clusterName, compName, lifecycleActions, vars, pod, []*corev1.Pod{pod})
 			Expect(err).NotTo(HaveOccurred())
 			mockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
 				gomock.InOrder(
 					recorder.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{}, errors.New("connection reset")),
 					recorder.Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
 						Expect(req.Query).To(BeTrue())
+						Expect(req.Parameters["config"]).To(Equal("original"))
 						Expect(req.Parameters["KB_SWITCHOVER_ROLE"]).To(Equal("primary"))
 						return proto.ActionResponse{Error: proto.Error2Type(proto.ErrInProgress)}, nil
 					}),
@@ -326,8 +328,10 @@ var _ = Describe("lifecycle", func() {
 			})
 			calls := Switchovers{}
 			Expect(calls.Pending(ctx, k8sClient, logr.Discard(), lfa, pod)).To(BeTrue())
-			pod.Labels[constant.RoleLabelKey] = "secondary"
+			lfa, err = New(namespace, clusterName, compName, lifecycleActions, map[string]string{"config": "changed"}, pod, []*corev1.Pod{pod})
+			Expect(err).NotTo(HaveOccurred())
 			Expect(calls.Pending(ctx, k8sClient, logr.Discard(), lfa, pod)).To(BeTrue())
+			pod.Labels[constant.RoleLabelKey] = "secondary"
 			Expect(calls.Pending(ctx, k8sClient, logr.Discard(), lfa, pod)).To(BeFalse())
 		})
 

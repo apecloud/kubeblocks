@@ -1986,20 +1986,24 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 	for _, tc := range []struct {
 		name                                 string
 		missing, transfer, external, delayed bool
+		retainedFrom                         string
 	}{
 		{name: "promotion without memberLeave"},
 		{name: "transfer between departing members", transfer: true},
 		{name: "transfer with delayed role labels", transfer: true, delayed: true},
 		{name: "promotion after transfer to retained member", external: true},
 		{name: "promotion while transfer to retained member is pending", external: true, delayed: true},
+		{name: "first member transfers to retained member", retainedFrom: "-1"},
+		{name: "transfer to retained member", retainedFrom: "-3"},
+		{name: "transfer to retained member while query pending", retainedFrom: "-3", delayed: true},
 		{name: "blocking with missing member", missing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			missing := tc.missing
+			missing, retained := tc.missing, tc.retainedFrom != ""
 			ctx := context.Background()
 			comp, synth, scheme := componentConfigFixture(t)
 			synth.Replicas = 3
-			if tc.external {
+			if tc.external || retained {
 				synth.Replicas = 4
 			}
 			synth.LifecycleActions.Switchover = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: !missing}
@@ -2020,9 +2024,12 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 			}
 			cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(comp, its).WithObjects(comp, its).Build()
 			primary := comp.Name + "-0"
-			if tc.transfer {
+			switch {
+			case tc.transfer:
 				primary = comp.Name + "-1"
-			} else if tc.external {
+			case retained:
+				primary = comp.Name + tc.retainedFrom
+			case tc.external:
 				primary = comp.Name + "-2"
 			}
 			observed := primary
@@ -2043,6 +2050,7 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 			agent := kbacli.NewMockClient(gomock.NewController(t))
 			kbacli.SetMockClient(agent, nil)
 			t.Cleanup(kbacli.UnsetMockClient)
+			delayQuery := retained && tc.delayed
 			var first string
 			var leaves, executes int
 			completed := map[string]bool{}
@@ -2053,6 +2061,10 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 				case req.Action == "memberLeave":
 					leaves++
 				case req.Query:
+					if delayQuery && req.Parameters["KB_SWITCHOVER_ROLE"] == "primary" {
+						delayQuery = false
+						return kbagentproto.ActionResponse{Error: kbagentproto.Error2Type(kbagentproto.ErrInProgress)}, nil
+					}
 					if tc.external && tc.delayed && name == comp.Name+"-2" && req.Parameters["KB_SWITCHOVER_ROLE"] == "primary" && primary == comp.Name+"-0" {
 						primary = comp.Name + "-1"
 						return kbagentproto.ActionResponse{Error: kbagentproto.Error2Type(kbagentproto.ErrInProgress)}, nil
@@ -2068,7 +2080,7 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 							t.Fatalf("unexpected primary %s, want %s", name, primary)
 						}
 						switched[name] = true
-						if tc.external {
+						if tc.external || retained {
 							primary = comp.Name + "-0"
 						}
 						if tc.transfer {
@@ -2101,6 +2113,9 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 					return
 				}
 				if *its.Spec.Replicas == 1 {
+					if retained && executes != len(names)-1 {
+						t.Fatalf("expected one execute per departing member, got %d", executes)
+					}
 					if len(completed) != len(names)-1 {
 						t.Fatalf("scaled in before all switchovers finished: %v", completed)
 					}
@@ -2113,7 +2128,7 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 					observed = primary
 					continue
 				}
-				if !tc.external && !tc.transfer && executes == 2 {
+				if !retained && !tc.external && !tc.transfer && executes == 2 {
 					primary = first
 				}
 				for _, name := range names {

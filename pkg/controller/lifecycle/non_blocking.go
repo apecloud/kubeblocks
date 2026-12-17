@@ -132,8 +132,7 @@ func (s Switchovers) PrepareUpdate(spec *appsv1.Action, source *corev1.Pod, pods
 	}
 	selector, _ := resolveTargetPodSelector(spec)
 	if call := s[source.UID]; call != nil {
-		// A named role retry can still need to query a demoted agent after a lost response.
-		if call.querying() || selector == appsv1.RoleSelector {
+		if call.querying() {
 			return true
 		}
 		// Any retries on the same agent. Its current mode determines reload order.
@@ -179,7 +178,7 @@ func (s Switchovers) Pending(ctx context.Context, cli client.Reader, logger logr
 	err := lfa.Switchover(ctx, cli, &Options{switchover: call}, "")
 	if errors.Is(err, ErrActionInProgress) {
 		// A rejected request alone must not pin the next retry to async ordering.
-		if slices.ContainsFunc(call.Pods, func(p ActionTargetPod) bool { return p.Name != "" }) {
+		if len(call.Pods) > 0 {
 			s[pod.UID] = call
 		} else {
 			delete(s, pod.UID)
@@ -200,33 +199,10 @@ func (a *kbagent) automaticSwitchover(ctx context.Context, cli client.Reader, ca
 	// A query must use the accepted request's fingerprint. Finish those queries
 	// before retrying Busy or ResultNotFound targets with current parameters.
 	querying := call.querying()
-	selector, role := resolveTargetPodSelector(spec)
+	selector, _ := resolveTargetPodSelector(spec)
 	frozen := *a
 	frozen.templateVars = call.TemplateVars
 	if !querying {
-		if selector == appsv1.RoleSelector {
-			reselect := false
-			for _, target := range call.Pods {
-				idx := slices.IndexFunc(a.pods, func(p *corev1.Pod) bool { return p.Name == target.Name })
-				if idx >= 0 && a.pods[idx].Labels[constant.RoleLabelKey] == role {
-					continue
-				}
-				reselect = true
-				if idx < 0 {
-					continue
-				}
-				// A lost Execute response can coincide with demotion. Before
-				// redirecting, wait for the old agent to finish any work.
-				opts := &Options{TargetPodName: target.Name, Query: true}
-				err := frozen.switchover(ctx, cli, opts, call.Role, "")
-				if errors.Is(err, ErrActionInProgress) || errors.Is(err, errActionTransport) {
-					return ErrActionInProgress
-				}
-			}
-			if reselect {
-				call.Pods = nil
-			}
-		}
 		// Revisit all targets after a source role change. AnyReplica can
 		// keep its original agent, which serializes Execute retries.
 		if call.Role != a.pod.Labels[constant.RoleLabelKey] && selector != appsv1.AnyReplica {
@@ -266,22 +242,26 @@ func (a *kbagent) automaticSwitchover(ctx context.Context, cli client.Reader, ca
 		if err != nil {
 			failures = append(failures, err)
 			if querying || spec.NonBlocking || asyncSwitchoverAgent(a.pods[idx]) {
-				// Retry the same operation. Only InProgress confirms an asynchronous Execute.
 				pending = errors.Is(err, errActionTransport)
+				// A role can move before the retry. Query the original request
+				// before selecting another holder after a lost Execute response.
+				if pending && selector == appsv1.RoleSelector {
+					p.Query = true
+				}
 			} else if selector != appsv1.AllReplicas {
 				break
 			}
 		}
 		if pending {
-			if err == nil && !p.Query && selector == appsv1.RoleSelector {
-				// Busy and ResultNotFound allow reselecting the current role holder.
-				p.Name = ""
-			}
 			remaining = append(remaining, p)
 		}
 	}
 	call.Pods = remaining
 	if len(remaining) > 0 {
+		// After Busy or ResultNotFound, retry on the current role holders.
+		if selector == appsv1.RoleSelector && !call.querying() {
+			call.Pods = nil
+		}
 		failures = append(failures, ErrActionInProgress)
 	}
 	return errors.Join(failures...)

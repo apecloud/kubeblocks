@@ -171,9 +171,16 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(joined sets.Set[string], prev
 	}
 
 	calls := lifecycle.Switchovers{}
+	handledRoles := sets.New[string]()
 	// Membership follows the replica name, even after Pod replacement.
 	for uid, saved := range previous {
-		if saved == nil || saved.Name == "" {
+		if saved == nil {
+			continue
+		}
+		if len(saved.Pods) == 0 {
+			handledRoles.Insert(saved.Role)
+		}
+		if saved.Name == "" {
 			continue
 		}
 		if joined.Has(saved.Name) {
@@ -197,13 +204,22 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(joined sets.Set[string], prev
 		return r.saveSwitchovers(previous)
 	}
 
+	retainedRoles := sets.New[string]()
 	var departing []*corev1.Pod
 	for _, pod := range pods {
 		if !joined.Has(pod.Name) {
+			if role := pod.Labels[constant.RoleLabelKey]; role != "" && r.desiredCompPodNameSet.Has(pod.Name) {
+				retainedRoles.Insert(role)
+			}
 			continue
 		}
 		joined.Delete(pod.Name)
 		if saved := previous[pod.UID]; saved != nil && actions.Switchover.Defined() {
+			// Without memberLeave a role may circulate within the batch. Only
+			// revisit a completed member for a role not handled by the batch.
+			if actions.MemberLeave == nil && len(saved.Pods) == 0 && !handledRoles.Has(pod.Labels[constant.RoleLabelKey]) {
+				continue
+			}
 			calls[pod.UID] = saved
 			if len(saved.Pods) > 0 {
 				// Resume the active source first, regardless of Pod list order.
@@ -218,8 +234,18 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(joined sets.Set[string], prev
 		return r.saveSwitchovers(calls)
 	}
 	err = r.leaveMembers(departing, pods, calls)
-	if actions.MemberLeave == nil && len(previous) > 0 {
-		recheckScaleInRoles(departing, pods, calls, err == nil)
+	if actions.MemberLeave == nil && len(previous) > 0 && len(retainedRoles) > 0 {
+		// Once a role has moved to a retained member, a later promotion back
+		// into the batch is new. Keep the completed calls for unchanged roles.
+		for _, call := range calls {
+			handledRoles.Insert(call.Role)
+		}
+		for _, pod := range departing {
+			role := pod.Labels[constant.RoleLabelKey]
+			if call := calls[pod.UID]; call != nil && len(call.Pods) == 0 && retainedRoles.Has(call.Role) && handledRoles.Has(role) {
+				call.Role = role
+			}
+		}
 	}
 	if err == nil && actions.MemberLeave != nil && len(joined) > 0 {
 		err = intctrlutil.NewRequeueError(time.Second, fmt.Sprintf("waiting for joined replicas to leave: %v", sets.List(joined)))
@@ -234,40 +260,6 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(joined sets.Set[string], prev
 		return intctrlutil.NewRequeueError(time.Second, "waiting for switchover")
 	}
 	return err
-}
-
-// Without memberLeave a role may circulate among departing members. Retry
-// a new role after the batch finishes. If a role moves to a retained Pod,
-// earlier calls cannot cover a subsequent promotion back into the batch.
-func recheckScaleInRoles(departing, pods []*corev1.Pod, calls lifecycle.Switchovers, finished bool) {
-	// A missing label alone does not prove a transfer.
-	outside, completed := sets.New[string](), sets.New[string]()
-	for _, pod := range pods {
-		if role := pod.Labels[constant.RoleLabelKey]; role != "" {
-			outside.Insert(role)
-		}
-	}
-	var activeRole string
-	for _, pod := range departing {
-		outside.Delete(pod.Labels[constant.RoleLabelKey])
-		if call := calls[pod.UID]; call != nil {
-			if len(call.Pods) > 0 {
-				activeRole = call.Role
-			} else {
-				completed.Insert(call.Role)
-			}
-		}
-	}
-	// Keep the active query intact even if its role has already moved.
-	for _, pod := range departing {
-		call := calls[pod.UID]
-		if call == nil || len(call.Pods) > 0 {
-			continue
-		}
-		if outside.Has(activeRole) || outside.Has(call.Role) || (finished && !completed.Has(pod.Labels[constant.RoleLabelKey])) {
-			delete(calls, pod.UID)
-		}
-	}
 }
 
 func (r *componentWorkloadOps) leaveMembers(departing, pods []*corev1.Pod, calls lifecycle.Switchovers) error {

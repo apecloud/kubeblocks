@@ -1366,13 +1366,14 @@ func TestCancelledSwitchoverOutsideRollingWindow(t *testing.T) {
 }
 
 func TestBlockingReloadBeforeSwitchover(t *testing.T) {
-	t.Run("unselected async agent", func(t *testing.T) { testBlockingReloadBeforeSwitchover(t, "") })
+	t.Run("unselected async agent", func(t *testing.T) { testBlockingReloadBeforeSwitchover(t, "", false) })
 	for _, selector := range []kbappsv1.TargetPodSelector{kbappsv1.RoleSelector, kbappsv1.AllReplicas} {
-		t.Run(string(selector)+" replaced after Busy", func(t *testing.T) { testBlockingReloadBeforeSwitchover(t, selector) })
+		t.Run(string(selector)+" replaced after Busy", func(t *testing.T) { testBlockingReloadBeforeSwitchover(t, selector, false) })
 	}
+	t.Run("Role replaced after lost response", func(t *testing.T) { testBlockingReloadBeforeSwitchover(t, kbappsv1.RoleSelector, true) })
 }
 
-func testBlockingReloadBeforeSwitchover(t *testing.T, selector kbappsv1.TargetPodSelector) {
+func testBlockingReloadBeforeSwitchover(t *testing.T, selector kbappsv1.TargetPodSelector, lost bool) {
 	its, tree, pods, member := newDirectConfigFixture(t, "named")
 	pods[member].UID = "source"
 	pods[member].Labels[constant.RoleLabelKey] = "secondary"
@@ -1408,10 +1409,13 @@ func testBlockingReloadBeforeSwitchover(t *testing.T, selector kbappsv1.TargetPo
 			if req.Action != "switchover" || req.Query {
 				t.Fatalf("unexpected request: %+v", req)
 			}
+			if lost {
+				return proto.ActionResponse{}, errors.New("lost response")
+			}
 			return proto.ActionResponse{Error: proto.Error2Type(proto.ErrBusy)}, nil
 		})
 		if result, err := NewUpdateReconciler().Reconcile(tree); err != nil || result.RetryAfter <= 0 {
-			t.Fatalf("expected retry after Busy: %v, %v", result, err)
+			t.Fatalf("expected switchover retry: %v, %v", result, err)
 		}
 		other.UID = "replacement"
 		env, err = kbagent.BuildEnv4Server([]proto.Action{{Name: "switchover"}}, nil, nil)
@@ -1419,6 +1423,14 @@ func testBlockingReloadBeforeSwitchover(t *testing.T, selector kbappsv1.TargetPo
 			t.Fatal(err)
 		}
 		other.Spec.Containers[len(other.Spec.Containers)-1].Env = env
+		if lost {
+			agent.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+				if req.Action != "switchover" || !req.Query {
+					t.Fatalf("unexpected Execute before reload: %+v", req)
+				}
+				return proto.ActionResponse{Error: proto.Error2Type(proto.ErrBadRequest)}, nil
+			})
+		}
 	}
 	agent.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
 		if req.Action != "reconfigure" || req.Parameters["id"] != "main" {

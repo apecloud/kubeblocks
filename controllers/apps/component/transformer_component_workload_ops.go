@@ -93,19 +93,17 @@ func (r *componentWorkloadOps) horizontalScale() error {
 		in  = r.runningItsPodNameSet.Difference(r.desiredCompPodNameSet)
 		out = r.desiredCompPodNameSet.Difference(r.runningItsPodNameSet)
 	)
-	if in.Len() == 0 {
-		if err := r.saveSwitchovers(nil); err != nil {
+	previous, err := lifecycle.LoadSwitchovers(r.component)
+	if err != nil {
+		return err
+	}
+	if in.Len() > 0 || len(previous) > 0 {
+		if err := r.scaleIn(in, previous); err != nil {
 			return err
 		}
 	}
 	if in.Len() == 0 && out.Len() == 0 {
 		return r.postHorizontalScale() // TODO: how about consecutive horizontal scales?
-	}
-
-	if in.Len() > 0 {
-		if err := r.scaleIn(); err != nil {
-			return err
-		}
 	}
 
 	if out.Len() > 0 {
@@ -123,19 +121,21 @@ func (r *componentWorkloadOps) horizontalScale() error {
 	return nil
 }
 
-func (r *componentWorkloadOps) scaleIn() error {
+func (r *componentWorkloadOps) scaleIn(in sets.Set[string], previous lifecycle.Switchovers) error {
+	if in.Len() == 0 {
+		return r.leaveMember4ScaleIn(nil, previous)
+	}
 	if r.synthesizeComp.Replicas == 0 && len(r.synthesizeComp.VolumeClaimTemplates) > 0 {
 		if r.synthesizeComp.PVCRetentionPolicy.WhenScaled != appsv1.RetainPersistentVolumeClaimRetentionPolicyType {
 			return fmt.Errorf("when intending to scale-in to 0, only the \"Retain\" option is supported for the PVC retention policy")
 		}
 	}
 
-	deleteReplicas := r.runningItsPodNameSet.Difference(r.desiredCompPodNameSet).UnsortedList()
-	joinedReplicas := make([]string, 0)
-	err := component.DeleteReplicasStatus(r.protoITS, deleteReplicas, func(s component.ReplicaStatus) {
+	joinedReplicas := sets.New[string]()
+	err := component.DeleteReplicasStatus(r.protoITS, in.UnsortedList(), func(s component.ReplicaStatus) {
 		// has no member join defined or has joined successfully
 		if s.Provisioned && (s.MemberJoined == nil || *s.MemberJoined) {
-			joinedReplicas = append(joinedReplicas, s.Name)
+			joinedReplicas.Insert(s.Name)
 		}
 	})
 	if err != nil {
@@ -143,7 +143,7 @@ func (r *componentWorkloadOps) scaleIn() error {
 	}
 
 	// TODO: check the component definition to determine whether we need to call leave member before deleting replicas.
-	return r.leaveMember4ScaleIn(deleteReplicas, joinedReplicas)
+	return r.leaveMember4ScaleIn(joinedReplicas, previous)
 }
 
 // Persist only the Component metadata while waiting. The desired InstanceSet
@@ -158,43 +158,64 @@ func (r *componentWorkloadOps) saveSwitchovers(calls lifecycle.Switchovers) erro
 	return intctrlutil.NewRequeueError(time.Second, "persisting switchover targets")
 }
 
-func (r *componentWorkloadOps) leaveMember4ScaleIn(deleteReplicas, joinedReplicas []string) error {
+func (r *componentWorkloadOps) leaveMember4ScaleIn(joined sets.Set[string], previous lifecycle.Switchovers) error {
+	actions := r.synthesizeComp.LifecycleActions.ComponentLifecycleActions
+	if actions == nil || (actions.Switchover == nil && actions.MemberLeave == nil) {
+		return r.saveSwitchovers(nil)
+	}
 	pods, err := component.ListOwnedInstances(r.transCtx.Context, r.cli,
 		r.component, r.runningITS, r.protoITS)
 	if err != nil {
 		return err
 	}
 
-	deleteReplicasSet := sets.New(deleteReplicas...)
-	joinedReplicasSet := sets.New(joinedReplicas...)
-	actions := r.synthesizeComp.LifecycleActions.ComponentLifecycleActions
-	if actions == nil || (actions.Switchover == nil && actions.MemberLeave == nil) {
-		return nil
-	}
-	previous, err := lifecycle.LoadSwitchovers(r.component)
-	if err != nil {
-		return err
-	}
 	calls := lifecycle.Switchovers{}
-	var departing []*corev1.Pod
-	for _, pod := range pods {
-		if !deleteReplicasSet.Has(pod.Name) || !joinedReplicasSet.Has(pod.Name) {
+	// Membership follows the replica name, even after Pod replacement.
+	for uid, saved := range previous {
+		if saved == nil || saved.Name == "" {
 			continue
 		}
-		joinedReplicasSet.Delete(pod.Name)
+		if joined.Has(saved.Name) {
+			joined.Delete(saved.Name)
+			calls[uid] = saved
+			continue
+		}
+		if !r.desiredCompPodNameSet.Has(saved.Name) || !r.runningItsPodNameSet.Has(saved.Name) ||
+			!actions.MemberLeave.Defined() || !actions.MemberJoin.Defined() {
+			continue
+		}
+		// Scale-in was cancelled. Persist each rejoin before trying another.
+		idx := slices.IndexFunc(pods, func(p *corev1.Pod) bool { return p.Name == saved.Name })
+		if idx < 0 {
+			return intctrlutil.NewRequeueError(time.Second, "waiting to rejoin "+saved.Name)
+		}
+		if err := r.joinMemberForPod(pods[idx], pods); err != nil {
+			return intctrlutil.NewRequeueError(time.Second, err.Error())
+		}
+		delete(previous, uid)
+		return r.saveSwitchovers(previous)
+	}
+
+	var departing []*corev1.Pod
+	for _, pod := range pods {
+		if !joined.Has(pod.Name) {
+			continue
+		}
+		joined.Delete(pod.Name)
 		if saved := previous[pod.UID]; saved != nil && actions.Switchover.Defined() {
 			calls[pod.UID] = saved
-			if len(saved.Pods) > 0 {
-				// Resume the active source first, regardless of Pod list order.
-				departing = append([]*corev1.Pod{pod}, departing...)
-				continue
-			}
+			// Resume the active source first, regardless of Pod list order.
+			departing = append([]*corev1.Pod{pod}, departing...)
+			continue
 		}
 		departing = append(departing, pod)
 	}
 
-	if actions.MemberLeave != nil && len(joinedReplicasSet) > 0 {
-		return intctrlutil.NewRequeueError(time.Second, fmt.Sprintf("waiting for joined replicas to leave: %v", sets.List(joinedReplicasSet)))
+	if actions.MemberLeave != nil && len(joined) > 0 {
+		return intctrlutil.NewRequeueError(time.Second, fmt.Sprintf("waiting for joined replicas to leave: %v", sets.List(joined)))
+	}
+	if len(calls) < len(previous) {
+		return r.saveSwitchovers(calls)
 	}
 	return r.leaveMembers(departing, pods, calls)
 }
@@ -202,11 +223,9 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(deleteReplicas, joinedReplica
 func (r *componentWorkloadOps) leaveMembers(departing, pods []*corev1.Pod, calls lifecycle.Switchovers) error {
 	comp := r.synthesizeComp
 	actions := comp.LifecycleActions.ComponentLifecycleActions
-	// Each agent caches one result per action. Finish one source at a time,
-	// and don't change membership while a scale-in can still be cancelled.
 	async := lifecycle.NonBlockingSwitchover(actions.Switchover, len(calls) > 0, pods...)
+	// Leave each member before switching the next one, so it cannot take over again.
 	var leaveErrors []error
-	var members []lifecycle.Lifecycle
 	for _, pod := range departing {
 		lfa, err := lifecycle.New(comp.Namespace, comp.ClusterName, comp.Name, actions, comp.TemplateVars, pod, pods)
 		if err != nil {
@@ -221,14 +240,8 @@ func (r *componentWorkloadOps) leaveMembers(departing, pods []*corev1.Pod, calls
 		if actions.MemberLeave == nil {
 			continue
 		}
-		if async {
-			members = append(members, lfa)
-		} else if err := r.leaveMemberForPod(pod, lfa); err != nil {
-			leaveErrors = append(leaveErrors, err)
-		}
-	}
-	for i, lfa := range members {
-		if err := r.leaveMemberForPod(departing[i], lfa); err != nil {
+		if err := r.leaveMemberForPod(pod, lfa); err != nil {
+			delete(calls, pod.UID)
 			leaveErrors = append(leaveErrors, err)
 		}
 	}

@@ -291,6 +291,8 @@ func TestInstanceNonBlockingSwitchover(t *testing.T) {
 		{"old agent still runs asynchronously during a switch to blocking", false, true, false},
 		{"old agent still blocks during a switch to non-blocking", true, false, false},
 		{"lost execute response from an old async agent", false, true, true},
+		{"lost execute response from an old blocking agent", true, false, true},
+		{"lost execute response from an async agent", true, true, true},
 		{"lost execute response from a blocking agent", false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -312,6 +314,9 @@ func TestInstanceNonBlockingSwitchover(t *testing.T) {
 			kbacli.SetMockClient(agent, nil)
 			t.Cleanup(kbacli.UnsetMockClient)
 			wantQueries := []bool{false}
+			if tc.lostResponse && (tc.nonBlocking || tc.asyncAgent) {
+				wantQueries = append(wantQueries, false)
+			}
 			if tc.asyncAgent {
 				wantQueries = append(wantQueries, true)
 			}

@@ -297,6 +297,29 @@ var _ = Describe("lifecycle", func() {
 			Expect(calls["source"].Pods).To(ConsistOf(ActionTargetPod{Name: "db-0", Query: true}, ActionTargetPod{Name: "db-1", Query: true}))
 		})
 
+		It("waits for a demoted agent after losing the Execute response", func() {
+			lifecycleActions.Switchover = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: true, TargetPodSelector: appsv1.RoleSelector, MatchingKey: "primary"}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "db-0", UID: "source", Labels: map[string]string{constant.RoleLabelKey: "primary"}}}
+			lfa, err := New(namespace, clusterName, compName, lifecycleActions, nil, pod, []*corev1.Pod{pod})
+			Expect(err).NotTo(HaveOccurred())
+			mockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
+				gomock.InOrder(
+					recorder.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{}, errors.New("connection reset")),
+					recorder.Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+						Expect(req.Query).To(BeTrue())
+						Expect(req.Parameters["KB_SWITCHOVER_ROLE"]).To(Equal("primary"))
+						return proto.ActionResponse{Error: proto.Error2Type(proto.ErrInProgress)}, nil
+					}),
+					recorder.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{}, nil),
+				)
+			})
+			calls := Switchovers{}
+			Expect(calls.Pending(ctx, k8sClient, logr.Discard(), lfa, pod)).To(BeTrue())
+			pod.Labels[constant.RoleLabelKey] = "secondary"
+			Expect(calls.Pending(ctx, k8sClient, logr.Discard(), lfa, pod)).To(BeTrue())
+			Expect(calls.Pending(ctx, k8sClient, logr.Discard(), lfa, pod)).To(BeFalse())
+		})
+
 		It("selects the current primary after Busy and queries the accepting agent after demotion", func() {
 			lifecycleActions.Switchover = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: true, TargetPodSelector: appsv1.RoleSelector, MatchingKey: "primary"}
 			pods = []*corev1.Pod{
@@ -309,6 +332,7 @@ var _ = Describe("lifecycle", func() {
 			mockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
 				gomock.InOrder(
 					recorder.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{Error: proto.Error2Type(proto.ErrBusy)}, nil),
+					recorder.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{Error: proto.Error2Type(proto.ErrResultNotFound)}, nil),
 					recorder.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{Error: proto.Error2Type(proto.ErrInProgress)}, nil).Times(2),
 				)
 			})

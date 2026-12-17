@@ -1812,6 +1812,11 @@ var _ = Describe("Component Workload Operations Test", func() {
 })
 
 func TestNonBlockingSwitchoverBeforeScaleIn(t *testing.T) {
+	t.Run("complete", func(t *testing.T) { testSwitchoverBeforeScaleIn(t, false) })
+	t.Run("cancel", func(t *testing.T) { testSwitchoverBeforeScaleIn(t, true) })
+}
+
+func testSwitchoverBeforeScaleIn(t *testing.T, cancel bool) {
 	ctx := context.Background()
 	comp, synth, scheme := componentConfigFixture(t)
 	synth.Replicas = 17
@@ -1821,6 +1826,7 @@ func TestNonBlockingSwitchoverBeforeScaleIn(t *testing.T) {
 		TargetPodSelector: appsv1.OrdinalSelector, MatchingKey: "0",
 	}
 	synth.LifecycleActions.MemberLeave = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"leave"}}}
+	synth.LifecycleActions.MemberJoin = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"join"}}}
 	def := &appsv1.ComponentDefinition{}
 	its, err := component.BuildInstanceSet(synth, def)
 	if err != nil {
@@ -1850,20 +1856,27 @@ func TestNonBlockingSwitchoverBeforeScaleIn(t *testing.T) {
 	completed := map[string]bool{}
 	left := map[string]bool{}
 	failLeave := true
+	rejoined := false
 	agent.EXPECT().Action(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(func(_ context.Context, req kbagentproto.ActionRequest) (kbagentproto.ActionResponse, error) {
 		response := func(err error) (kbagentproto.ActionResponse, error) {
 			return kbagentproto.ActionResponse{Error: kbagentproto.Error2Type(err)}, nil
 		}
+		if req.Action == "memberJoin" {
+			name := req.Parameters["KB_JOIN_MEMBER_POD_NAME"]
+			if !cancel || !left[name] || rejoined {
+				t.Fatalf("unexpected memberJoin for %s", name)
+			}
+			rejoined = true
+			return kbagentproto.ActionResponse{}, nil
+		}
 		if req.Action == "memberLeave" {
 			name := req.Parameters["KB_LEAVE_MEMBER_POD_NAME"]
-			if len(completed) != len(names)-1 {
-				t.Fatalf("memberLeave for %s while another switchover is pending", name)
-			}
-			if !completed[name] {
+			if !completed[name] || left[name] {
 				t.Fatalf("memberLeave before switchover finished for %s", name)
 			}
 			if failLeave {
 				failLeave = false
+				delete(completed, name)
 				return response(kbagentproto.ErrFailed)
 			}
 			left[name] = true
@@ -1880,6 +1893,9 @@ func TestNonBlockingSwitchoverBeforeScaleIn(t *testing.T) {
 			completed[name] = true
 			active = ""
 			return kbagentproto.ActionResponse{}, nil
+		}
+		if len(completed) != len(left) {
+			t.Fatalf("next switchover before memberLeave: completed=%v left=%v", completed, left)
 		}
 		if active != "" {
 			t.Fatalf("overlapping switchovers for %s and %s", active, name)
@@ -1900,6 +1916,31 @@ func TestNonBlockingSwitchoverBeforeScaleIn(t *testing.T) {
 		}
 		if err := validation.ValidateAnnotationsSize(current.Annotations); err != nil {
 			t.Fatal(err)
+		}
+		if cancel && len(left) > 0 {
+			if synth.Replicas == 1 {
+				// Replacing a Pod does not undo its departure from the group.
+				for name := range left {
+					pod := &corev1.Pod{}
+					if err := cli.Get(ctx, client.ObjectKey{Namespace: comp.Namespace, Name: name}, pod); err != nil {
+						t.Fatal(err)
+					}
+					if err := cli.Delete(ctx, pod); err != nil {
+						t.Fatal(err)
+					}
+					pod.UID, pod.ResourceVersion = "replacement", ""
+					if err := cli.Create(ctx, pod); err != nil {
+						t.Fatal(err)
+					}
+				}
+				synth.Replicas = int32(len(names))
+			}
+			if *running.Spec.Replicas != synth.Replicas || len(left) != 1 {
+				t.Fatalf("scale-in continued after cancellation: replicas=%d, left=%v", *running.Spec.Replicas, left)
+			}
+			if rejoined && len(current.Annotations) == 0 {
+				return
+			}
 		}
 		if *running.Spec.Replicas == 1 {
 			if len(left) != len(names)-1 {

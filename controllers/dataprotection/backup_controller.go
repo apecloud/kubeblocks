@@ -583,10 +583,6 @@ func (r *BackupReconciler) prepareRequestTargetInfo(reqCtx intctrlutil.RequestCt
 		}
 		return noTargetPodsError(request.BackupPolicy)
 	}
-	if archive != nil && archive.Current != nil {
-		// Keep a valid worker even if selection favors another instance at the same priority.
-		request.TargetPods = []*corev1.Pod{archive.Current}
-	}
 
 	saName := target.ServiceAccountName
 	if saName == "" {
@@ -726,18 +722,25 @@ func (r *BackupReconciler) handleRunningPhase(
 		}
 	)
 	for i := range targets {
-		if err = r.prepareRequestTargetInfo(reqCtx, request, &targets[i], archives[i]); err != nil {
+		archive := archives[i]
+		if err = r.prepareRequestTargetInfo(reqCtx, request, &targets[i], archive); err != nil {
 			return r.updateStatusIfFailed(reqCtx, backup, request.Backup, err)
 		}
 		if len(request.TargetPods) == 0 {
 			missingTarget = true
 			continue
 		}
-		if archives[i] != nil && archives[i].Stopping {
+		if archive != nil && archive.Stopping {
 			waiting = true
 			continue
 		}
-		// there are actions not completed, continue to handle following actions
+		// Keep the current worker through readiness fluctuations. If its target
+		// is NotReady, a confirmed worker failure can yield to the Ready alternative.
+		stopOnFailure := false
+		if archive != nil && archive.Current != nil {
+			stopOnFailure = archive.Current.Name != request.TargetPods[0].Name && !intctrlutil.IsPodReady(archive.Current)
+			request.TargetPods = []*corev1.Pod{archive.Current}
+		}
 		actions, err := request.BuildActions()
 		if err != nil {
 			return r.updateStatusIfFailed(reqCtx, backup, request.Backup, err)
@@ -749,6 +752,9 @@ func (r *BackupReconciler) handleRunningPhase(
 			// the backup actions for selected pod
 		targetPodBackupActions:
 			for _, act := range acts {
+				if sts, ok := act.(*action.StatefulSetAction); ok {
+					sts.StopOnFailure = stopOnFailure
+				}
 				status, err := act.Execute(actionCtx)
 				if err != nil {
 					return r.updateStatusIfFailed(reqCtx, backup, request.Backup, err)

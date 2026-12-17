@@ -61,6 +61,19 @@ func (r *updateReconciler) PreCondition(tree *kubebuilderx.ObjectTree) *kubebuil
 }
 
 func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilderx.Result, error) {
+	calls, err := lifecycle.LoadSwitchovers(tree.GetRoot())
+	if err != nil {
+		return kubebuilderx.Continue, err
+	}
+	result, err := r.update(tree, calls)
+	if err != nil {
+		return result, err
+	}
+	_, err = calls.Save(tree.GetRoot())
+	return result, err
+}
+
+func (r *updateReconciler) update(tree *kubebuilderx.ObjectTree, calls lifecycle.Switchovers) (kubebuilderx.Result, error) {
 	its, _ := tree.GetRoot().(*workloads.InstanceSet)
 	nameToTemplateMap, err := instancetemplate.BuildInstanceTemplateExtMap(its, tree)
 	if err != nil {
@@ -73,18 +86,18 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 		newNameSet.Insert(name)
 	}
 	oldNameSet := sets.New[string]()
-	oldInstanceMap := make(map[string]*corev1.Pod)
-	var oldPodList []*corev1.Pod
+	oldPodList := currentPods(tree)
 	result := kubebuilderx.Continue
-	for _, object := range tree.List(&corev1.Pod{}) {
-		oldNameSet.Insert(object.GetName())
-		pod, _ := object.(*corev1.Pod)
-		oldInstanceMap[object.GetName()] = pod
-		oldPodList = append(oldPodList, pod)
+	for _, pod := range oldPodList {
+		oldNameSet.Insert(pod.Name)
 		if newNameSet.Has(pod.Name) && isTerminating(pod) {
 			result = kubebuilderx.RetryAfter(time.Second)
 		}
 	}
+	if its.Spec.LifecycleActions == nil || !its.Spec.LifecycleActions.Switchover.Defined() {
+		clear(calls)
+	}
+	calls.Retain(oldPodList)
 	updateNameSet := oldNameSet.Intersection(newNameSet)
 	if len(updateNameSet) != len(oldNameSet) || len(updateNameSet) != len(newNameSet) {
 		tree.Logger.Info(fmt.Sprintf("InstanceSet %s/%s instances are not aligned", its.Namespace, its.Name))
@@ -94,6 +107,7 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 	// 3. do update
 	// do nothing if update strategy type is 'OnDelete'
 	if its.Spec.InstanceUpdateStrategy != nil && its.Spec.InstanceUpdateStrategy.Type == kbappsv1.OnDeleteStrategyType {
+		clear(calls)
 		return result, nil
 	}
 
@@ -115,8 +129,9 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 	// treat old and Pending pod as a special case, as they can be updated without a consequence
 	// PodUpdatePolicy is ignored here since in-place update for a pending pod doesn't make much sense.
 	for i, pod := range oldPodList {
-		if i >= rollingUpdateQuota {
-			break
+		// Reverted updates must release their targets even outside the current window.
+		if i >= rollingUpdateQuota && calls[pod.UID] == nil {
+			continue
 		}
 		if isTerminating(pod) {
 			continue
@@ -125,7 +140,10 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 		if err != nil {
 			return kubebuilderx.Continue, err
 		}
-		if isPodPending(pod) && updatePolicy != noOpsPolicy {
+		if updatePolicy == noOpsPolicy {
+			delete(calls, pod.UID)
+		}
+		if i < rollingUpdateQuota && isPodPending(pod) && updatePolicy != noOpsPolicy {
 			err = tree.Delete(pod)
 			// wait another reconciliation, so that the following update process won't be confused
 			return result, err
@@ -176,7 +194,38 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 		if err != nil {
 			return kubebuilderx.Continue, err
 		}
-		// Always call reconfigure to execute reconfigure actions
+		var opts []kubebuilderx.ObjectOption
+		if updatePolicy == inPlaceUpdatePolicy {
+			supportResizeSubResource, err := intctrlutil.SupportResizeSubResource()
+			if err != nil {
+				tree.Logger.Error(err, "check support resize sub resource error")
+				return kubebuilderx.Continue, err
+			}
+			switch {
+			case !equalResourcesInPlaceFields(pod, desiredPod) && supportResizeSubResource:
+				opts = append(opts, kubebuilderx.WithSubResource("resize"))
+			case safeMetadataOnlyInPlaceUpdate(pod, desiredPod), safeKBManagedImageOnlyInPlaceUpdate(pod, desiredPod):
+				opts = append(opts, kubebuilderx.WithPatch(true))
+			}
+		}
+
+		disruptive := (updatePolicy == inPlaceUpdatePolicy && len(opts) == 0) || (updatePolicy == recreatePolicy && !isTerminating(pod))
+		var lfa lifecycle.Lifecycle
+		async := false
+		if disruptive && its.Spec.LifecycleActions != nil && its.Spec.LifecycleActions.Switchover != nil {
+			// Earlier recreations in this batch have already left the tree.
+			pods := currentPods(tree)
+			lfa, err = newLifecycleAction(its, pods, pod)
+			if err != nil {
+				return kubebuilderx.Continue, err
+			}
+			async = calls.PrepareUpdate(its.Spec.LifecycleActions.Switchover, pod, pods)
+		}
+		// Blocking agents reload first. While polling, defer the reload until
+		// the Pod change can proceed with the latest configuration.
+		if async && calls.PendingUpdate(tree.Context, tree.Logger, lfa, pod) {
+			return kubebuilderx.RetryAfter(time.Second), nil
+		}
 		allUpdated, err := r.reconfigure(tree, its, pod, desiredPod, nameToTemplateMap[pod.Name].Configs)
 		if err != nil {
 			return kubebuilderx.Continue, err
@@ -185,37 +234,18 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 			updatingPods++
 		}
 
+		if lfa != nil && !async && calls.PendingUpdate(tree.Context, tree.Logger, lfa, pod) {
+			return kubebuilderx.RetryAfter(time.Second), nil
+		}
 		switch updatePolicy {
 		case inPlaceUpdatePolicy:
-			newPod := desiredPod
-			newMergedPod := copyAndMerge(pod, newPod)
-			supportResizeSubResource, err := intctrlutil.SupportResizeSubResource()
-			if err != nil {
-				tree.Logger.Error(err, "check support resize sub resource error")
-				return kubebuilderx.Continue, err
-			}
-
-			switch {
-			case !equalResourcesInPlaceFields(pod, newPod) && supportResizeSubResource:
-				err = tree.Update(newMergedPod, kubebuilderx.WithSubResource("resize"))
-			case safeMetadataOnlyInPlaceUpdate(pod, newPod), safeKBManagedImageOnlyInPlaceUpdate(pod, newPod):
-				err = tree.Update(newMergedPod, kubebuilderx.WithPatch(true))
-			default:
-				if err = r.switchover(tree, its, newMergedPod.(*corev1.Pod)); err != nil {
-					return kubebuilderx.Continue, err
-				}
-				err = tree.Update(newMergedPod)
-			}
-			if err != nil {
+			if err = tree.Update(copyAndMerge(pod, desiredPod), opts...); err != nil {
 				return kubebuilderx.Continue, err
 			}
 			updatingPods++
 		case recreatePolicy:
 			if !isTerminating(pod) {
 				tree.Logger.Info("recreate pod", "name", pod.Name, "reason", recreateReason)
-				if err = r.switchover(tree, its, pod); err != nil {
-					return kubebuilderx.Continue, err
-				}
 				if err = tree.Delete(pod); err != nil {
 					return kubebuilderx.Continue, err
 				}
@@ -290,25 +320,6 @@ func (r *updateReconciler) isPodCanBeUpdated(tree *kubebuilderx.ObjectTree, its 
 	return true, false
 }
 
-func (r *updateReconciler) switchover(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet, pod *corev1.Pod) error {
-	if its.Spec.LifecycleActions == nil || its.Spec.LifecycleActions.Switchover == nil {
-		return nil
-	}
-
-	lfa, err := newLifecycleAction(its, tree, pod)
-	if err != nil {
-		return err
-	}
-
-	err = lfa.Switchover(tree.Context, nil, nil, "")
-	if err == nil {
-		tree.Logger.Info("succeed to call switchover action", "pod", pod.Name)
-	} else if !errors.Is(err, lifecycle.ErrActionNotDefined) {
-		tree.Logger.Info("failed to call switchover action, ignore it", "pod", pod.Name, "error", err)
-	}
-	return nil
-}
-
 func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet,
 	pod, desiredPod *corev1.Pod, configs []workloads.ConfigTemplate) (bool, error) {
 	mountedConfigs := instancetemplate.ConfigsForMountedVolumes(configs, pod, desiredPod)
@@ -334,7 +345,7 @@ func (r *updateReconciler) reconfigureInst(tree *kubebuilderx.ObjectTree, its *w
 		itsCopy.Spec.LifecycleActions = &workloads.LifecycleActions{}
 	}
 	itsCopy.Spec.LifecycleActions.Reconfigure = config.Reconfigure
-	lfa, err := newLifecycleAction(itsCopy, tree, pod)
+	lfa, err := newLifecycleAction(itsCopy, currentPods(tree), pod)
 	if err != nil {
 		return err
 	}

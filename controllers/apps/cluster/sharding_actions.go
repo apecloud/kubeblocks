@@ -66,10 +66,7 @@ type shardingActionTarget struct {
 	TemplateVars map[string]string         `json:"templateVars,omitempty"`
 }
 
-type shardingActionTargetPod struct {
-	Name  string `json:"name"`
-	Query bool   `json:"query,omitempty"`
-}
+type shardingActionTargetPod = lifecycle.ActionTargetPod
 
 func (h *clusterShardingHandler) handleShardActions(transCtx *clusterTransformContext,
 	shardingName string, runningComps map[string]*appsv1.Component,
@@ -120,32 +117,13 @@ func (h *clusterShardingHandler) nonBlockingShardingAction(transCtx *clusterTran
 		}
 		for j := range target.Pods {
 			pod := &target.Pods[j]
-			opts := &lifecycle.Options{
-				Query:         pod.Query,
-				TargetPodName: pod.Name,
-				PreConditionObjectSelector: constant.GetClusterLabels(transCtx.Cluster.Name,
-					map[string]string{constant.KBAppShardingNameLabelKey: shardingName}),
-			}
-			err := lfa.UserDefined(transCtx.Context, transCtx.Client, opts, actionName, &action.Action, args)
-			if err = lifecycle.IgnoreNotDefined(err); err == nil {
-				pod.Query = true
-				continue
-			}
-			switch {
-			case errors.Is(err, lifecycle.ErrActionInProgress):
-				pod.Query = true
-				pending = true
-			case errors.Is(err, lifecycle.ErrActionBusy):
-				pending = true
-			case errors.Is(err, lifecycle.ErrActionResultNotFound):
-				// Persist the restart decision first. The next call must pass
-				// startup preconditions again before it can execute anything.
-				pod.Query = false
-				pending = true
-			case isTerminalShardingActionError(err):
-				pod.Query = false
-				callErrors = append(callErrors, err)
-			default:
+			wait, err := pod.Call(func(opts *lifecycle.Options) error {
+				opts.PreConditionObjectSelector = constant.GetClusterLabels(transCtx.Cluster.Name,
+					map[string]string{constant.KBAppShardingNameLabelKey: shardingName})
+				return lfa.UserDefined(transCtx.Context, transCtx.Client, opts, actionName, &action.Action, args)
+			})
+			pending = pending || wait
+			if err != nil {
 				callErrors = append(callErrors, err)
 			}
 		}
@@ -163,12 +141,6 @@ func (h *clusterShardingHandler) nonBlockingShardingAction(transCtx *clusterTran
 		delete(sourceComp.Annotations, targetsAnnotation)
 	}
 	return nil
-}
-
-func isTerminalShardingActionError(err error) bool {
-	return errors.Is(err, lifecycle.ErrActionFailed) ||
-		errors.Is(err, lifecycle.ErrActionTimedOut) ||
-		errors.Is(err, lifecycle.ErrActionInternalError)
 }
 
 func (h *clusterShardingHandler) resolveShardingActionTargets(transCtx *clusterTransformContext,

@@ -58,6 +58,19 @@ func (r *updateReconciler) PreCondition(tree *kubebuilderx.ObjectTree) *kubebuil
 }
 
 func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilderx.Result, error) {
+	calls, err := lifecycle.LoadSwitchovers(tree.GetRoot())
+	if err != nil {
+		return kubebuilderx.Continue, err
+	}
+	result, err := r.update(tree, calls)
+	if err != nil {
+		return result, err
+	}
+	_, err = calls.Save(tree.GetRoot())
+	return result, err
+}
+
+func (r *updateReconciler) update(tree *kubebuilderx.ObjectTree, calls lifecycle.Switchovers) (kubebuilderx.Result, error) {
 	inst := tree.GetRoot().(*workloads.Instance)
 
 	newNameSet := sets.New[string](podName(inst))
@@ -67,6 +80,10 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 		oldNameSet.Insert(object.GetName())
 		oldPodList = append(oldPodList, object.(*corev1.Pod))
 	}
+	if inst.Spec.LifecycleActions == nil || !inst.Spec.LifecycleActions.Switchover.Defined() {
+		clear(calls)
+	}
+	calls.Retain(oldPodList)
 	updateNameSet := oldNameSet.Intersection(newNameSet)
 	if len(updateNameSet) != len(oldNameSet) || len(updateNameSet) != len(newNameSet) {
 		tree.Logger.Info(fmt.Sprintf("Instance %s/%s is not aligned", inst.Namespace, inst.Name))
@@ -75,6 +92,7 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 
 	// do nothing if update strategy type is 'OnDelete'
 	if inst.Spec.InstanceUpdateStrategyType != nil && *inst.Spec.InstanceUpdateStrategyType == kbappsv1.OnDeleteStrategyType {
+		clear(calls)
 		return kubebuilderx.Continue, nil
 	}
 
@@ -91,6 +109,9 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 		updatePolicy, _, err := getPodUpdatePolicyForDesiredPod(inst, pod, desiredPod)
 		if err != nil {
 			return kubebuilderx.Continue, err
+		}
+		if updatePolicy == noOpsPolicy {
+			delete(calls, pod.UID)
 		}
 		if isPodPending(pod) && updatePolicy != noOpsPolicy {
 			err = tree.Delete(pod)
@@ -146,6 +167,36 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 			updatePolicy = recreatePolicy
 		}
 
+		var opts []kubebuilderx.ObjectOption
+		if updatePolicy == inPlaceUpdatePolicy {
+			supportResizeSubResource, err := intctrlutil.SupportResizeSubResource()
+			if err != nil {
+				tree.Logger.Error(err, "check support resize sub resource error")
+				return kubebuilderx.Continue, err
+			}
+			switch {
+			case !equalResourcesInPlaceFields(pod, desiredPod) && supportResizeSubResource:
+				opts = append(opts, kubebuilderx.WithSubResource("resize"))
+			case safeMetadataOnlyInPlaceUpdate(pod, desiredPod), safeKBManagedImageOnlyInPlaceUpdate(pod, desiredPod):
+				opts = append(opts, kubebuilderx.WithPatch(true))
+			}
+		}
+
+		disruptive := (updatePolicy == inPlaceUpdatePolicy && len(opts) == 0) || (updatePolicy == recreatePolicy && !isTerminating(pod))
+		var lfa lifecycle.Lifecycle
+		async := false
+		if disruptive && inst.Spec.LifecycleActions != nil && inst.Spec.LifecycleActions.Switchover != nil {
+			lfa, err = newLifecycleAction(inst, oldPodList, pod)
+			if err != nil {
+				return kubebuilderx.Continue, err
+			}
+			async = calls.PrepareUpdate(inst.Spec.LifecycleActions.Switchover, pod, oldPodList)
+		}
+		// Blocking agents reload first. While polling, defer the reload until
+		// the Pod change can proceed with the latest configuration.
+		if async && calls.PendingUpdate(tree.Context, tree.Logger, lfa, pod) {
+			return kubebuilderx.RetryAfter(time.Second), nil
+		}
 		allUpdated, err := r.reconfigure(tree, inst, pod, desiredPod)
 		if err != nil {
 			return kubebuilderx.Continue, err
@@ -154,34 +205,16 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 			continue
 		}
 
+		if lfa != nil && !async && calls.PendingUpdate(tree.Context, tree.Logger, lfa, pod) {
+			return kubebuilderx.RetryAfter(time.Second), nil
+		}
 		switch updatePolicy {
 		case inPlaceUpdatePolicy:
-			newMergedPod := copyAndMerge(pod, desiredPod)
-			supportResizeSubResource, err := intctrlutil.SupportResizeSubResource()
-			if err != nil {
-				tree.Logger.Error(err, "check support resize sub resource error")
-				return kubebuilderx.Continue, err
-			}
-
-			switch {
-			case !equalResourcesInPlaceFields(pod, desiredPod) && supportResizeSubResource:
-				err = tree.Update(newMergedPod, kubebuilderx.WithSubResource("resize"))
-			case safeMetadataOnlyInPlaceUpdate(pod, desiredPod), safeKBManagedImageOnlyInPlaceUpdate(pod, desiredPod):
-				err = tree.Update(newMergedPod, kubebuilderx.WithPatch(true))
-			default:
-				if err = r.switchover(tree, inst, newMergedPod.(*corev1.Pod)); err != nil {
-					return kubebuilderx.Continue, err
-				}
-				err = tree.Update(newMergedPod)
-			}
-			if err != nil {
+			if err = tree.Update(copyAndMerge(pod, desiredPod), opts...); err != nil {
 				return kubebuilderx.Continue, err
 			}
 		case recreatePolicy:
 			if !isTerminating(pod) {
-				if err = r.switchover(tree, inst, pod); err != nil {
-					return kubebuilderx.Continue, err
-				}
 				if err = tree.Delete(pod); err != nil {
 					return kubebuilderx.Continue, err
 				}
@@ -195,26 +228,6 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 		return kubebuilderx.RetryAfter(time.Second * time.Duration(inst.Spec.MinReadySeconds)), nil
 	}
 	return kubebuilderx.Continue, nil
-}
-
-func (r *updateReconciler) switchover(tree *kubebuilderx.ObjectTree, inst *workloads.Instance, pod *corev1.Pod) error {
-	if inst.Spec.LifecycleActions == nil || inst.Spec.LifecycleActions.Switchover == nil {
-		return nil
-	}
-
-	// FIXME: select all available pods
-	lfa, err := newLifecycleAction(inst, []*corev1.Pod{pod}, pod)
-	if err != nil {
-		return err
-	}
-
-	err = lfa.Switchover(tree.Context, nil, nil, "")
-	if err == nil {
-		tree.Logger.Info("succeed to call switchover action", "pod", pod.Name)
-	} else if !errors.Is(err, lifecycle.ErrActionNotDefined) {
-		tree.Logger.Info("failed to call switchover action, ignore it", "pod", pod.Name, "error", err)
-	}
-	return nil
 }
 
 func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, inst *workloads.Instance, pod, desiredPod *corev1.Pod) (bool, error) {

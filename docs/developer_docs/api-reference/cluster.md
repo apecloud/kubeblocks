@@ -6344,6 +6344,10 @@ Action
 This approach aims to minimize downtime and maintain availability
 during events such as planned maintenance or when performing stop, shutdown, restart, or upgrade operations.
 In a typical consensus system, this action is used to transfer leader role to another replica.</p>
+<p>This Action supports both blocking and non-blocking modes. During automatic
+switchover, KubeBlocks waits for the Action to finish before proceeding
+with member removal or Pod update. Failure or timeout does not prevent
+the operation from proceeding. The Action must be idempotent.</p>
 <p>When a pod is about to be updated, a switchover action will be triggered for it. So addon implementation must determine
 if the pod&rsquo;s current role needs to be transferred.</p>
 <p>The container executing this action has access to following variables:</p>
@@ -21365,6 +21369,10 @@ Action
 <td>
 <em>(Optional)</em>
 <p>Defines the procedure for a controlled transition of a role to a new replica.</p>
+<p>This Action supports both blocking and non-blocking modes. During automatic
+switchover, KubeBlocks waits for the Action to finish before proceeding
+with member removal or Pod update. Failure or timeout does not prevent
+the operation from proceeding. The Action must be idempotent.</p>
 </td>
 </tr>
 <tr>

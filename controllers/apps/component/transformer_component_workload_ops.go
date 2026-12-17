@@ -33,6 +33,7 @@ import (
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
+	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	"github.com/apecloud/kubeblocks/pkg/controller/graph"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
@@ -217,6 +218,9 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(joined sets.Set[string], prev
 		return r.saveSwitchovers(calls)
 	}
 	err = r.leaveMembers(departing, pods, calls)
+	if actions.MemberLeave == nil && len(previous) > 0 {
+		recheckScaleInRoles(departing, pods, calls, err == nil)
+	}
 	if err == nil && actions.MemberLeave != nil && len(joined) > 0 {
 		err = intctrlutil.NewRequeueError(time.Second, fmt.Sprintf("waiting for joined replicas to leave: %v", sets.List(joined)))
 	}
@@ -232,12 +236,49 @@ func (r *componentWorkloadOps) leaveMember4ScaleIn(joined sets.Set[string], prev
 	return err
 }
 
+// Without memberLeave a role may circulate among departing members. Retry
+// a new role after the batch finishes. If a role moves to a retained Pod,
+// earlier calls cannot cover a subsequent promotion back into the batch.
+func recheckScaleInRoles(departing, pods []*corev1.Pod, calls lifecycle.Switchovers, finished bool) {
+	// A missing label alone does not prove a transfer.
+	outside, completed := sets.New[string](), sets.New[string]()
+	for _, pod := range pods {
+		if role := pod.Labels[constant.RoleLabelKey]; role != "" {
+			outside.Insert(role)
+		}
+	}
+	var activeRole string
+	for _, pod := range departing {
+		outside.Delete(pod.Labels[constant.RoleLabelKey])
+		if call := calls[pod.UID]; call != nil {
+			if len(call.Pods) > 0 {
+				activeRole = call.Role
+			} else {
+				completed.Insert(call.Role)
+			}
+		}
+	}
+	// Keep the active query intact even if its role has already moved.
+	for _, pod := range departing {
+		call := calls[pod.UID]
+		if call == nil || len(call.Pods) > 0 {
+			continue
+		}
+		if outside.Has(activeRole) || outside.Has(call.Role) || (finished && !completed.Has(pod.Labels[constant.RoleLabelKey])) {
+			delete(calls, pod.UID)
+		}
+	}
+}
+
 func (r *componentWorkloadOps) leaveMembers(departing, pods []*corev1.Pod, calls lifecycle.Switchovers) error {
 	comp := r.synthesizeComp
 	actions := comp.LifecycleActions.ComponentLifecycleActions
 	// Leave each member before switching the next one, so it cannot take over again.
 	var leaveErrors []error
 	for _, pod := range departing {
+		if call := calls[pod.UID]; actions.MemberLeave == nil && call != nil && len(call.Pods) == 0 {
+			continue
+		}
 		lfa, err := lifecycle.New(comp.Namespace, comp.ClusterName, comp.Name, actions, comp.TemplateVars, pod, pods)
 		if err != nil {
 			return err
@@ -247,6 +288,10 @@ func (r *componentWorkloadOps) leaveMembers(departing, pods []*corev1.Pod, calls
 		}
 		if actions.MemberLeave == nil {
 			continue
+		}
+		if call := calls[pod.UID]; call != nil && call.Role != pod.Labels[constant.RoleLabelKey] {
+			delete(calls, pod.UID)
+			return lifecycle.ErrActionInProgress
 		}
 		if err := r.leaveMemberForPod(pod, lfa, calls); err != nil {
 			delete(calls, pod.UID)

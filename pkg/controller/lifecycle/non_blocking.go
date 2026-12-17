@@ -131,10 +131,17 @@ func (s Switchovers) PrepareUpdate(spec *appsv1.Action, source *corev1.Pod, pods
 		return true
 	}
 	selector, _ := resolveTargetPodSelector(spec)
-	// AllReplicas retains individual retries even after Busy. Without an
-	// outstanding query the current agents determine the reload order.
-	if call := s[source.UID]; call != nil && (selector != appsv1.AllReplicas || call.querying()) {
-		return true
+	if call := s[source.UID]; call != nil {
+		// A named role retry can still need to query a demoted agent after a lost response.
+		if call.querying() || selector == appsv1.RoleSelector {
+			return true
+		}
+		// Any retries on the same agent. Its current mode determines reload order.
+		if selector == appsv1.AnyReplica && len(call.Pods) == 1 {
+			return slices.ContainsFunc(pods, func(p *corev1.Pod) bool {
+				return p.Name == call.Pods[0].Name && asyncSwitchoverAgent(p)
+			})
+		}
 	}
 	targets, _ := SelectTargetPods(pods, source, spec)
 	if selector == appsv1.AnyReplica && len(targets) > 0 {
@@ -152,26 +159,22 @@ func (c *switchoverTargets) querying() bool {
 	return slices.ContainsFunc(c.Pods, func(p ActionTargetPod) bool { return p.Query })
 }
 
-// Without memberLeave a role can move back and forth between departing
-// members. Revisit a completed source only for a role new to the batch.
-func (s Switchovers) completedRole(role string) bool {
-	for _, call := range s {
-		if call != nil && call.Name == "" && len(call.Pods) == 0 && call.Role == role {
-			return true
-		}
+// PendingUpdate waits for the accepted call before retrying a changed source role.
+func (s Switchovers) PendingUpdate(ctx context.Context, logger logr.Logger, lfa Lifecycle, pod *corev1.Pod) bool {
+	if s.Pending(ctx, nil, logger, lfa, pod) {
+		return true
 	}
-	return false
+	role := s[pod.UID].Role
+	delete(s, pod.UID)
+	return role != pod.Labels[constant.RoleLabelKey]
 }
 
 // Pending reports whether an automatic switchover must still be awaited.
 // As with a blocking switchover, a terminal failure is best effort.
 func (s Switchovers) Pending(ctx context.Context, cli client.Reader, logger logr.Logger, lfa Lifecycle, pod *corev1.Pod) bool {
-	role := pod.Labels[constant.RoleLabelKey]
 	call := s[pod.UID]
 	if call == nil {
-		call = &switchoverTargets{Role: role}
-	} else if len(call.Pods) == 0 && (call.Role == role || s.completedRole(role)) {
-		return false
+		call = &switchoverTargets{Role: pod.Labels[constant.RoleLabelKey]}
 	}
 	err := lfa.Switchover(ctx, cli, &Options{switchover: call}, "")
 	if errors.Is(err, ErrActionInProgress) {
@@ -181,10 +184,6 @@ func (s Switchovers) Pending(ctx context.Context, cli client.Reader, logger logr
 		} else {
 			delete(s, pod.UID)
 		}
-		return true
-	}
-	if call.Role != role && !s.completedRole(role) {
-		delete(s, pod.UID)
 		return true
 	}
 	s[pod.UID] = &switchoverTargets{Role: call.Role}
@@ -274,8 +273,8 @@ func (a *kbagent) automaticSwitchover(ctx context.Context, cli client.Reader, ca
 			}
 		}
 		if pending {
-			if err == nil && !p.Query && selector != appsv1.AllReplicas {
-				// Busy and ResultNotFound allow a fresh target selection.
+			if err == nil && !p.Query && selector == appsv1.RoleSelector {
+				// Busy and ResultNotFound allow reselecting the current role holder.
 				p.Name = ""
 			}
 			remaining = append(remaining, p)

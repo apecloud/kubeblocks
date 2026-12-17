@@ -1984,11 +1984,14 @@ func reconcileScaleIn(t *testing.T, cli client.Client, synth *component.Synthesi
 
 func TestScaleInWithChangingMembers(t *testing.T) {
 	for _, tc := range []struct {
-		name              string
-		missing, transfer bool
+		name                                 string
+		missing, transfer, external, delayed bool
 	}{
 		{name: "promotion without memberLeave"},
 		{name: "transfer between departing members", transfer: true},
+		{name: "transfer with delayed role labels", transfer: true, delayed: true},
+		{name: "promotion after transfer to retained member", external: true},
+		{name: "promotion while transfer to retained member is pending", external: true, delayed: true},
 		{name: "blocking with missing member", missing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1996,6 +1999,9 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 			ctx := context.Background()
 			comp, synth, scheme := componentConfigFixture(t)
 			synth.Replicas = 3
+			if tc.external {
+				synth.Replicas = 4
+			}
 			synth.LifecycleActions.Switchover = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: !missing}
 			if missing {
 				synth.LifecycleActions.MemberLeave = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"leave"}}}
@@ -2016,7 +2022,10 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 			primary := comp.Name + "-0"
 			if tc.transfer {
 				primary = comp.Name + "-1"
+			} else if tc.external {
+				primary = comp.Name + "-2"
 			}
+			observed := primary
 			for _, name := range names {
 				if missing && name == comp.Name+"-2" {
 					continue
@@ -2037,13 +2046,17 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 			var first string
 			var leaves, executes int
 			completed := map[string]bool{}
-			switched := false
+			switched := map[string]bool{}
 			agent.EXPECT().Action(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(func(_ context.Context, req kbagentproto.ActionRequest) (kbagentproto.ActionResponse, error) {
 				name := req.Parameters["KB_SWITCHOVER_CURRENT_NAME"]
 				switch {
 				case req.Action == "memberLeave":
 					leaves++
 				case req.Query:
+					if tc.external && tc.delayed && name == comp.Name+"-2" && req.Parameters["KB_SWITCHOVER_ROLE"] == "primary" && primary == comp.Name+"-0" {
+						primary = comp.Name + "-1"
+						return kbagentproto.ActionResponse{Error: kbagentproto.Error2Type(kbagentproto.ErrInProgress)}, nil
+					}
 					completed[name] = true
 				default:
 					if executes == 0 {
@@ -2054,13 +2067,20 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 						if name != primary {
 							t.Fatalf("unexpected primary %s, want %s", name, primary)
 						}
-						switched = true
+						switched[name] = true
+						if tc.external {
+							primary = comp.Name + "-0"
+						}
 						if tc.transfer {
 							primary = comp.Name + "-1"
 							if name == primary {
 								primary = comp.Name + "-2"
 							}
 						}
+					}
+					if tc.external && !tc.delayed && name == comp.Name+"-3" {
+						// The former secondary takes over after leadership left the batch.
+						primary = comp.Name + "-1"
 					}
 					if !missing {
 						delete(completed, name)
@@ -2069,7 +2089,7 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 				}
 				return kbagentproto.ActionResponse{}, nil
 			})
-			for range 8 {
+			for range 12 {
 				reconcileScaleIn(t, cli, synth, def, its)
 				if err := cli.Get(ctx, client.ObjectKeyFromObject(comp), its); err != nil {
 					t.Fatal(err)
@@ -2081,15 +2101,19 @@ func TestScaleInWithChangingMembers(t *testing.T) {
 					return
 				}
 				if *its.Spec.Replicas == 1 {
-					if !completed[comp.Name+"-1"] || !completed[comp.Name+"-2"] {
-						t.Fatalf("scaled in before both switchovers finished: %v", completed)
+					if len(completed) != len(names)-1 {
+						t.Fatalf("scaled in before all switchovers finished: %v", completed)
 					}
-					if !switched {
+					if len(switched) == 0 || (tc.external && !switched[comp.Name+"-1"]) {
 						t.Fatal("removed a newly promoted member without switching it")
 					}
 					return
 				}
-				if !tc.transfer && executes == 2 {
+				if tc.transfer && tc.delayed && observed != primary {
+					observed = primary
+					continue
+				}
+				if !tc.external && !tc.transfer && executes == 2 {
 					primary = first
 				}
 				for _, name := range names {

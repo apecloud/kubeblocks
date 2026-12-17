@@ -242,11 +242,7 @@ func (r *updateReconciler) switchover(tree *kubebuilderx.ObjectTree, inst *workl
 		return false, err
 	}
 
-	if calls.Pending(tree.Context, nil, tree.Logger, lfa, pod) {
-		return true, nil
-	}
-	delete(calls, pod.UID)
-	return false, nil
+	return calls.PendingUpdate(tree.Context, tree.Logger, lfa, pod), nil
 }
 
 func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, inst *workloads.Instance, pod, desiredPod *corev1.Pod) (bool, error) {

@@ -1283,6 +1283,58 @@ func TestDirectNonBlockingSwitchover(t *testing.T) {
 	}
 }
 
+func TestAnyReplicaRetryAfterLostSwitchoverResponse(t *testing.T) {
+	its, tree, pods, member := newDirectConfigFixture(t, "named")
+	source := pods[member]
+	source.UID = "source"
+	source.Labels[constant.RoleLabelKey] = "primary"
+	pods["demo-0"].Labels[constant.RoleLabelKey] = "secondary"
+	action := &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"switch"}}, TargetPodSelector: kbappsv1.AnyReplica, NonBlocking: true}
+	its.Spec.LifecycleActions.Switchover = action
+	mutateDirectTemplate(t, its, tree, func(tpl *workloads.InstanceTemplate) {
+		tpl.Configs[0].Volume.ConfigMapName = "replacement"
+	})
+	its.Generation++
+	runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
+	agent := kbacli.NewMockClient(gomock.NewController(t))
+	kbacli.SetMockClient(agent, nil)
+	t.Cleanup(kbacli.UnsetMockClient)
+	gomock.InOrder(
+		agent.EXPECT().Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{}, errors.New("lost response")),
+		agent.EXPECT().Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{Error: proto.Error2Type(proto.ErrBusy)}, nil),
+	)
+	var target string
+	for range 2 {
+		result, err := NewUpdateReconciler().Reconcile(tree)
+		if err != nil || result.RetryAfter <= 0 {
+			t.Fatalf("expected retry: %v, %v", result, err)
+		}
+		calls, err := lifecycle.LoadSwitchovers(its)
+		call := calls[source.UID]
+		if err != nil || call == nil || len(call.Pods) != 1 || call.Pods[0].Name == "" {
+			t.Fatalf("lost switchover target: %v, %v", call, err)
+		}
+		if target != "" && target != call.Pods[0].Name {
+			t.Fatalf("retry moved from %s to %s", target, call.Pods[0].Name)
+		}
+		if target == "" {
+			target = call.Pods[0].Name
+			// The retry uses a different fingerprint while the old Execute is still running.
+			source.Labels[constant.RoleLabelKey] = "secondary"
+			pods["demo-0"].Labels[constant.RoleLabelKey] = "primary"
+		}
+	}
+	// A saved target alone does not force async ordering on a blocking replacement.
+	calls, err := lifecycle.LoadSwitchovers(its)
+	if err != nil {
+		t.Fatal(err)
+	}
+	action.NonBlocking = false
+	if calls.PrepareUpdate(action, source, []*corev1.Pod{source, pods["demo-0"]}) {
+		t.Fatal("blocking agent must reload first")
+	}
+}
+
 func TestCancelledSwitchoverOutsideRollingWindow(t *testing.T) {
 	its, tree, pods, member := newDirectConfigFixture(t, "named")
 	pods[member].UID = "source"

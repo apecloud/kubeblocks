@@ -20,6 +20,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package backup
 
 import (
+	"context"
 	"fmt"
 	"maps"
 
@@ -41,25 +42,39 @@ import (
 type ArchiveTarget struct {
 	Current  *corev1.Pod
 	Stopping bool
+	Failed   bool
 }
 
-// HasFailedArchiveAction checks only the current target's actions. Any selects
-// one Pod (index zero), and a pre-backup failure can precede worker creation.
-func (r *Request) HasFailedArchiveAction() bool {
-	for _, act := range r.Status.Actions {
-		if act.Phase != dpv1alpha1.ActionPhaseFailed {
+// HasArchiveTargetPVC restricts target Pod notifications to continuous workers
+// that actually use data claims. The repository PVC alone is not a target claim.
+func HasArchiveTargetPVC(ctx context.Context, cli client.Client, backup *dpv1alpha1.Backup) (bool, error) {
+	method := backup.Status.BackupMethod
+	if method == nil || method.TargetVolumes == nil {
+		return false, nil
+	}
+	targets := backup.Status.Targets
+	if backup.Status.Target != nil {
+		targets = []dpv1alpha1.BackupStatusTarget{*backup.Status.Target}
+	}
+	for i := range targets {
+		target := &targets[i]
+		if target.PodSelector == nil || target.PodSelector.Strategy != dpv1alpha1.PodSelectionStrategyAny {
 			continue
 		}
-		if act.Name == r.backupDataActionName(0) {
-			return true
+		sts := &appsv1.StatefulSet{}
+		key := client.ObjectKey{Namespace: backup.Namespace, Name: GenerateBackupStatefulSetName(backup, target.Name, BackupDataJobNamePrefix)}
+		exists, err := intctrlutil.CheckResourceExists(ctx, cli, key, sts)
+		if err != nil {
+			return false, err
 		}
-		for i := range r.ActionSet.Spec.Backup.PreBackup {
-			if act.Name == r.preBackupActionName(i, 0) {
-				return true
-			}
+		if !exists || !metav1.IsControlledBy(sts, backup) {
+			continue
+		}
+		if len(targetClaims(&corev1.Pod{Spec: sts.Spec.Template.Spec}, method.TargetVolumes)) > 0 {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // ReconcileArchiveTarget releases stale data volumes before a replacement
@@ -102,17 +117,31 @@ func (r *Request) ReconcileArchiveTarget(target *dpv1alpha1.BackupTarget) (*Arch
 	}
 	if sts.Spec.Replicas != nil && *sts.Spec.Replicas == 0 {
 		archive.Stopping = exists || sts.Status.Replicas > 0
-		return archive, nil
+	} else {
+		current, err := r.archiveTargetPod(worker, target.PodSelector, claims)
+		if err != nil {
+			return nil, err
+		}
+		if current != nil && exists {
+			archive.Current = current
+		} else if current == nil || !intctrlutil.IsPodReady(current) {
+			archive.Stopping = true
+			if err := stopBackupStatefulSet(r.Ctx, r.Client, sts); err != nil {
+				return nil, err
+			}
+		}
 	}
-	current, err := r.archiveTargetPod(worker, target.PodSelector, claims)
-	if err != nil {
-		return nil, err
-	}
-	if current != nil && exists {
-		archive.Current = current
-	} else if current == nil || !intctrlutil.IsPodReady(current) {
-		archive.Stopping = true
-		return archive, stopBackupStatefulSet(r.Ctx, r.Client, sts)
+	// A running sibling must not mask the last failure of a worker that
+	// cannot execute again until its old Pod has exited.
+	if archive.Stopping {
+		for _, act := range r.Status.Actions {
+			ref := act.ObjectRef
+			if act.ActionType == dpv1alpha1.ActionTypeStatefulSet && act.Phase == dpv1alpha1.ActionPhaseFailed &&
+				ref != nil && ref.Name == sts.Name && (ref.UID == "" || ref.UID == sts.UID) {
+				archive.Failed = true
+				break
+			}
+		}
 	}
 	return archive, nil
 }

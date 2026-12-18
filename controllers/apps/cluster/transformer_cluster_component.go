@@ -953,7 +953,9 @@ func (h *clusterShardingHandler) updateComps(transCtx *clusterTransformContext, 
 		if original == nil {
 			original = running
 		} else if obj == nil && shardingActionStateChanged(original, running) {
-			// A blocking add can clear its marker in place without any topology change.
+			// The merge compares against running after the action. If a blocking
+			// shardAdd only cleared its marker, the merge sees no other change
+			// and we still need to write the removal.
 			obj = running.DeepCopy()
 		}
 		if obj != nil {
@@ -1386,11 +1388,13 @@ func (h *clusterShardingHandler) updateActionStatus(transCtx *clusterTransformCo
 	transCtx.Cluster.Status.Shardings[shardingName] = shardingStatus
 }
 
-// handleShardAddNRemove owns action prerequisites and their persisted state.
-// Return the blocked names and the pre-action snapshots needed for ordinary updates.
+// handleShardAddNRemove persists only action progress for shards whose topology
+// changes are blocked. Other shards carry that progress in their ordinary update.
 func (h *clusterShardingHandler) handleShardAddNRemove(transCtx *clusterTransformContext, dag *graph.DAG,
 	shardingName string, runningCompsMap, protoCompsMap map[string]*appsv1.Component,
 	toCreate, toDelete, toUpdate sets.Set[string]) (sets.Set[string], map[string]*appsv1.Component, error) {
+	// Actions mutate annotations in place. Save the observed state before we
+	// know which shards will be blocked so both write paths can detect changes.
 	originals := make(map[string]*appsv1.Component)
 	for name, comp := range runningCompsMap {
 		if hasPendingNonBlockingAction(comp) || comp.Annotations[shardingAddShardKey] != "" || toDelete.Has(name) {
@@ -1411,9 +1415,8 @@ func (h *clusterShardingHandler) handleShardAddNRemove(transCtx *clusterTransfor
 
 	blocked, err := h.handleShardActions(transCtx, shardingName, runningCompsMap, toCreate, toDelete, toUpdate)
 
-	// Preserve completed adds when a subsequent remove failure keeps the shard alive.
-	// The same path persists non-blocking action progress for blocked Components.
-	// Unblocked Components use the ordinary update/delete path.
+	// For example, if a remove fails after a successful add, persist the
+	// cleared add marker so that retrying the remove does not repeat the add.
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	for name, original := range originals {
 		current := runningCompsMap[name]

@@ -103,6 +103,16 @@ var _ = Describe("ComponentDefinition Controller", func() {
 		})
 	})
 
+	It("accepts BestEffortParallel for component updates", func() {
+		obj := testapps.NewComponentDefinitionFactory(componentDefName).
+			SetRuntime(nil).
+			SetUpdateStrategy(ptr.To(kbappsv1.BestEffortParallelStrategy)).
+			Create(&testCtx).GetObject()
+
+		Expect(obj.Spec.UpdateStrategy).Should(HaveValue(Equal(kbappsv1.BestEffortParallelStrategy)))
+		checkObjectStatus(obj, kbappsv1.AvailablePhase)
+	})
+
 	Context("non-blocking actions", func() {
 		It("rejects non-blocking mode from every ComponentDefinition action entry", func() {
 			testCases := []struct {

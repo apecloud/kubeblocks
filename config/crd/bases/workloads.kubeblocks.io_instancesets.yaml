@@ -5860,14 +5860,14 @@ spec:
                     participatesInQuorum:
                       default: false
                       description: |-
-                        ParticipatesInQuorum indicates whether `BestEffortParallel` treats instances
-                        with this role as quorum members during rolling updates.
+                        ParticipatesInQuorum indicates whether instances with this role
+                        count toward the quorum required to maintain component availability.
+
                         Quorum members can include voting members in consensus-based systems
                         or primary and standby instances in replication-based systems.
 
-                        Assign higher `updatePriority` values to roles that participate in quorum
-                        than to roles that do not. If no role participates in quorum,
-                        `BestEffortParallel` may update instances with different priorities together.
+                        Roles that participate in quorum should have higher `updatePriority`
+                        values than roles that do not.
 
                         The default value is false.
 

@@ -10736,13 +10736,12 @@ bool
 </td>
 <td>
 <em>(Optional)</em>
-<p>ParticipatesInQuorum indicates whether <code>BestEffortParallel</code> treats instances
-with this role as quorum members during rolling updates.
-Quorum members can include voting members in consensus-based systems
+<p>ParticipatesInQuorum indicates whether instances with this role
+count toward the quorum required to maintain component availability.</p>
+<p>Quorum members can include voting members in consensus-based systems
 or primary and standby instances in replication-based systems.</p>
-<p>Assign higher <code>updatePriority</code> values to roles that participate in quorum
-than to roles that do not. If no role participates in quorum,
-<code>BestEffortParallel</code> may update instances with different priorities together.</p>
+<p>Roles that participate in quorum should have higher <code>updatePriority</code>
+values than roles that do not.</p>
 <p>The default value is false.</p>
 <p>This field is immutable once set.</p>
 </td>

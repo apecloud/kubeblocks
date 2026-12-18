@@ -10730,14 +10730,10 @@ int
 </td>
 <td>
 <em>(Optional)</em>
-<p>UpdatePriority determines the order in which pods with different roles are updated.
-Pods are sorted by this priority (higher numbers = higher priority) and updated accordingly.
-Roles with the highest priority will be updated last.
-The default priority is 0.</p>
-<p>For example:
-- Leader role may have priority 2 (updated last)
-- Follower role may have priority 1 (updated before leader)
-- Learner role may have priority 0 (updated first)</p>
+<p>UpdatePriority specifies the relative update order of instances with this role.
+Lower values come first. The update strategy determines whether instances
+with different priorities can update together.
+The default value is 0.</p>
 <p>This field is immutable once set.</p>
 </td>
 </tr>
@@ -10750,16 +10746,10 @@ bool
 </td>
 <td>
 <em>(Optional)</em>
-<p>ParticipatesInQuorum indicates if pods with this role are counted when determining quorum.
-This affects update strategies that need to maintain quorum for availability. Roles participate
-in quorum should have higher update priority than roles do not participate in quorum.
+<p>ParticipatesInQuorum indicates whether instances with this role count toward quorum.
+Roles that participate in quorum should have higher <code>updatePriority</code> values
+than roles that do not.
 The default value is false.</p>
-<p>For example, in a 5-pod component where:
-- 2 learner pods (participatesInQuorum=false)
-- 2 follower pods (participatesInQuorum=true)
-- 1 leader pod (participatesInQuorum=true)
-The quorum size would be 3 (based on the 3 participating pods), allowing parallel updates
-of 2 learners and 1 follower while maintaining quorum.</p>
 <p>This field is immutable once set.</p>
 </td>
 </tr>

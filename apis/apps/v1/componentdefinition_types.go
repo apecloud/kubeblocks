@@ -450,7 +450,7 @@ type ComponentDefinitionSpec struct {
 	//
 	// This field is immutable and defaults to 'Serial'.
 	//
-	// +kubebuilder:validation:Enum={Serial,BestEffortParallel,Parallel}
+	// +kubebuilder:validation:Enum={Serial,Parallel,BestEffortParallel}
 	// +kubebuilder:default=Serial
 	// +optional
 	UpdateStrategy *UpdateStrategy `json:"updateStrategy,omitempty"`

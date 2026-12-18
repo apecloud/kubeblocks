@@ -927,16 +927,27 @@ func (h *clusterShardingHandler) updateShards(transCtx *clusterTransformContext,
 	blocked, err := h.handleShardAddNRemove(transCtx, dag, name, runningComps, protoComps, toCreate, toDelete, toUpdate)
 
 	h.deleteComps(transCtx, dag, runningComps, toDelete.Difference(blocked))
-	if h.serialUpdate(transCtx, name) {
-		if err == nil && len(toCreate) == 0 && len(toDelete) == 0 && len(blocked) == 0 {
-			h.updateSerially(transCtx, dag, runningComps, protoComps)
-		}
-	} else {
-		h.updateComps(transCtx, dag, runningComps, protoComps, toUpdate.Difference(blocked))
-	}
+	h.updateComps(transCtx, dag, name, runningComps, protoComps, toUpdate.Difference(blocked))
 	h.createComps(transCtx, dag, protoComps, toCreate.Difference(blocked))
 
 	return err
+}
+
+func (h *clusterShardingHandler) createComps(transCtx *clusterTransformContext, dag *graph.DAG,
+	protoComps map[string]*appsv1.Component, createSet sets.Set[string]) {
+	graphCli, _ := transCtx.Client.(model.GraphClient)
+	for name := range createSet {
+		graphCli.Create(dag, protoComps[name])
+	}
+}
+
+// deleteComps deletes the subcomponents of the sharding when the shards count is updated.
+func (h *clusterShardingHandler) deleteComps(transCtx *clusterTransformContext, dag *graph.DAG,
+	runningComps map[string]*appsv1.Component, deleteSet sets.Set[string]) {
+	graphCli, _ := transCtx.Client.(model.GraphClient)
+	for name := range deleteSet {
+		h.deleteComp(transCtx, graphCli, dag, runningComps[name], ptr.To(true))
+	}
 }
 
 func (h *clusterShardingHandler) serialUpdate(transCtx *clusterTransformContext, name string) bool {
@@ -962,10 +973,11 @@ func shardUpdateComplete(comp *appsv1.Component) bool {
 
 // A shard can already have the desired spec while its workload is still rolling.
 // Only that shard may receive a newer target until its update completes.
-func serialUpdateCandidates(running map[string]*appsv1.Component) sets.Set[string] {
+func serialUpdateCandidates(running map[string]*appsv1.Component, updateSet sets.Set[string]) sets.Set[string] {
 	creating, updating := sets.New[string](), sets.New[string]()
-	for key, comp := range running {
-		if !comp.DeletionTimestamp.IsZero() || hasPendingNonBlockingAction(comp) {
+	for key := range updateSet {
+		comp := running[key]
+		if !comp.DeletionTimestamp.IsZero() {
 			return nil
 		}
 		if shardUpdateComplete(comp) {
@@ -988,58 +1000,35 @@ func serialUpdateCandidates(running map[string]*appsv1.Component) sets.Set[strin
 	case len(creating) > 0:
 		return creating
 	default:
-		return sets.KeySet(running)
+		return updateSet
 	}
 }
 
-func (h *clusterShardingHandler) updateSerially(transCtx *clusterTransformContext, dag *graph.DAG,
-	running, desired map[string]*appsv1.Component) {
-	candidates := serialUpdateCandidates(running)
-	graphCli := transCtx.Client.(model.GraphClient)
+func (h *clusterShardingHandler) updateComps(transCtx *clusterTransformContext, dag *graph.DAG, shardingName string,
+	runningComps, protoComps map[string]*appsv1.Component, updateSet sets.Set[string]) {
+	graphCli, _ := transCtx.Client.(model.GraphClient)
+	serial := h.serialUpdate(transCtx, shardingName)
+	var candidates sets.Set[string]
+	if serial {
+		candidates = serialUpdateCandidates(runningComps, updateSet)
+	}
+
 	var next *appsv1.Component
-	for _, key := range sets.List(sets.KeySet(running)) {
-		comp := running[key]
-		obj := copyAndMergeShardComponent(comp, desired[key])
+	for name := range updateSet {
+		running := runningComps[name]
+		obj := copyAndMergeShardComponent(running, protoComps[name])
 		if obj == nil {
 			continue
 		}
-		// A Cluster generation change alone does not roll a workload.
-		if equality.Semantic.DeepEqual(comp.Spec, obj.Spec) {
-			graphCli.Update(dag, comp, obj)
-		} else if next == nil && candidates.Has(key) {
+		// Metadata-only changes can proceed alongside a serial spec update.
+		if !serial || equality.Semantic.DeepEqual(running.Spec, obj.Spec) {
+			graphCli.Update(dag, running, obj)
+		} else if candidates.Has(name) && (next == nil || name < next.Name) {
 			next = obj
 		}
 	}
 	if next != nil {
-		graphCli.Update(dag, running[next.Name], next)
-	}
-}
-
-func (h *clusterShardingHandler) createComps(transCtx *clusterTransformContext, dag *graph.DAG,
-	protoComps map[string]*appsv1.Component, createSet sets.Set[string]) {
-	graphCli, _ := transCtx.Client.(model.GraphClient)
-	for name := range createSet {
-		graphCli.Create(dag, protoComps[name])
-	}
-}
-
-// deleteComps deletes the subcomponents of the sharding when the shards count is updated.
-func (h *clusterShardingHandler) deleteComps(transCtx *clusterTransformContext, dag *graph.DAG,
-	runningComps map[string]*appsv1.Component, deleteSet sets.Set[string]) {
-	graphCli, _ := transCtx.Client.(model.GraphClient)
-	for name := range deleteSet {
-		h.deleteComp(transCtx, graphCli, dag, runningComps[name], ptr.To(true))
-	}
-}
-
-func (h *clusterShardingHandler) updateComps(transCtx *clusterTransformContext, dag *graph.DAG,
-	runningComps map[string]*appsv1.Component, protoComps map[string]*appsv1.Component, updateSet sets.Set[string]) {
-	graphCli, _ := transCtx.Client.(model.GraphClient)
-	for name := range updateSet {
-		running, proto := runningComps[name], protoComps[name]
-		if obj := copyAndMergeShardComponent(running, proto); obj != nil {
-			graphCli.Update(dag, running, obj)
-		}
+		graphCli.Update(dag, runningComps[next.Name], next)
 	}
 }
 
@@ -1494,14 +1483,11 @@ func (h *clusterShardingHandler) handleShardAddNRemove(transCtx *clusterTransfor
 
 	// Preserve completed adds when a subsequent remove failure keeps the shard alive.
 	// The same path persists non-blocking action progress for blocked Components.
-	// Serial updates can defer an otherwise unblocked shard. Persist its
-	// completed action separately before scheduling any workload change.
-	serial := h.serialUpdate(transCtx, shardingName)
+	// Unblocked Components use the ordinary update/delete path.
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	for name, original := range originals {
 		current := runningCompsMap[name]
-		if (blocked.Has(name) || (serial && toUpdate.Has(name))) && shardingActionStateChanged(original, current) {
-			blocked.Insert(name)
+		if blocked.Has(name) && shardingActionStateChanged(original, current) {
 			graphCli.Update(dag, original, current.DeepCopy(), &model.ReplaceIfExistingOption{})
 		}
 	}

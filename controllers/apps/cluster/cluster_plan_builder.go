@@ -45,7 +45,8 @@ import (
 // clusterTransformContext a graph.TransformContext implementation for Cluster reconciliation
 type clusterTransformContext struct {
 	context.Context
-	Client client.Reader
+	Client    client.Reader
+	apiReader client.Reader
 	record.EventRecorder
 	logr.Logger
 
@@ -233,7 +234,7 @@ func (p *clusterPlan) handlePlanExecutionError(err error) error {
 // Do the real works
 
 // newClusterPlanBuilder returns a clusterPlanBuilder powered PlanBuilder
-func newClusterPlanBuilder(ctx intctrlutil.RequestCtx, cli client.Client) graph.PlanBuilder {
+func newClusterPlanBuilder(ctx intctrlutil.RequestCtx, cli client.Client) *clusterPlanBuilder {
 	return &clusterPlanBuilder{
 		req: ctx.Req,
 		cli: cli,

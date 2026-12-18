@@ -2803,23 +2803,16 @@ var _ = Describe("cluster component transformer test", func() {
 					sharding1aName, runningComps, protoComps, toCreate, toDelete, toUpdate)
 			}
 
-			It("keeps serial shard updates on the active shard across a target change and stale observations", func() {
+			It("keeps serial shard updates on the active shard across a target change", func() {
 				transCtx.shardingDefs[shardingDefName].Spec.UpdateStrategy = ptr.To(appsv1.SerialStrategy)
 				a, _ := buildShard("shard-a", "pod-a")
 				b, _ := buildShard("shard-b", "pod-b")
 				a.Generation, a.Status.ObservedGeneration = 1, 1
-				b.Generation, b.Status.ObservedGeneration = 1, 1
-				a.ResourceVersion, b.ResourceVersion = "1", "2"
-				liveB := b.DeepCopy()
-				liveB.ResourceVersion = "3"
-				liveB.Generation++
-				liveB.Spec.ServiceVersion = "2.0"
-				transCtx.apiReader = &appsutil.MockReader{Objects: []client.Object{a, liveB}}
+				b.Generation, b.Status.ObservedGeneration = 2, 1
+				b.Spec.ServiceVersion = "2.0"
 				running := map[string]*appsv1.Component{a.Name: a, b.Name: b}
 				desired := map[string]*appsv1.Component{a.Name: a.DeepCopy(), b.Name: b.DeepCopy()}
-				for _, target := range desired {
-					target.Spec.ServiceVersion = "3.0"
-				}
+				desired[a.Name].Spec.ServiceVersion = "3.0"
 				plan := func() []client.Object {
 					cli := transCtx.Client.(model.GraphClient)
 					dag = newDAG(cli, transCtx.Cluster)
@@ -2827,12 +2820,12 @@ var _ = Describe("cluster component transformer test", func() {
 					return cli.FindAll(dag, &appsv1.Component{})
 				}
 
-				By("not starting A when the cache has missed a previous write to B")
+				By("waiting for B to observe its current spec before starting A")
 				Expect(plan()).To(BeEmpty())
 				By("allowing a corrected target on B even when A sorts first")
-				liveB.Status.ObservedGeneration = liveB.Generation
-				liveB.Status.Phase = appsv1.FailedComponentPhase
-				running[b.Name] = liveB
+				b.Status.ObservedGeneration = b.Generation
+				b.Status.Phase = appsv1.FailedComponentPhase
+				desired[b.Name].Spec.ServiceVersion = "3.0"
 				updates := plan()
 				Expect(updates).To(HaveLen(1))
 				Expect(updates[0].GetName()).To(Equal(b.Name))

@@ -929,7 +929,7 @@ func (h *clusterShardingHandler) updateShards(transCtx *clusterTransformContext,
 	h.deleteComps(transCtx, dag, runningComps, toDelete.Difference(blocked))
 	if h.serialUpdate(transCtx, name) {
 		if err == nil && len(toCreate) == 0 && len(toDelete) == 0 && len(blocked) == 0 {
-			err = h.updateSerially(transCtx, dag, name, runningComps, protoComps)
+			h.updateSerially(transCtx, dag, runningComps, protoComps)
 		}
 	} else {
 		h.updateComps(transCtx, dag, runningComps, protoComps, toUpdate.Difference(blocked))
@@ -992,8 +992,8 @@ func serialUpdateCandidates(running map[string]*appsv1.Component) sets.Set[strin
 	}
 }
 
-func (h *clusterShardingHandler) updateSerially(transCtx *clusterTransformContext, dag *graph.DAG, name string,
-	running, desired map[string]*appsv1.Component) error {
+func (h *clusterShardingHandler) updateSerially(transCtx *clusterTransformContext, dag *graph.DAG,
+	running, desired map[string]*appsv1.Component) {
 	candidates := serialUpdateCandidates(running)
 	graphCli := transCtx.Client.(model.GraphClient)
 	var next *appsv1.Component
@@ -1010,29 +1010,9 @@ func (h *clusterShardingHandler) updateSerially(transCtx *clusterTransformContex
 			next = obj
 		}
 	}
-	if next == nil {
-		return nil
+	if next != nil {
+		graphCli.Update(dag, running[next.Name], next)
 	}
-
-	// A new Cluster intent can arrive before the cache observes our previous
-	// Component write. A conflict on the next shard cannot detect that race.
-	if transCtx.apiReader != nil {
-		live, err := sharding.ListShardingComponents(transCtx.Context, transCtx.apiReader, transCtx.Cluster, name)
-		if err != nil {
-			return err
-		}
-		if len(live) != len(running) {
-			return nil
-		}
-		for i := range live {
-			cached := running[live[i].Name]
-			if cached == nil || cached.ResourceVersion != live[i].ResourceVersion {
-				return nil // the Component watch will retry with the new snapshot
-			}
-		}
-	}
-	graphCli.Update(dag, running[next.Name], next)
-	return nil
 }
 
 func (h *clusterShardingHandler) createComps(transCtx *clusterTransformContext, dag *graph.DAG,

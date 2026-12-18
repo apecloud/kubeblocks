@@ -2437,6 +2437,33 @@ var _ = Describe("cluster component transformer test", func() {
 				}
 			})
 
+			It("persists a completed shard add before a serial template update", func() {
+				transCtx.shardingDefs[shardingDefName].Spec.UpdateStrategy = ptr.To(appsv1.SerialStrategy)
+				shard, pod := mockShardCompWithPod(appsv1.RunningComponentPhase, map[string]string{
+					constant.KBAppClusterUIDKey: "test-uid",
+					shardingAddShardKey:         "pending",
+				})
+				transCtx.Cluster.Generation = 2
+				shard.Annotations[constant.KubeBlocksGenerationKey] = "2"
+				shard.Generation, shard.Status.ObservedGeneration = 2, 2
+				cli := model.NewGraphClient(&appsutil.MockReader{Objects: []client.Object{shard, pod}})
+				transCtx.Client = cli
+				upToDate, err := checkAllCompsUpToDate(transCtx, transCtx.Cluster)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(upToDate).To(BeFalse())
+
+				transCtx.Cluster.Generation++
+				transCtx.shardingCompsWithTpl[sharding1aName][""][0].Replicas = shard.Spec.Replicas + 1
+				mockKBAgent(shardingAddShardAction)
+
+				Expect(transformer.Transform(transCtx, dag)).To(Succeed())
+				Expect(actionDone).To(BeTrue())
+				updates := cli.FindAll(dag, &appsv1.Component{})
+				Expect(updates).To(HaveLen(1))
+				Expect(updates[0].GetAnnotations()).NotTo(HaveKey(shardingAddShardKey))
+				Expect(updates[0].(*appsv1.Component).Spec.Replicas).To(Equal(shard.Spec.Replicas))
+			})
+
 			It("succeed", func() {
 				shardComp, pod := mockShardCompWithPod(appsv1.RunningComponentPhase, map[string]string{
 					constant.KBAppClusterUIDKey: "test-uid",
@@ -2461,6 +2488,32 @@ var _ = Describe("cluster component transformer test", func() {
 
 				By("check the shard-add action is done")
 				Expect(actionDone).Should(BeTrue())
+			})
+
+			It("allows only the pending shard to receive a correction when a serial shard add fails", func() {
+				transCtx.shardingDefs[shardingDefName].Spec.UpdateStrategy = ptr.To(appsv1.SerialStrategy)
+				shard, pod := mockShardCompWithPod(appsv1.RunningComponentPhase, map[string]string{
+					constant.KBAppClusterUIDKey: "test-uid",
+					shardingAddShardKey:         "pending",
+				})
+				spec := transCtx.shardingCompsWithTpl[sharding1aName][""][0]
+				spec.Replicas = shard.Spec.Replicas + 1
+				other := spec.DeepCopy()
+				other.Name = "aaa"
+				transCtx.shardingCompsWithTpl[sharding1aName][""] = []*appsv1.ClusterComponentSpec{other, spec}
+				existing := shard.DeepCopy()
+				existing.Name = component.FullName(transCtx.Cluster.Name, other.Name)
+				delete(existing.Annotations, shardingAddShardKey)
+				cli := model.NewGraphClient(&appsutil.MockReader{Objects: []client.Object{existing, shard, pod}})
+				transCtx.Client = cli
+				mockKBAgentWithError(shardingAddShardAction)
+
+				Expect(transformer.Transform(transCtx, dag)).To(HaveOccurred())
+				updates := cli.FindAll(dag, &appsv1.Component{})
+				Expect(updates).To(HaveLen(1))
+				Expect(updates[0].GetName()).To(Equal(shard.Name))
+				Expect(updates[0].GetAnnotations()).To(HaveKeyWithValue(shardingAddShardKey, "pending"))
+				Expect(updates[0].(*appsv1.Component).Spec.Replicas).To(Equal(spec.Replicas))
 			})
 
 			It("error", func() {

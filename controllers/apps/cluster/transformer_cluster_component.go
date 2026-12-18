@@ -914,11 +914,17 @@ func (h *clusterShardingHandler) update(transCtx *clusterTransformContext, dag *
 		return err
 	}
 
+	pendingAdds := make(map[string]*appsv1.Component)
+	for name := range toUpdate {
+		if comp := runningCompsMap[name]; comp.Annotations[shardingAddShardKey] != "" {
+			pendingAdds[name] = comp.DeepCopy()
+		}
+	}
 	errorSkip, err3 := h.handleShardAddNRemove(transCtx, name, runningCompsMap, protoCompsMap, toCreate, toDelete, toUpdate)
 
 	// TODO: update strategy
 	h.deleteComps(transCtx, dag, runningCompsMap, toDelete.Difference(errorSkip))
-	h.updateComps(transCtx, dag, runningCompsMap, protoCompsMap, toUpdate.Difference(errorSkip))
+	h.updateComps(transCtx, dag, runningCompsMap, protoCompsMap, pendingAdds, toUpdate.Difference(errorSkip))
 	h.createComps(transCtx, dag, protoCompsMap, toCreate)
 
 	return err3
@@ -942,12 +948,19 @@ func (h *clusterShardingHandler) deleteComps(transCtx *clusterTransformContext, 
 }
 
 func (h *clusterShardingHandler) updateComps(transCtx *clusterTransformContext, dag *graph.DAG,
-	runningComps map[string]*appsv1.Component, protoComps map[string]*appsv1.Component, updateSet sets.Set[string]) {
+	runningComps, protoComps, pendingAdds map[string]*appsv1.Component, updateSet sets.Set[string]) {
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	for name := range updateSet {
-		running, proto := runningComps[name], protoComps[name]
-		if obj := copyAndMergeComponent(running, proto); obj != nil {
-			graphCli.Update(dag, running, obj)
+		running, original := runningComps[name], pendingAdds[name]
+		obj := copyAndMergeComponent(running, protoComps[name])
+		if original == nil {
+			original = running
+		} else if obj == nil && running.Annotations[shardingAddShardKey] == "" {
+			// A blocking add can clear its marker in place without any topology change.
+			obj = running.DeepCopy()
+		}
+		if obj != nil {
+			graphCli.Update(dag, original, obj)
 		}
 	}
 }

@@ -947,15 +947,15 @@ func (h *clusterShardingHandler) updateComps(transCtx *clusterTransformContext, 
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	for name := range updateSet {
 		running, proto := runningComps[name], protoComps[name]
-		next := copyAndMergeComponent(running, proto)
+		obj := copyAndMergeComponent(running, proto)
 		if completedAdds.Has(name) {
-			if next == nil {
-				next = running.DeepCopy()
+			if obj == nil {
+				obj = running.DeepCopy()
 			}
-			delete(next.Annotations, shardingAddShardKey)
+			delete(obj.Annotations, shardingAddShardKey)
 		}
-		if next != nil {
-			graphCli.Update(dag, running, next)
+		if obj != nil {
+			graphCli.Update(dag, running, obj)
 		}
 	}
 }

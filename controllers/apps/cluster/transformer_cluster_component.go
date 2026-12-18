@@ -921,10 +921,11 @@ func (h *clusterShardingHandler) update(transCtx *clusterTransformContext, dag *
 		return err
 	}
 
-	errorSkip, err3 := h.handleShardAddNRemove(transCtx, name, runningCompsMap, protoCompsMap, toCreate, toDelete, toUpdate)
+	completedAdds, failedRemoves, err3 := h.handleShardAddNRemove(transCtx, name,
+		runningCompsMap, protoCompsMap, toCreate, toDelete, toUpdate)
 
-	h.deleteComps(transCtx, dag, runningCompsMap, toDelete.Difference(errorSkip))
-	h.updateComps(transCtx, dag, name, runningCompsMap, protoCompsMap, toUpdate.Difference(errorSkip))
+	h.deleteComps(transCtx, dag, runningCompsMap, toDelete.Difference(failedRemoves))
+	h.updateComps(transCtx, dag, name, runningCompsMap, protoCompsMap, toUpdate, completedAdds)
 	h.createComps(transCtx, dag, protoCompsMap, toCreate)
 
 	return err3
@@ -1002,30 +1003,35 @@ func serialUpdateCandidates(running map[string]*appsv1.Component, updateSet sets
 }
 
 func (h *clusterShardingHandler) updateComps(transCtx *clusterTransformContext, dag *graph.DAG, shardingName string,
-	runningComps, protoComps map[string]*appsv1.Component, updateSet sets.Set[string]) {
+	runningComps, protoComps map[string]*appsv1.Component, updateSet, completedAdds sets.Set[string]) {
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	serial := h.serialUpdate(transCtx, shardingName)
+	names := updateSet.UnsortedList()
 	var candidates sets.Set[string]
 	if serial {
+		slices.Sort(names)
 		candidates = serialUpdateCandidates(runningComps, updateSet)
 	}
-
-	var next *appsv1.Component
-	for name := range updateSet {
-		running := runningComps[name]
-		obj := copyAndMergeComponent(running, protoComps[name])
-		if obj == nil {
-			continue
+	for _, name := range names {
+		running, proto := runningComps[name], protoComps[name]
+		obj := copyAndMergeComponent(running, proto)
+		// Defer only the spec update. The action result below must still be persisted.
+		if serial && obj != nil && !equality.Semantic.DeepEqual(running.Spec, obj.Spec) {
+			if candidates.Has(name) {
+				candidates = nil
+			} else {
+				obj = nil
+			}
 		}
-		// Metadata-only changes can proceed alongside a serial spec update.
-		if !serial || equality.Semantic.DeepEqual(running.Spec, obj.Spec) {
+		if completedAdds.Has(name) {
+			if obj == nil {
+				obj = running.DeepCopy()
+			}
+			delete(obj.Annotations, shardingAddShardKey)
+		}
+		if obj != nil {
 			graphCli.Update(dag, running, obj)
-		} else if candidates.Has(name) && (next == nil || name < next.Name) {
-			next = obj
 		}
-	}
-	if next != nil {
-		graphCli.Update(dag, runningComps[next.Name], next)
 	}
 }
 
@@ -1441,9 +1447,10 @@ func (h *clusterShardingHandler) updateActionStatus(transCtx *clusterTransformCo
 
 func (h *clusterShardingHandler) handleShardAddNRemove(transCtx *clusterTransformContext, shardingName string,
 	runningCompsMap map[string]*appsv1.Component, protoCompsMap map[string]*appsv1.Component,
-	toCreate, toDelete, toUpdate sets.Set[string]) (sets.Set[string], error) {
+	toCreate, toDelete, toUpdate sets.Set[string]) (sets.Set[string], sets.Set[string], error) {
 	var (
-		errorSkip = sets.Set[string]{}
+		completedAdds = sets.New[string]()
+		failedRemoves = sets.New[string]()
 
 		create = func() {
 			shardingDef := h.shardingDef(transCtx, shardingName)
@@ -1462,13 +1469,14 @@ func (h *clusterShardingHandler) handleShardAddNRemove(transCtx *clusterTransfor
 		update = func() error {
 			var err error
 			for name := range toUpdate {
-				err1 := h.handleShardAdd(transCtx, shardingName, maps.Values(runningCompsMap), runningCompsMap[name])
+				added, err1 := h.handleShardAdd(transCtx, shardingName, maps.Values(runningCompsMap), runningCompsMap[name])
 				if err1 != nil {
-					transCtx.Logger.Error(err, "failed to call the shard add action", "shard", name)
+					transCtx.Logger.Error(err1, "failed to call the shard add action", "shard", name)
 					if err == nil {
 						err = err1
 					}
-					// errorSkip.Insert(name)
+				} else if added {
+					completedAdds.Insert(name)
 				}
 			}
 			return err
@@ -1483,7 +1491,7 @@ func (h *clusterShardingHandler) handleShardAddNRemove(transCtx *clusterTransfor
 					if err == nil {
 						err = err1
 					}
-					errorSkip.Insert(name)
+					failedRemoves.Insert(name)
 				}
 			}
 			return err
@@ -1495,38 +1503,27 @@ func (h *clusterShardingHandler) handleShardAddNRemove(transCtx *clusterTransfor
 	err2 := _delete()
 
 	if err1 != nil {
-		return errorSkip, err1
+		return completedAdds, failedRemoves, err1
 	}
-	return errorSkip, err2
+	return completedAdds, failedRemoves, err2
 }
 
 func (h *clusterShardingHandler) handleShardAdd(transCtx *clusterTransformContext,
-	shardingName string, runningComps []*appsv1.Component, runningComp *appsv1.Component) error {
-	var (
-		shardingDef = h.shardingDef(transCtx, shardingName)
-
-		pending = func() bool {
-			return runningComp.Annotations[shardingAddShardKey] != ""
-		}
-
-		succeed = func() error {
-			delete(runningComp.Annotations, shardingAddShardKey)
-			return nil
-		}
-	)
-
+	shardingName string, runningComps []*appsv1.Component, runningComp *appsv1.Component) (bool, error) {
+	shardingDef := h.shardingDef(transCtx, shardingName)
 	if shardingDef == nil || shardingDef.Spec.LifecycleActions == nil || shardingDef.Spec.LifecycleActions.ShardAdd == nil {
-		return nil
+		return false, nil
+	}
+	if runningComp.Annotations[shardingAddShardKey] == "" {
+		return false, nil
 	}
 
-	if pending() {
-		args := map[string]string{shardingAddShardNameVar: runningComp.Name}
-		if err := h.shardingAction(transCtx, shardingName, shardingAddShardAction,
-			shardingDef.Spec.LifecycleActions.ShardAdd, args, runningComps, runningComp); err != nil {
-			return err
-		}
+	args := map[string]string{shardingAddShardNameVar: runningComp.Name}
+	if err := h.shardingAction(transCtx, shardingName, shardingAddShardAction,
+		shardingDef.Spec.LifecycleActions.ShardAdd, args, runningComps, runningComp); err != nil {
+		return false, err
 	}
-	return succeed()
+	return true, nil
 }
 
 func (h *clusterShardingHandler) handleShardRemove(transCtx *clusterTransformContext,

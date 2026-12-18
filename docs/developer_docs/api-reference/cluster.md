@@ -1582,18 +1582,33 @@ UpdateStrategy
 </td>
 <td>
 <em>(Optional)</em>
-<p>Specifies the concurrency strategy for updating multiple instances of the Component.
-Available strategies:</p>
-<ul>
-<li><code>Serial</code>: Updates replicas one at a time, ensuring minimal downtime by waiting for each replica to become ready
-before updating the next.</li>
-<li><code>Parallel</code>: Updates all replicas simultaneously, optimizing for speed but potentially reducing availability
-during the update.</li>
-<li><code>BestEffortParallel</code>: Updates replicas concurrently with a limit on simultaneous updates to ensure a minimum
-number of operational replicas for maintaining quorum.
- For example, in a 5-replica component, updating a maximum of 2 replicas simultaneously keeps
-at least 3 operational for quorum.</li>
-</ul>
+<p>Specifies the update order and concurrency for instances when the Component defines roles.</p>
+<table>
+<thead>
+<tr>
+<th>Strategy</th>
+<th>Update behavior</th>
+<th>When to use it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Serial</code></td>
+<td>Updates one instance at a time in ascending <code>updatePriority</code> order, waiting for each instance to become ready before updating the next.</td>
+<td>Only one instance can restart at a time.</td>
+</tr>
+<tr>
+<td><code>Parallel</code></td>
+<td>Allows all instances to update together.</td>
+<td>Instances can restart independently.</td>
+</tr>
+<tr>
+<td><code>BestEffortParallel</code></td>
+<td>Groups instances by quorum participation and <code>updatePriority</code> to help maintain availability. Instances with different priorities may update together.</td>
+<td>Quorum members should update in batches.</td>
+</tr>
+</tbody>
+</table>
 <p>This field is immutable and defaults to &lsquo;Serial&rsquo;.</p>
 </td>
 </tr>
@@ -5839,18 +5854,33 @@ UpdateStrategy
 </td>
 <td>
 <em>(Optional)</em>
-<p>Specifies the concurrency strategy for updating multiple instances of the Component.
-Available strategies:</p>
-<ul>
-<li><code>Serial</code>: Updates replicas one at a time, ensuring minimal downtime by waiting for each replica to become ready
-before updating the next.</li>
-<li><code>Parallel</code>: Updates all replicas simultaneously, optimizing for speed but potentially reducing availability
-during the update.</li>
-<li><code>BestEffortParallel</code>: Updates replicas concurrently with a limit on simultaneous updates to ensure a minimum
-number of operational replicas for maintaining quorum.
- For example, in a 5-replica component, updating a maximum of 2 replicas simultaneously keeps
-at least 3 operational for quorum.</li>
-</ul>
+<p>Specifies the update order and concurrency for instances when the Component defines roles.</p>
+<table>
+<thead>
+<tr>
+<th>Strategy</th>
+<th>Update behavior</th>
+<th>When to use it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Serial</code></td>
+<td>Updates one instance at a time in ascending <code>updatePriority</code> order, waiting for each instance to become ready before updating the next.</td>
+<td>Only one instance can restart at a time.</td>
+</tr>
+<tr>
+<td><code>Parallel</code></td>
+<td>Allows all instances to update together.</td>
+<td>Instances can restart independently.</td>
+</tr>
+<tr>
+<td><code>BestEffortParallel</code></td>
+<td>Groups instances by quorum participation and <code>updatePriority</code> to help maintain availability. Instances with different priorities may update together.</td>
+<td>Quorum members should update in batches.</td>
+</tr>
+</tbody>
+</table>
 <p>This field is immutable and defaults to &lsquo;Serial&rsquo;.</p>
 </td>
 </tr>
@@ -10690,14 +10720,10 @@ int
 </td>
 <td>
 <em>(Optional)</em>
-<p>UpdatePriority determines the order in which pods with different roles are updated.
-Pods are sorted by this priority (higher numbers = higher priority) and updated accordingly.
-Roles with the highest priority will be updated last.
-The default priority is 0.</p>
-<p>For example:
-- Leader role may have priority 2 (updated last)
-- Follower role may have priority 1 (updated before leader)
-- Learner role may have priority 0 (updated first)</p>
+<p>UpdatePriority specifies the relative update order of instances with this role.
+Lower values come first. The update strategy determines whether instances
+with different priorities can update together.
+The default value is 0.</p>
 <p>This field is immutable once set.</p>
 </td>
 </tr>
@@ -10710,16 +10736,13 @@ bool
 </td>
 <td>
 <em>(Optional)</em>
-<p>ParticipatesInQuorum indicates if pods with this role are counted when determining quorum.
-This affects update strategies that need to maintain quorum for availability. Roles participate
-in quorum should have higher update priority than roles do not participate in quorum.
-The default value is false.</p>
-<p>For example, in a 5-pod component where:
-- 2 learner pods (participatesInQuorum=false)
-- 2 follower pods (participatesInQuorum=true)
-- 1 leader pod (participatesInQuorum=true)
-The quorum size would be 3 (based on the 3 participating pods), allowing parallel updates
-of 2 learners and 1 follower while maintaining quorum.</p>
+<p>ParticipatesInQuorum indicates whether instances with this role
+count toward the quorum required to maintain component availability.</p>
+<p>Quorum members can include voting members in consensus-based systems
+or primary and standby instances in replication-based systems.</p>
+<p>Roles that participate in quorum should have higher <code>updatePriority</code>
+values than roles that do not.</p>
+<p>The default value is false.</p>
 <p>This field is immutable once set.</p>
 </td>
 </tr>
@@ -13988,9 +14011,7 @@ VarOption
 (<em>Appears on:</em><a href="#apps.kubeblocks.io/v1.ComponentDefinitionSpec">ComponentDefinitionSpec</a>, <a href="#apps.kubeblocks.io/v1.ShardingDefinitionSpec">ShardingDefinitionSpec</a>)
 </p>
 <div>
-<p>UpdateStrategy defines the update strategy for cluster components. This strategy determines how updates are applied
-across the cluster.
-The available strategies are <code>Serial</code>, <code>BestEffortParallel</code>, and <code>Parallel</code>.</p>
+<p>UpdateStrategy defines the update order and concurrency for component instances or shards.</p>
 </div>
 <table>
 <thead>
@@ -14000,26 +14021,15 @@ The available strategies are <code>Serial</code>, <code>BestEffortParallel</code
 </tr>
 </thead>
 <tbody><tr><td><p>&#34;BestEffortParallel&#34;</p></td>
-<td><p>BestEffortParallelStrategy indicates that the replicas are updated in parallel, with the operator making
-a best-effort attempt to update as many replicas as possible concurrently
-while maintaining the component&rsquo;s availability.
-Unlike the <code>Parallel</code> strategy, the <code>BestEffortParallel</code> strategy aims to ensure that a minimum number
-of replicas remain available during the update process to maintain the component&rsquo;s quorum and functionality.</p>
-<p>For example, consider a component with 5 replicas. To maintain the component&rsquo;s availability and quorum,
-the operator may allow a maximum of 2 replicas to be simultaneously updated. This ensures that at least
-3 replicas (a quorum) remain available and functional during the update process.</p>
-<p>The <code>BestEffortParallel</code> strategy strikes a balance between update speed and component availability.</p>
+<td><p>BestEffortParallelStrategy groups instances by quorum participation and <code>updatePriority</code>
+to help maintain availability.
+Instances with different priorities may update together.</p>
 </td>
 </tr><tr><td><p>&#34;Parallel&#34;</p></td>
-<td><p>ParallelStrategy indicates that updates are applied simultaneously to all Pods of a Component.
-The replicas are updated in parallel, with the operator updating all replicas concurrently.
-This strategy provides the fastest update time but may lead to a period of reduced availability or
-capacity during the update process.</p>
+<td><p>ParallelStrategy allows all instances or shards to update together.</p>
 </td>
 </tr><tr><td><p>&#34;Serial&#34;</p></td>
-<td><p>SerialStrategy indicates that updates are applied one at a time in a sequential manner.
-The operator waits for each replica to be updated and ready before proceeding to the next one.
-This ensures that only one replica is unavailable at a time during the update process.</p>
+<td><p>SerialStrategy updates one instance or shard at a time.</p>
 </td>
 </tr></tbody>
 </table>
@@ -19186,11 +19196,13 @@ MemberUpdateStrategy
 </td>
 <td>
 <em>(Optional)</em>
-<p>Members(Pods) update strategy.</p>
+<p>Specifies the update order and concurrency for members when the InstanceSet defines roles.</p>
 <ul>
-<li>serial: update Members one by one that guarantee minimum component unavailable time.</li>
-<li>parallel: force parallel</li>
-<li>bestEffortParallel: update Members in parallel that guarantee minimum component un-writable time.</li>
+<li><code>Serial</code> updates one member at a time in ascending <code>updatePriority</code> order,
+waiting for each member to become ready before updating the next.</li>
+<li><code>Parallel</code> allows all members to update together.</li>
+<li><code>BestEffortParallel</code> groups members by quorum participation and <code>updatePriority</code>
+to help maintain availability. Members with different priorities may update together.</li>
 </ul>
 </td>
 </tr>
@@ -19993,11 +20005,13 @@ MemberUpdateStrategy
 </td>
 <td>
 <em>(Optional)</em>
-<p>Members(Pods) update strategy.</p>
+<p>Specifies the update order and concurrency for members when the InstanceSet defines roles.</p>
 <ul>
-<li>serial: update Members one by one that guarantee minimum component unavailable time.</li>
-<li>parallel: force parallel</li>
-<li>bestEffortParallel: update Members in parallel that guarantee minimum component un-writable time.</li>
+<li><code>Serial</code> updates one member at a time in ascending <code>updatePriority</code> order,
+waiting for each member to become ready before updating the next.</li>
+<li><code>Parallel</code> allows all members to update together.</li>
+<li><code>BestEffortParallel</code> groups members by quorum participation and <code>updatePriority</code>
+to help maintain availability. Members with different priorities may update together.</li>
 </ul>
 </td>
 </tr>
@@ -21449,7 +21463,7 @@ Data is received through stdin. The action must be idempotent to allow retries f
 (<em>Appears on:</em><a href="#workloads.kubeblocks.io/v1.InstanceSetSpec">InstanceSetSpec</a>)
 </p>
 <div>
-<p>MemberUpdateStrategy defines Cluster Component update strategy.</p>
+<p>MemberUpdateStrategy defines the update order and concurrency for InstanceSet members.</p>
 </div>
 <table>
 <thead>
@@ -21459,11 +21473,16 @@ Data is received through stdin. The action must be idempotent to allow retries f
 </tr>
 </thead>
 <tbody><tr><td><p>&#34;BestEffortParallel&#34;</p></td>
-<td></td>
+<td><p>BestEffortParallelUpdateStrategy groups members by quorum participation and <code>updatePriority</code>
+to help maintain availability.
+Members with different priorities may update together.</p>
+</td>
 </tr><tr><td><p>&#34;Parallel&#34;</p></td>
-<td></td>
+<td><p>ParallelUpdateStrategy allows all members to update together.</p>
+</td>
 </tr><tr><td><p>&#34;Serial&#34;</p></td>
-<td></td>
+<td><p>SerialUpdateStrategy updates one member at a time.</p>
+</td>
 </tr></tbody>
 </table>
 <hr/>

@@ -209,11 +209,13 @@ type InstanceSetSpec struct {
 	// +optional
 	InstanceUpdateStrategy *InstanceUpdateStrategy `json:"instanceUpdateStrategy,omitempty"`
 
-	// Members(Pods) update strategy.
+	// Specifies the update order and concurrency for members when the InstanceSet defines roles.
 	//
-	// - serial: update Members one by one that guarantee minimum component unavailable time.
-	// - parallel: force parallel
-	// - bestEffortParallel: update Members in parallel that guarantee minimum component un-writable time.
+	// - `Serial` updates one member at a time in ascending `updatePriority` order,
+	//   waiting for each member to become ready before updating the next.
+	// - `Parallel` allows all members to update together.
+	// - `BestEffortParallel` groups members by quorum participation and `updatePriority`
+	//   to help maintain availability. Members with different priorities may update together.
 	//
 	// +kubebuilder:validation:Enum={Serial,Parallel,BestEffortParallel}
 	// +optional
@@ -511,13 +513,21 @@ type InstanceUpdateStrategy = kbappsv1.InstanceUpdateStrategy
 // +kubebuilder:object:generate=false
 type RollingUpdate = kbappsv1.RollingUpdate
 
-// MemberUpdateStrategy defines Cluster Component update strategy.
+// MemberUpdateStrategy defines the update order and concurrency for InstanceSet members.
+//
 // +enum
 type MemberUpdateStrategy string
 
 const (
-	SerialUpdateStrategy             MemberUpdateStrategy = "Serial"
-	ParallelUpdateStrategy           MemberUpdateStrategy = "Parallel"
+	// SerialUpdateStrategy updates one member at a time.
+	SerialUpdateStrategy MemberUpdateStrategy = "Serial"
+
+	// ParallelUpdateStrategy allows all members to update together.
+	ParallelUpdateStrategy MemberUpdateStrategy = "Parallel"
+
+	// BestEffortParallelUpdateStrategy groups members by quorum participation and `updatePriority`
+	// to help maintain availability.
+	// Members with different priorities may update together.
 	BestEffortParallelUpdateStrategy MemberUpdateStrategy = "BestEffortParallel"
 )
 

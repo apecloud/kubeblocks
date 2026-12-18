@@ -2264,7 +2264,7 @@ var _ = Describe("Backup Controller test", func() {
 				return client.ObjectKey{Namespace: testCtx.DefaultNamespace, Name: dpbackup.GenerateCRNameByBackupSchedule(schedule, testdp.BackupMethodName)}
 			}
 
-			failArchivePod := func(failedPod *corev1.Pod) {
+			failArchivePod := func(failedPod *corev1.Pod, remaining time.Duration) {
 				Expect(testapps.ChangeObjStatus(&testCtx, failedPod, func() {
 					failedPod.Status.ContainerStatuses = []corev1.ContainerStatus{{
 						Name: dpbackup.BackupDataContainerName,
@@ -2276,7 +2276,7 @@ var _ = Describe("Backup Controller test", func() {
 					failedPod.Status.Conditions = []corev1.PodCondition{{
 						Type:               corev1.ContainersReady,
 						Status:             corev1.ConditionFalse,
-						LastTransitionTime: metav1.NewTime(time.Now().Add(-intctrlutil.PodContainerFailedTimeout - time.Second)),
+						LastTransitionTime: metav1.NewTime(time.Now().Add(remaining - intctrlutil.PodContainerFailedTimeout)),
 					}}
 				})).Should(Succeed())
 			}
@@ -2357,11 +2357,11 @@ var _ = Describe("Backup Controller test", func() {
 				Consistently(failed, time.Second).Should(Succeed())
 			})
 
-			DescribeTable("resumes an archive independently of a waiting sibling", func(waitingFirst, realFailure bool) {
+			startTwoArchives := func(aFirst bool) (client.ObjectKey, *corev1.Pod, *corev1.Pod, *corev1.Pod, *corev1.Pod) {
 				a := makeTarget("a-0", "node-a", "a", clusterInfo.TargetPVC)
 				b := makeTarget("b-0", "node-b", "b", "data-"+testdp.ClusterName+"-"+testdp.ComponentName+"-1")
 				roles := []string{"a", "b"}
-				if !waitingFirst {
+				if !aFirst {
 					slices.Reverse(roles)
 				}
 				key := startArchive(archiveTargets(roles...))
@@ -2373,7 +2373,58 @@ var _ = Describe("Backup Controller test", func() {
 					Eventually(func() error { return k8sClient.Get(ctx, stsKey, sts) }).Should(Succeed())
 					return createArchivePod(sts)
 				}
-				workerA, workerB := getWorker("a"), getWorker("b")
+				return key, a, b, getWorker("a"), getWorker("b")
+			}
+
+			DescribeTable("rechecks the earliest archive failure despite a sibling failure", func(waitingFirst bool) {
+				key, a, b, workerA, workerB := startTwoArchives(waitingFirst)
+
+				nextA := makeTarget("a-1", "node-c", "a", "data-a-1")
+				makeTarget("b-1", "node-d", "b", "data-b-1")
+				for _, pod := range []*corev1.Pod{a, b} {
+					Expect(testapps.ChangeObjStatus(&testCtx, pod, func() {
+						pod.Status.Conditions[0].Status = corev1.ConditionFalse
+					})).To(Succeed())
+				}
+				failArchivePod(workerB, intctrlutil.PodContainerFailedTimeout)
+				failArchivePod(workerA, 4*time.Second)
+				r := &BackupReconciler{
+					Client: k8sClient, Scheme: k8sManager.GetScheme(),
+					Recorder: k8sManager.GetEventRecorderFor("backup-controller"),
+				}
+				checkDeadline := func(worker *corev1.Pod) {
+					Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(worker), worker)).To(Succeed())
+					deadline := worker.Status.Conditions[0].LastTransitionTime.Add(intctrlutil.PodContainerFailedTimeout)
+					Eventually(func(g Gomega) {
+						start := time.Now()
+						result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+						g.Expect(err).NotTo(HaveOccurred())
+						g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+						g.Expect(start.Add(result.RequeueAfter)).To(BeTemporally("<=", deadline))
+						g.Expect(time.Now().Add(result.RequeueAfter)).To(BeTemporally(">=", deadline))
+					}, 2*time.Second).Should(Succeed())
+				}
+				checkDeadline(workerA)
+				By("keeping B's timeout after A times out")
+				keyA := client.ObjectKey{Namespace: key.Namespace, Name: metav1.GetControllerOf(workerA).Name}
+				Eventually(testapps.CheckObj(&testCtx, keyA, func(g Gomega, sts *appsv1.StatefulSet) {
+					g.Expect(*sts.Spec.Replicas).To(BeZero())
+				}), 6*time.Second).Should(Succeed())
+				checkDeadline(workerB)
+				By("keeping B's timeout when A loses its replacement")
+				Expect(k8sClient.Delete(ctx, nextA, client.GracePeriodSeconds(0))).To(Succeed())
+				Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, backup *dpv1alpha1.Backup) {
+					g.Expect(backup.Status.Phase).To(Equal(dpv1alpha1.BackupPhaseFailed))
+					g.Expect(backup.Status.FailureReason).To(ContainSubstring("failed to get target pods"))
+				})).Should(Succeed())
+				checkDeadline(workerB)
+			},
+				Entry("earlier deadline first", true),
+				Entry("earlier deadline last", false),
+			)
+
+			DescribeTable("resumes an archive independently of a waiting sibling", func(waitingFirst, realFailure bool) {
+				key, a, b, workerA, workerB := startTwoArchives(waitingFirst)
 				checkStatus := func(phase dpv1alpha1.BackupPhase, phaseA dpv1alpha1.ActionPhase) func(Gomega) {
 					return testapps.CheckObj(&testCtx, key, func(g Gomega, b *dpv1alpha1.Backup) {
 						g.Expect(b.Status.Phase).To(Equal(phase))
@@ -2391,7 +2442,7 @@ var _ = Describe("Backup Controller test", func() {
 				expected := checkStatus(dpv1alpha1.BackupPhaseFailed, dpv1alpha1.ActionPhaseRunning)
 				if realFailure {
 					By("recording an archive failure before its database is deleted")
-					failArchivePod(workerA)
+					failArchivePod(workerA, -time.Second)
 					expected = checkStatus(dpv1alpha1.BackupPhaseFailed, dpv1alpha1.ActionPhaseFailed)
 					Eventually(expected).Should(Succeed())
 					By("keeping the recorded failure while a replacement is ready and the old worker is exiting")
@@ -2439,7 +2490,7 @@ var _ = Describe("Backup Controller test", func() {
 				Entry("a failed action stays failed until it resumes", true, true),
 			)
 
-			DescribeTable("fails over a failed archive on a NotReady target", func(fallbackReady bool) {
+			DescribeTable("checks archive failure on a NotReady target", func(fallbackReady, recovers bool) {
 				old := makeTarget("db-0", "node-a", "standby", clusterInfo.TargetPVC)
 				makePrimary := func() *corev1.Pod {
 					return makeTarget("db-1", "node-b", "primary", "data-"+testdp.ClusterName+"-"+testdp.ComponentName+"-1")
@@ -2485,8 +2536,21 @@ var _ = Describe("Backup Controller test", func() {
 				})).Should(Succeed())
 				Consistently(checkWorker(1, old), time.Second).Should(Succeed())
 
-				failArchivePod(worker)
-				if !fallbackReady {
+				if fallbackReady {
+					By("waiting for the failure deadline without another Pod update")
+					failArchivePod(worker, 4*time.Second)
+					Consistently(checkWorker(1, old), time.Second).Should(Succeed())
+					if recovers {
+						Expect(testapps.ChangeObjStatus(&testCtx, worker, func() {
+							worker.Status.ContainerStatuses = nil
+							testk8s.MockPodAvailable(worker, metav1.Now())
+						})).To(Succeed())
+						Consistently(checkWorker(1, old), 4*time.Second).Should(Succeed())
+						Eventually(checkStatus(dpv1alpha1.BackupPhaseRunning, dpv1alpha1.ActionPhaseRunning, old.Name)).Should(Succeed())
+						return
+					}
+				} else {
+					failArchivePod(worker, -time.Second)
 					Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, b *dpv1alpha1.Backup) {
 						g.Expect(b.Status.Phase).To(Equal(dpv1alpha1.BackupPhaseFailed))
 						g.Expect(b.Status.FailureReason).To(ContainSubstring("failed to get target pods"))
@@ -2494,15 +2558,16 @@ var _ = Describe("Backup Controller test", func() {
 					Consistently(checkWorker(1, old), time.Second).Should(Succeed())
 					next = makePrimary()
 				}
-				Eventually(checkWorker(0, old)).Should(Succeed())
+				Eventually(checkWorker(0, old), 7*time.Second).Should(Succeed())
 				Eventually(checkStatus(dpv1alpha1.BackupPhaseFailed, dpv1alpha1.ActionPhaseFailed, old.Name)).Should(Succeed())
 				Consistently(checkWorker(0, old), time.Second).Should(Succeed())
 				Expect(k8sClient.Delete(ctx, worker, client.GracePeriodSeconds(0))).To(Succeed())
 				Eventually(checkWorker(1, next)).Should(Succeed())
 				Eventually(checkStatus(dpv1alpha1.BackupPhaseRunning, dpv1alpha1.ActionPhaseRunning, next.Name)).Should(Succeed())
 			},
-				Entry("when the fallback is already ready", true),
-				Entry("when the fallback becomes ready after the worker fails", false),
+				Entry("switches at the deadline without another event", true, false),
+				Entry("keeps a worker that recovers before the deadline", true, true),
+				Entry("switches when the fallback becomes ready after the worker fails", false, false),
 			)
 
 			const (

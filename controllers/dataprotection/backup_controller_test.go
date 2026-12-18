@@ -2386,6 +2386,89 @@ var _ = Describe("Backup Controller test", func() {
 				})
 			}
 
+			DescribeTable("preserves running actions on a stale backup retry", func(aFirst, invalidPort bool) {
+				key, a, _, _, _ := startTwoArchives(aFirst)
+				scheduled := &dpv1alpha1.Backup{}
+				Expect(k8sClient.Get(ctx, key, scheduled)).To(Succeed())
+
+				// Drive the phase handlers on a separate Backup so the manager cannot
+				// refresh the initial snapshot between the two Running reconciles.
+				backup := testdp.NewFakeBackup(&testCtx, func(b *dpv1alpha1.Backup) {
+					b.Name = "stale-" + string(scheduled.UID)
+					b.Spec = scheduled.Spec
+					b.Labels = scheduled.Labels
+					b.Annotations = map[string]string{dptypes.SkipReconciliationAnnotationKey: "true"}
+				})
+				r := &BackupReconciler{Client: k8sClient, Scheme: k8sManager.GetScheme(), Recorder: k8sManager.GetEventRecorderFor("backup-controller")}
+				req := intctrlutil.RequestCtx{Ctx: ctx, Req: ctrl.Request{NamespacedName: client.ObjectKeyFromObject(backup)}, Recorder: r.Recorder}
+				read := func() *dpv1alpha1.Backup {
+					current := &dpv1alpha1.Backup{}
+					Expect(k8sClient.Get(ctx, req.Req.NamespacedName, current)).To(Succeed())
+					return current
+				}
+				_, err := r.handleNewPhase(req, backup)
+				Expect(err).NotTo(HaveOccurred())
+				initial := read()
+				Expect(initial.Status.Actions).To(ContainElement(HaveField("Phase", dpv1alpha1.ActionPhaseNew)))
+				_, err = r.handleRunningPhase(req, initial.DeepCopy())
+				Expect(err).NotTo(HaveOccurred())
+				running := read()
+				Expect(running.Status.Actions).To(HaveLen(2))
+				Expect(running.Status.Actions).To(HaveEach(HaveField("Phase", dpv1alpha1.ActionPhaseRunning)))
+
+				By("observing a target change before the Backup cache catches up")
+				reason := "failed to get target pods"
+				if invalidPort {
+					// Building the second action fails after the first action has run.
+					policyKey := client.ObjectKey{Namespace: key.Namespace, Name: scheduled.Spec.BackupPolicyName}
+					Eventually(testapps.GetAndChangeObj(&testCtx, policyKey, func(bp *dpv1alpha1.BackupPolicy) {
+						bp.Spec.BackupMethods[0].Targets[1].ContainerPort = &dpv1alpha1.ContainerPort{ContainerName: "db", PortName: "missing"}
+					})).Should(Succeed())
+					reason = "containerPort of targetPod is not found"
+				} else {
+					Expect(k8sClient.Delete(ctx, a, client.GracePeriodSeconds(0))).To(Succeed())
+				}
+				_, err = r.handleRunningPhase(req, initial)
+				Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected a stale status conflict, got %v", err)
+				current := read()
+				Expect(current.Status.Actions).To(Equal(running.Status.Actions))
+
+				By("retrying from the persisted status while the target is still unavailable")
+				_, err = r.handleRunningPhase(req, current)
+				Expect(err).To(MatchError(ContainSubstring(reason)))
+				current = read()
+				Expect(current.Status.Phase).To(Equal(dpv1alpha1.BackupPhaseFailed))
+				Expect(current.Status.Actions).To(HaveLen(2))
+				Expect(current.Status.Actions).To(HaveEach(HaveField("Phase", dpv1alpha1.ActionPhaseRunning)))
+			},
+				Entry("missing target first", true, false),
+				Entry("missing target last", false, false),
+				Entry("invalid port on the second target", false, true),
+			)
+
+			It("keeps a ready template target until the worker is observed", func() {
+				current := makeTarget("db-1", "node-b", "primary", clusterInfo.TargetPVC)
+				key := startArchive(func(bp *dpv1alpha1.BackupPolicy) {
+					bp.Spec.Target.PodSelector.MatchLabels[constant.RoleLabelKey] = "primary"
+				})
+				Eventually(checkWorker(key, 1, current)).Should(Succeed())
+
+				By("making a lower-index peer eligible before the worker Pod is visible")
+				peer := makeTarget("db-0", "node-a", "primary", "data-db-0")
+				r := &BackupReconciler{Client: k8sClient, Scheme: k8sManager.GetScheme(), Recorder: k8sManager.GetEventRecorderFor("backup-controller")}
+				Eventually(func() error {
+					_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+					return err
+				}).Should(Succeed())
+				Consistently(checkWorker(key, 1, current), time.Second).Should(Succeed())
+
+				By("reselecting if the template target loses its role")
+				Expect(testapps.ChangeObj(&testCtx, current, func(p *corev1.Pod) {
+					delete(p.Labels, constant.RoleLabelKey)
+				})).To(Succeed())
+				Eventually(checkWorker(key, 1, peer)).Should(Succeed())
+			})
+
 			DescribeTable("switches when the target loses readiness after its worker has failed", func(aFirst bool) {
 				key, a, b, worker, _ := startTwoArchives(aFirst)
 				next := makeTarget("a-1", "node-c", "a", "data-a-1")

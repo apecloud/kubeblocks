@@ -138,9 +138,10 @@ func (r *Request) ReconcileArchiveTarget(target *dpv1alpha1.BackupTarget) (*Arch
 		if err != nil {
 			return nil, err
 		}
-		if current != nil && exists {
+		// Keep a valid Ready template target while the worker is being created.
+		if current != nil && (exists || intctrlutil.IsPodReady(current)) {
 			archive.Current = current
-		} else if current == nil || !intctrlutil.IsPodReady(current) {
+		} else {
 			archive.Stopping = true
 			if err := stopBackupStatefulSet(r.Ctx, r.Client, sts); err != nil {
 				return nil, err

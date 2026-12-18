@@ -69,15 +69,17 @@ type OpsBehaviour struct {
 	// QueueWithSelf indicates that the operation is queued for execution within opsType scope.
 	QueueBySelf bool
 
+	preemption *preemptionPolicy
 	OpsHandler OpsHandler
 }
 
 type OpsResource struct {
-	OpsDef         *opsv1alpha1.OpsDefinition
-	OpsRequest     *opsv1alpha1.OpsRequest
-	Cluster        *appsv1.Cluster
-	Recorder       record.EventRecorder
-	ToClusterPhase appsv1.ClusterPhase
+	PreemptionReader client.Reader
+	OpsDef           *opsv1alpha1.OpsDefinition
+	OpsRequest       *opsv1alpha1.OpsRequest
+	Cluster          *appsv1.Cluster
+	Recorder         record.EventRecorder
+	ToClusterPhase   appsv1.ClusterPhase
 }
 
 type OpsManager struct {

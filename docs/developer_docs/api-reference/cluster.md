@@ -1582,8 +1582,7 @@ UpdateStrategy
 </td>
 <td>
 <em>(Optional)</em>
-<p>Specifies which instances can update together when the Component defines roles.
-This field has no effect on Components without roles.</p>
+<p>Specifies the update order and concurrency for instances when the Component defines roles.</p>
 <table>
 <thead>
 <tr>
@@ -1595,23 +1594,23 @@ This field has no effect on Components without roles.</p>
 <tbody>
 <tr>
 <td><code>Serial</code></td>
-<td>Update one instance at a time, starting with the lowest <code>updatePriority</code>. Wait for each instance to become ready.</td>
+<td>Updates one instance at a time in ascending <code>updatePriority</code> order, waiting for each instance to become ready before updating the next.</td>
 <td>Only one instance can restart at a time.</td>
 </tr>
 <tr>
 <td><code>Parallel</code></td>
-<td>Allow instances in all roles to update together.</td>
+<td>Allows all instances to update together.</td>
 <td>Instances can restart independently.</td>
 </tr>
 <tr>
 <td><code>BestEffortParallel</code></td>
-<td>Limit concurrent updates to help maintain quorum. Instances with different priorities may update together.</td>
+<td>Limits concurrent updates to help maintain quorum. Instances with different priorities may update together.</td>
 <td>Voting members need to maintain quorum during updates.</td>
 </tr>
 <tr>
 <td><code>OrderedParallel</code></td>
-<td>Wait for lower-priority instances to finish updating and become ready before updating higher-priority instances. Instances with equal priority can update together.</td>
-<td>Updates at different <code>updatePriority</code> values must not overlap.</td>
+<td>Allows instances with the same <code>updatePriority</code> to update together. Higher-priority instances wait for lower-priority instances to finish updating and become ready.</td>
+<td>Updates at different priorities must not overlap.</td>
 </tr>
 </tbody>
 </table>
@@ -5860,8 +5859,7 @@ UpdateStrategy
 </td>
 <td>
 <em>(Optional)</em>
-<p>Specifies which instances can update together when the Component defines roles.
-This field has no effect on Components without roles.</p>
+<p>Specifies the update order and concurrency for instances when the Component defines roles.</p>
 <table>
 <thead>
 <tr>
@@ -5873,23 +5871,23 @@ This field has no effect on Components without roles.</p>
 <tbody>
 <tr>
 <td><code>Serial</code></td>
-<td>Update one instance at a time, starting with the lowest <code>updatePriority</code>. Wait for each instance to become ready.</td>
+<td>Updates one instance at a time in ascending <code>updatePriority</code> order, waiting for each instance to become ready before updating the next.</td>
 <td>Only one instance can restart at a time.</td>
 </tr>
 <tr>
 <td><code>Parallel</code></td>
-<td>Allow instances in all roles to update together.</td>
+<td>Allows all instances to update together.</td>
 <td>Instances can restart independently.</td>
 </tr>
 <tr>
 <td><code>BestEffortParallel</code></td>
-<td>Limit concurrent updates to help maintain quorum. Instances with different priorities may update together.</td>
+<td>Limits concurrent updates to help maintain quorum. Instances with different priorities may update together.</td>
 <td>Voting members need to maintain quorum during updates.</td>
 </tr>
 <tr>
 <td><code>OrderedParallel</code></td>
-<td>Wait for lower-priority instances to finish updating and become ready before updating higher-priority instances. Instances with equal priority can update together.</td>
-<td>Updates at different <code>updatePriority</code> values must not overlap.</td>
+<td>Allows instances with the same <code>updatePriority</code> to update together. Higher-priority instances wait for lower-priority instances to finish updating and become ready.</td>
+<td>Updates at different priorities must not overlap.</td>
 </tr>
 </tbody>
 </table>
@@ -14030,8 +14028,7 @@ VarOption
 (<em>Appears on:</em><a href="#apps.kubeblocks.io/v1.ComponentDefinitionSpec">ComponentDefinitionSpec</a>, <a href="#apps.kubeblocks.io/v1.ShardingDefinitionSpec">ShardingDefinitionSpec</a>)
 </p>
 <div>
-<p>UpdateStrategy defines the update strategy for cluster components. This strategy determines how updates are applied
-across the cluster.</p>
+<p>UpdateStrategy defines the update order and concurrency for component instances or shards.</p>
 </div>
 <table>
 <thead>
@@ -14041,30 +14038,18 @@ across the cluster.</p>
 </tr>
 </thead>
 <tbody><tr><td><p>&#34;BestEffortParallel&#34;</p></td>
-<td><p>BestEffortParallelStrategy indicates that the replicas are updated in parallel, with the operator making
-a best-effort attempt to update as many replicas as possible concurrently
-while maintaining the component&rsquo;s availability.
-Unlike the <code>Parallel</code> strategy, the <code>BestEffortParallel</code> strategy aims to ensure that a minimum number
-of replicas remain available during the update process to maintain the component&rsquo;s quorum and functionality.</p>
-<p>For example, consider a component with 5 replicas. To maintain the component&rsquo;s availability and quorum,
-the operator may allow a maximum of 2 replicas to be simultaneously updated. This ensures that at least
-3 replicas (a quorum) remain available and functional during the update process.</p>
-<p>The <code>BestEffortParallel</code> strategy strikes a balance between update speed and component availability.</p>
+<td><p>BestEffortParallelStrategy limits concurrent updates to help maintain quorum.
+Instances with different priorities may update together.</p>
 </td>
 </tr><tr><td><p>&#34;OrderedParallel&#34;</p></td>
-<td><p>OrderedParallelStrategy allows instances with equal priority to update together.
-Instances with lower update priorities must finish first.</p>
+<td><p>OrderedParallelStrategy allows instances with the same <code>updatePriority</code> to update together.
+Higher-priority instances wait for lower-priority instances to finish updating and become ready.</p>
 </td>
 </tr><tr><td><p>&#34;Parallel&#34;</p></td>
-<td><p>ParallelStrategy indicates that updates are applied simultaneously to all Pods of a Component.
-The replicas are updated in parallel, with the operator updating all replicas concurrently.
-This strategy provides the fastest update time but may lead to a period of reduced availability or
-capacity during the update process.</p>
+<td><p>ParallelStrategy allows all instances or shards to update together.</p>
 </td>
 </tr><tr><td><p>&#34;Serial&#34;</p></td>
-<td><p>SerialStrategy indicates that updates are applied one at a time in a sequential manner.
-The operator waits for each replica to be updated and ready before proceeding to the next one.
-This ensures that only one replica is unavailable at a time during the update process.</p>
+<td><p>SerialStrategy updates one instance or shard at a time.</p>
 </td>
 </tr></tbody>
 </table>
@@ -19231,12 +19216,14 @@ MemberUpdateStrategy
 </td>
 <td>
 <em>(Optional)</em>
-<p>Specifies the update order for members with roles.</p>
+<p>Specifies the update order and concurrency for members when the InstanceSet defines roles.</p>
 <ul>
-<li><code>Serial</code> updates one member at a time, starting with the lowest priority.</li>
+<li><code>Serial</code> updates one member at a time in ascending <code>updatePriority</code> order,
+waiting for each member to become ready before updating the next.</li>
 <li><code>Parallel</code> allows all members to update together.</li>
-<li><code>BestEffortParallel</code> allows concurrent updates across priorities while trying to maintain quorum.</li>
-<li><code>OrderedParallel</code> waits until all roles are known. Members with equal priority can update together.
+<li><code>BestEffortParallel</code> limits concurrent updates to help maintain quorum.
+Members with different priorities may update together.</li>
+<li><code>OrderedParallel</code> allows members with the same <code>updatePriority</code> to update together.
 Higher-priority members wait for lower-priority members to finish updating and become ready.</li>
 </ul>
 </td>
@@ -20040,12 +20027,14 @@ MemberUpdateStrategy
 </td>
 <td>
 <em>(Optional)</em>
-<p>Specifies the update order for members with roles.</p>
+<p>Specifies the update order and concurrency for members when the InstanceSet defines roles.</p>
 <ul>
-<li><code>Serial</code> updates one member at a time, starting with the lowest priority.</li>
+<li><code>Serial</code> updates one member at a time in ascending <code>updatePriority</code> order,
+waiting for each member to become ready before updating the next.</li>
 <li><code>Parallel</code> allows all members to update together.</li>
-<li><code>BestEffortParallel</code> allows concurrent updates across priorities while trying to maintain quorum.</li>
-<li><code>OrderedParallel</code> waits until all roles are known. Members with equal priority can update together.
+<li><code>BestEffortParallel</code> limits concurrent updates to help maintain quorum.
+Members with different priorities may update together.</li>
+<li><code>OrderedParallel</code> allows members with the same <code>updatePriority</code> to update together.
 Higher-priority members wait for lower-priority members to finish updating and become ready.</li>
 </ul>
 </td>
@@ -21498,7 +21487,7 @@ Data is received through stdin. The action must be idempotent to allow retries f
 (<em>Appears on:</em><a href="#workloads.kubeblocks.io/v1.InstanceSetSpec">InstanceSetSpec</a>)
 </p>
 <div>
-<p>MemberUpdateStrategy defines Cluster Component update strategy.</p>
+<p>MemberUpdateStrategy defines the update order and concurrency for InstanceSet members.</p>
 </div>
 <table>
 <thead>
@@ -21508,13 +21497,19 @@ Data is received through stdin. The action must be idempotent to allow retries f
 </tr>
 </thead>
 <tbody><tr><td><p>&#34;BestEffortParallel&#34;</p></td>
-<td></td>
+<td><p>BestEffortParallelUpdateStrategy limits concurrent updates to help maintain quorum.
+Members with different priorities may update together.</p>
+</td>
 </tr><tr><td><p>&#34;OrderedParallel&#34;</p></td>
-<td></td>
+<td><p>OrderedParallelUpdateStrategy allows members with the same <code>updatePriority</code> to update together.
+Higher-priority members wait for lower-priority members to finish updating and become ready.</p>
+</td>
 </tr><tr><td><p>&#34;Parallel&#34;</p></td>
-<td></td>
+<td><p>ParallelUpdateStrategy allows all members to update together.</p>
+</td>
 </tr><tr><td><p>&#34;Serial&#34;</p></td>
-<td></td>
+<td><p>SerialUpdateStrategy updates one member at a time.</p>
+</td>
 </tr></tbody>
 </table>
 <hr/>

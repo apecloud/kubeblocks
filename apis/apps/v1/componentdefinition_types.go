@@ -440,15 +440,14 @@ type ComponentDefinitionSpec struct {
 	// +optional
 	MinReadySeconds int32 `json:"minReadySeconds,omitempty"`
 
-	// Specifies which instances can update together when the Component defines roles.
-	// This field has no effect on Components without roles.
+	// Specifies the update order and concurrency for instances when the Component defines roles.
 	//
 	// | Strategy | Update behavior | When to use it |
 	// | --- | --- | --- |
-	// | `Serial` | Update one instance at a time, starting with the lowest `updatePriority`. Wait for each instance to become ready. | Only one instance can restart at a time. |
-	// | `Parallel` | Allow instances in all roles to update together. | Instances can restart independently. |
-	// | `BestEffortParallel` | Limit concurrent updates to help maintain quorum. Instances with different priorities may update together. | Voting members need to maintain quorum during updates. |
-	// | `OrderedParallel` | Wait for lower-priority instances to finish updating and become ready before updating higher-priority instances. Instances with equal priority can update together. | Updates at different `updatePriority` values must not overlap. |
+	// | `Serial` | Updates one instance at a time in ascending `updatePriority` order, waiting for each instance to become ready before updating the next. | Only one instance can restart at a time. |
+	// | `Parallel` | Allows all instances to update together. | Instances can restart independently. |
+	// | `BestEffortParallel` | Limits concurrent updates to help maintain quorum. Instances with different priorities may update together. | Voting members need to maintain quorum during updates. |
+	// | `OrderedParallel` | Allows instances with the same `updatePriority` to update together. Higher-priority instances wait for lower-priority instances to finish updating and become ready. | Updates at different priorities must not overlap. |
 	//
 	// This field is immutable and defaults to 'Serial'.
 	//
@@ -1508,40 +1507,25 @@ type ReplicaRole struct {
 	IsExclusive bool `json:"isExclusive"`
 }
 
-// UpdateStrategy defines the update strategy for cluster components. This strategy determines how updates are applied
-// across the cluster.
+// UpdateStrategy defines the update order and concurrency for component instances or shards.
 //
 // +enum
 // +kubebuilder:validation:Enum={Serial,Parallel,BestEffortParallel,OrderedParallel}
 type UpdateStrategy string
 
 const (
-	// SerialStrategy indicates that updates are applied one at a time in a sequential manner.
-	// The operator waits for each replica to be updated and ready before proceeding to the next one.
-	// This ensures that only one replica is unavailable at a time during the update process.
+	// SerialStrategy updates one instance or shard at a time.
 	SerialStrategy UpdateStrategy = "Serial"
 
-	// ParallelStrategy indicates that updates are applied simultaneously to all Pods of a Component.
-	// The replicas are updated in parallel, with the operator updating all replicas concurrently.
-	// This strategy provides the fastest update time but may lead to a period of reduced availability or
-	// capacity during the update process.
+	// ParallelStrategy allows all instances or shards to update together.
 	ParallelStrategy UpdateStrategy = "Parallel"
 
-	// BestEffortParallelStrategy indicates that the replicas are updated in parallel, with the operator making
-	// a best-effort attempt to update as many replicas as possible concurrently
-	// while maintaining the component's availability.
-	// Unlike the `Parallel` strategy, the `BestEffortParallel` strategy aims to ensure that a minimum number
-	// of replicas remain available during the update process to maintain the component's quorum and functionality.
-	//
-	// For example, consider a component with 5 replicas. To maintain the component's availability and quorum,
-	// the operator may allow a maximum of 2 replicas to be simultaneously updated. This ensures that at least
-	// 3 replicas (a quorum) remain available and functional during the update process.
-	//
-	// The `BestEffortParallel` strategy strikes a balance between update speed and component availability.
+	// BestEffortParallelStrategy limits concurrent updates to help maintain quorum.
+	// Instances with different priorities may update together.
 	BestEffortParallelStrategy UpdateStrategy = "BestEffortParallel"
 
-	// OrderedParallelStrategy allows instances with equal priority to update together.
-	// Instances with lower update priorities must finish first.
+	// OrderedParallelStrategy allows instances with the same `updatePriority` to update together.
+	// Higher-priority instances wait for lower-priority instances to finish updating and become ready.
 	OrderedParallelStrategy UpdateStrategy = "OrderedParallel"
 )
 

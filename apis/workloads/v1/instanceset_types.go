@@ -209,12 +209,14 @@ type InstanceSetSpec struct {
 	// +optional
 	InstanceUpdateStrategy *InstanceUpdateStrategy `json:"instanceUpdateStrategy,omitempty"`
 
-	// Specifies the update order for members with roles.
+	// Specifies the update order and concurrency for members when the InstanceSet defines roles.
 	//
-	// - `Serial` updates one member at a time, starting with the lowest priority.
+	// - `Serial` updates one member at a time in ascending `updatePriority` order,
+	//   waiting for each member to become ready before updating the next.
 	// - `Parallel` allows all members to update together.
-	// - `BestEffortParallel` allows concurrent updates across priorities while trying to maintain quorum.
-	// - `OrderedParallel` waits until all roles are known. Members with equal priority can update together.
+	// - `BestEffortParallel` limits concurrent updates to help maintain quorum.
+	//   Members with different priorities may update together.
+	// - `OrderedParallel` allows members with the same `updatePriority` to update together.
 	//   Higher-priority members wait for lower-priority members to finish updating and become ready.
 	//
 	// +kubebuilder:validation:Enum={Serial,Parallel,BestEffortParallel,OrderedParallel}
@@ -513,15 +515,25 @@ type InstanceUpdateStrategy = kbappsv1.InstanceUpdateStrategy
 // +kubebuilder:object:generate=false
 type RollingUpdate = kbappsv1.RollingUpdate
 
-// MemberUpdateStrategy defines Cluster Component update strategy.
+// MemberUpdateStrategy defines the update order and concurrency for InstanceSet members.
+//
 // +enum
 type MemberUpdateStrategy string
 
 const (
-	SerialUpdateStrategy             MemberUpdateStrategy = "Serial"
-	ParallelUpdateStrategy           MemberUpdateStrategy = "Parallel"
+	// SerialUpdateStrategy updates one member at a time.
+	SerialUpdateStrategy MemberUpdateStrategy = "Serial"
+
+	// ParallelUpdateStrategy allows all members to update together.
+	ParallelUpdateStrategy MemberUpdateStrategy = "Parallel"
+
+	// BestEffortParallelUpdateStrategy limits concurrent updates to help maintain quorum.
+	// Members with different priorities may update together.
 	BestEffortParallelUpdateStrategy MemberUpdateStrategy = "BestEffortParallel"
-	OrderedParallelUpdateStrategy    MemberUpdateStrategy = "OrderedParallel"
+
+	// OrderedParallelUpdateStrategy allows members with the same `updatePriority` to update together.
+	// Higher-priority members wait for lower-priority members to finish updating and become ready.
+	OrderedParallelUpdateStrategy MemberUpdateStrategy = "OrderedParallel"
 )
 
 // ReplicaRole represents a role that can be assigned to a component instance, defining its behavior and responsibilities.

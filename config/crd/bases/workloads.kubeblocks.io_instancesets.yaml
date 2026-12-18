@@ -5688,12 +5688,14 @@ spec:
                 type: object
               memberUpdateStrategy:
                 description: |-
-                  Specifies the update order for members with roles.
+                  Specifies the update order and concurrency for members when the InstanceSet defines roles.
 
-                  - `Serial` updates one member at a time, starting with the lowest priority.
+                  - `Serial` updates one member at a time in ascending `updatePriority` order,
+                    waiting for each member to become ready before updating the next.
                   - `Parallel` allows all members to update together.
-                  - `BestEffortParallel` allows concurrent updates across priorities while trying to maintain quorum.
-                  - `OrderedParallel` waits until all roles are known. Members with equal priority can update together.
+                  - `BestEffortParallel` limits concurrent updates to help maintain quorum.
+                    Members with different priorities may update together.
+                  - `OrderedParallel` allows members with the same `updatePriority` to update together.
                     Higher-priority members wait for lower-priority members to finish updating and become ready.
                 enum:
                 - Serial

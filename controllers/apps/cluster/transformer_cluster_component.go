@@ -175,11 +175,6 @@ func checkAllCompsUpToDate(transCtx *clusterTransformContext, cluster *appsv1.Cl
 		return false, nil
 	}
 	for _, comp := range compList.Items {
-		// A corrected shard can be up to date before its add action succeeds.
-		if comp.Annotations[shardingAddShardKey] != "" &&
-			(&clusterShardingHandler{}).serialUpdate(transCtx, comp.Labels[constant.KBAppShardingNameLabelKey]) {
-			return false, nil
-		}
 		generation, ok := comp.Annotations[constant.KubeBlocksGenerationKey]
 		if !ok {
 			return false, nil
@@ -926,40 +921,30 @@ func (h *clusterShardingHandler) update(transCtx *clusterTransformContext, dag *
 		return err
 	}
 
-	serial := h.serialUpdate(transCtx, name)
-	pendingAdds := make(map[string]*appsv1.Component)
-	if serial {
-		for key := range toUpdate {
-			if comp := runningCompsMap[key]; comp.Annotations[shardingAddShardKey] != "" {
-				pendingAdds[key] = comp.DeepCopy()
-			}
-		}
-	}
 	errorSkip, err3 := h.handleShardAddNRemove(transCtx, name, runningCompsMap, protoCompsMap, toCreate, toDelete, toUpdate)
 
 	h.deleteComps(transCtx, dag, runningCompsMap, toDelete.Difference(errorSkip))
-	if serial {
-		// Persist completed adds even when a template update is deferred.
-		completedAdd := false
-		for key, original := range pendingAdds {
-			if comp := runningCompsMap[key]; comp.Annotations[shardingAddShardKey] == "" {
-				transCtx.Client.(model.GraphClient).Update(dag, original, comp)
-				completedAdd = true
-			}
-		}
-		if !completedAdd && len(toCreate) == 0 && len(toDelete) == 0 {
-			if err3 != nil {
-				// A failed add may need a template correction on the new shard itself.
-				toUpdate = sets.KeySet(pendingAdds)
-			}
-			h.updateSerially(transCtx, dag, runningCompsMap, protoCompsMap, toUpdate)
-		}
-	} else {
-		h.updateComps(transCtx, dag, runningCompsMap, protoCompsMap, toUpdate.Difference(errorSkip))
-	}
+	h.updateComps(transCtx, dag, name, runningCompsMap, protoCompsMap, toUpdate.Difference(errorSkip))
 	h.createComps(transCtx, dag, protoCompsMap, toCreate)
 
 	return err3
+}
+
+func (h *clusterShardingHandler) createComps(transCtx *clusterTransformContext, dag *graph.DAG,
+	protoComps map[string]*appsv1.Component, createSet sets.Set[string]) {
+	graphCli, _ := transCtx.Client.(model.GraphClient)
+	for name := range createSet {
+		graphCli.Create(dag, protoComps[name])
+	}
+}
+
+// deleteComps deletes the subcomponents of the sharding when the shards count is updated.
+func (h *clusterShardingHandler) deleteComps(transCtx *clusterTransformContext, dag *graph.DAG,
+	runningComps map[string]*appsv1.Component, deleteSet sets.Set[string]) {
+	graphCli, _ := transCtx.Client.(model.GraphClient)
+	for name := range deleteSet {
+		h.deleteComp(transCtx, graphCli, dag, runningComps[name], ptr.To(true))
+	}
 }
 
 func (h *clusterShardingHandler) serialUpdate(transCtx *clusterTransformContext, name string) bool {
@@ -985,9 +970,10 @@ func shardUpdateComplete(comp *appsv1.Component) bool {
 
 // A shard can already have the desired spec while its workload is still rolling.
 // Only that shard may receive a newer target until its update completes.
-func serialUpdateCandidates(running map[string]*appsv1.Component) sets.Set[string] {
+func serialUpdateCandidates(running map[string]*appsv1.Component, updateSet sets.Set[string]) sets.Set[string] {
 	creating, updating := sets.New[string](), sets.New[string]()
-	for key, comp := range running {
+	for key := range updateSet {
+		comp := running[key]
 		if !comp.DeletionTimestamp.IsZero() {
 			return nil
 		}
@@ -1011,58 +997,35 @@ func serialUpdateCandidates(running map[string]*appsv1.Component) sets.Set[strin
 	case len(creating) > 0:
 		return creating
 	default:
-		return sets.KeySet(running)
+		return updateSet
 	}
 }
 
-func (h *clusterShardingHandler) updateSerially(transCtx *clusterTransformContext, dag *graph.DAG,
-	running, desired map[string]*appsv1.Component, updateSet sets.Set[string]) {
-	candidates := serialUpdateCandidates(running)
-	graphCli := transCtx.Client.(model.GraphClient)
+func (h *clusterShardingHandler) updateComps(transCtx *clusterTransformContext, dag *graph.DAG, shardingName string,
+	runningComps, protoComps map[string]*appsv1.Component, updateSet sets.Set[string]) {
+	graphCli, _ := transCtx.Client.(model.GraphClient)
+	serial := h.serialUpdate(transCtx, shardingName)
+	var candidates sets.Set[string]
+	if serial {
+		candidates = serialUpdateCandidates(runningComps, updateSet)
+	}
+
 	var next *appsv1.Component
-	for _, key := range sets.List(updateSet) {
-		comp := running[key]
-		obj := copyAndMergeComponent(comp, desired[key])
+	for name := range updateSet {
+		running := runningComps[name]
+		obj := copyAndMergeComponent(running, protoComps[name])
 		if obj == nil {
 			continue
 		}
-		// A Cluster generation change alone does not roll a workload.
-		if equality.Semantic.DeepEqual(comp.Spec, obj.Spec) {
-			graphCli.Update(dag, comp, obj)
-		} else if next == nil && candidates.Has(key) {
+		// Metadata-only changes can proceed alongside a serial spec update.
+		if !serial || equality.Semantic.DeepEqual(running.Spec, obj.Spec) {
+			graphCli.Update(dag, running, obj)
+		} else if candidates.Has(name) && (next == nil || name < next.Name) {
 			next = obj
 		}
 	}
 	if next != nil {
-		graphCli.Update(dag, running[next.Name], next)
-	}
-}
-
-func (h *clusterShardingHandler) createComps(transCtx *clusterTransformContext, dag *graph.DAG,
-	protoComps map[string]*appsv1.Component, createSet sets.Set[string]) {
-	graphCli, _ := transCtx.Client.(model.GraphClient)
-	for name := range createSet {
-		graphCli.Create(dag, protoComps[name])
-	}
-}
-
-// deleteComps deletes the subcomponents of the sharding when the shards count is updated.
-func (h *clusterShardingHandler) deleteComps(transCtx *clusterTransformContext, dag *graph.DAG,
-	runningComps map[string]*appsv1.Component, deleteSet sets.Set[string]) {
-	graphCli, _ := transCtx.Client.(model.GraphClient)
-	for name := range deleteSet {
-		h.deleteComp(transCtx, graphCli, dag, runningComps[name], ptr.To(true))
-	}
-}
-
-func (h *clusterShardingHandler) updateComps(transCtx *clusterTransformContext, dag *graph.DAG,
-	runningComps map[string]*appsv1.Component, protoComps map[string]*appsv1.Component, updateSet sets.Set[string]) {
-	graphCli, _ := transCtx.Client.(model.GraphClient)
-	for name := range updateSet {
-		running, proto := runningComps[name], protoComps[name]
-		if obj := copyAndMergeComponent(running, proto); obj != nil {
-			graphCli.Update(dag, running, obj)
-		}
+		graphCli.Update(dag, runningComps[next.Name], next)
 	}
 }
 

@@ -1929,8 +1929,8 @@ spec:
                 allOf:
                 - enum:
                   - Serial
-                  - BestEffortParallel
                   - Parallel
+                  - BestEffortParallel
                   - OrderedParallel
                 - enum:
                   - Serial
@@ -2019,8 +2019,8 @@ spec:
                 allOf:
                 - enum:
                   - Serial
-                  - BestEffortParallel
                   - Parallel
+                  - BestEffortParallel
                   - OrderedParallel
                 - enum:
                   - Serial

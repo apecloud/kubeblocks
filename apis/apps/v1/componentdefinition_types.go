@@ -448,10 +448,7 @@ type ComponentDefinitionSpec struct {
 	// | `Serial` | Update one instance at a time, starting with the lowest `updatePriority`. Wait for each instance to become ready. | Only one instance can restart at a time. |
 	// | `Parallel` | Allow instances in all roles to update together. | Instances can restart independently. |
 	// | `BestEffortParallel` | Limit concurrent updates to help maintain quorum. Instances with different priorities may update together. | Voting members need to maintain quorum during updates. |
-	// | `OrderedParallel` | Wait for lower-priority instances to finish updating and become ready before updating higher-priority instances. Instances with equal priority can update together. | Replicas should update in parallel before the primary restarts. |
-	//
-	// With `OrderedParallel`, assign replicas a lower `updatePriority` than the primary.
-	// Updates wait until each instance has a recognized role. Quorum restrictions still apply.
+	// | `OrderedParallel` | Wait for lower-priority instances to finish updating and become ready before updating higher-priority instances. Instances with equal priority can update together. | Updates at different `updatePriority` values must not overlap. |
 	//
 	// This field is immutable and defaults to 'Serial'.
 	//
@@ -1515,7 +1512,7 @@ type ReplicaRole struct {
 // across the cluster.
 //
 // +enum
-// +kubebuilder:validation:Enum={Serial,BestEffortParallel,Parallel,OrderedParallel}
+// +kubebuilder:validation:Enum={Serial,Parallel,BestEffortParallel,OrderedParallel}
 type UpdateStrategy string
 
 const (

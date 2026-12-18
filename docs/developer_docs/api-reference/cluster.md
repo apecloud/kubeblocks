@@ -1611,12 +1611,10 @@ This field has no effect on Components without roles.</p>
 <tr>
 <td><code>OrderedParallel</code></td>
 <td>Wait for lower-priority instances to finish updating and become ready before updating higher-priority instances. Instances with equal priority can update together.</td>
-<td>Replicas should update in parallel before the primary restarts.</td>
+<td>Updates at different <code>updatePriority</code> values must not overlap.</td>
 </tr>
 </tbody>
 </table>
-<p>With <code>OrderedParallel</code>, assign replicas a lower <code>updatePriority</code> than the primary.
-Updates wait until each instance has a recognized role. Quorum restrictions still apply.</p>
 <p>This field is immutable and defaults to &lsquo;Serial&rsquo;.</p>
 </td>
 </tr>
@@ -5891,12 +5889,10 @@ This field has no effect on Components without roles.</p>
 <tr>
 <td><code>OrderedParallel</code></td>
 <td>Wait for lower-priority instances to finish updating and become ready before updating higher-priority instances. Instances with equal priority can update together.</td>
-<td>Replicas should update in parallel before the primary restarts.</td>
+<td>Updates at different <code>updatePriority</code> values must not overlap.</td>
 </tr>
 </tbody>
 </table>
-<p>With <code>OrderedParallel</code>, assign replicas a lower <code>updatePriority</code> than the primary.
-Updates wait until each instance has a recognized role. Quorum restrictions still apply.</p>
 <p>This field is immutable and defaults to &lsquo;Serial&rsquo;.</p>
 </td>
 </tr>

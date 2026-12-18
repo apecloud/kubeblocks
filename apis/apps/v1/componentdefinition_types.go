@@ -442,6 +442,7 @@ type ComponentDefinitionSpec struct {
 	//
 	// This field is immutable and defaults to 'Serial'.
 	//
+	// +kubebuilder:validation:Enum={Serial,Parallel,BestEffortParallel}
 	// +kubebuilder:default=Serial
 	// +optional
 	UpdateStrategy *UpdateStrategy `json:"updateStrategy,omitempty"`
@@ -1439,7 +1440,6 @@ type ReplicaRole struct {
 // UpdateStrategy defines the update order and concurrency for component instances or shards.
 //
 // +enum
-// +kubebuilder:validation:Enum={Serial,BestEffortParallel,Parallel}
 type UpdateStrategy string
 
 const (

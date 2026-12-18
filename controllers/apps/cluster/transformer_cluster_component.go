@@ -921,7 +921,7 @@ func (h *clusterShardingHandler) updateShards(transCtx *clusterTransformContext,
 
 	// TODO: update strategy
 	h.deleteComps(transCtx, dag, runningComps, toDelete.Difference(blocked))
-	h.updateComps(transCtx, dag, runningComps, protoComps, originals, toUpdate.Difference(blocked))
+	h.updateComps(transCtx, dag, originals, runningComps, protoComps, toUpdate.Difference(blocked))
 	h.createComps(transCtx, dag, protoComps, toCreate.Difference(blocked))
 
 	return err
@@ -945,11 +945,11 @@ func (h *clusterShardingHandler) deleteComps(transCtx *clusterTransformContext, 
 }
 
 func (h *clusterShardingHandler) updateComps(transCtx *clusterTransformContext, dag *graph.DAG,
-	runningComps, protoComps, originals map[string]*appsv1.Component, updateSet sets.Set[string]) {
+	originals, runningComps, protoComps map[string]*appsv1.Component, updateSet sets.Set[string]) {
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	for name := range updateSet {
-		running, original := runningComps[name], originals[name]
-		obj := copyAndMergeShardComponent(running, protoComps[name])
+		original, running, proto := originals[name], runningComps[name], protoComps[name]
+		obj := copyAndMergeShardComponent(running, proto)
 		if original == nil {
 			original = running
 		} else if obj == nil && shardingActionStateChanged(original, running) {

@@ -190,24 +190,6 @@ var _ = Describe("update plan test.", func() {
 			checkPlan(expectedPlan, true)
 		})
 
-		It("splits priorities within best effort batches and preserves both follower halves", func() {
-			its.Spec.Roles = []workloads.ReplicaRole{
-				{Name: "Observer", UpdatePriority: 1},
-				{Name: "Learner", UpdatePriority: 2},
-				{Name: "Logger", ParticipatesInQuorum: true, UpdatePriority: 3},
-				{Name: "Follower", ParticipatesInQuorum: true, UpdatePriority: 4},
-				{Name: "Voter", ParticipatesInQuorum: true, UpdatePriority: 4},
-				{Name: "Leader", ParticipatesInQuorum: true, UpdatePriority: 5},
-			}
-			pod2.Labels[RoleLabelKey] = "observer"
-			pod4.Labels[RoleLabelKey] = "voter"
-			pod6.Labels[RoleLabelKey] = "follower"
-			its.Spec.MemberUpdateStrategy = ptr.To(workloads.OrderedParallelUpdateStrategy)
-			checkPlan([][]*corev1.Pod{
-				{pod2}, {pod3}, {pod1}, {pod6}, {pod4, pod0}, {pod5}, {},
-			}, true)
-		})
-
 		It("should work well with role-less and heterogeneous pods", func() {
 			By("build a serial plan with role-less and heterogeneous pods")
 			its.Spec.MemberUpdateStrategy = ptr.To(workloads.SerialUpdateStrategy)

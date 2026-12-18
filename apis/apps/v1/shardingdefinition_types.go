@@ -73,7 +73,6 @@ type ShardingDefinitionSpec struct {
 	//
 	// This field is immutable.
 	//
-	// +kubebuilder:validation:Enum={Serial,Parallel}
 	// +kubebuilder:default=Serial
 	// +optional
 	ProvisionStrategy *UpdateStrategy `json:"provisionStrategy,omitempty"`
@@ -82,7 +81,6 @@ type ShardingDefinitionSpec struct {
 	//
 	// This field is immutable.
 	//
-	// +kubebuilder:validation:Enum={Serial,Parallel}
 	// +kubebuilder:default=Serial
 	// +optional
 	UpdateStrategy *UpdateStrategy `json:"updateStrategy,omitempty"`

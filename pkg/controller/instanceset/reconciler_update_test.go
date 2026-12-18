@@ -21,7 +21,6 @@ package instanceset
 
 import (
 	"context"
-	"fmt"
 	"reflect"
 	"slices"
 	"testing"
@@ -1184,104 +1183,6 @@ func TestDirectConfigRollbackPreservesInheritedSameMountReload(t *testing.T) {
 			if !reflect.DeepEqual(spy.configs, []string{"global-aux"}) {
 				t.Fatalf("reloads=%v; want inherited B reload for overridden member before restart", spy.configs)
 			}
-		})
-	}
-}
-
-func TestRollingRestartByMemberStrategy(t *testing.T) {
-	for _, tt := range []struct {
-		strategy        workloads.MemberUpdateStrategy
-		replicas        int32
-		primary         string
-		primaryPriority int
-		maxUnavailable  int32
-		rounds          [][]string
-	}{
-		{workloads.SerialUpdateStrategy, 4, "demo-3", 2, 2, [][]string{{"demo-2"}, {"demo-1"}, {"demo-0"}, {"demo-3"}}},
-		{workloads.ParallelUpdateStrategy, 4, "demo-3", 2, 2, [][]string{{"demo-1", "demo-2"}, {"demo-0", "demo-3"}}},
-		{workloads.BestEffortParallelUpdateStrategy, 4, "demo-3", 2, 2, [][]string{{"demo-1", "demo-2"}, {"demo-0", "demo-3"}}},
-		{workloads.OrderedParallelUpdateStrategy, 4, "demo-3", 2, 2, [][]string{{"demo-1", "demo-2"}, {"demo-0"}, {"demo-3"}}},
-		{workloads.OrderedParallelUpdateStrategy, 2, "demo-1", 2, 2, [][]string{{"demo-0"}, {"demo-1"}}},
-		{workloads.OrderedParallelUpdateStrategy, 2, "demo-1", 0, 1, [][]string{{"demo-0"}, {"demo-1"}}},
-		{workloads.OrderedParallelUpdateStrategy, 2, "demo-1", -1, 2, [][]string{{"demo-0"}, {"demo-1"}}},
-		{workloads.OrderedParallelUpdateStrategy, 2, "", 0, 2, [][]string{{"demo-0", "demo-1"}}},
-	} {
-		name := fmt.Sprintf("%s/primary=%s/priority=%d", tt.strategy, tt.primary, tt.primaryPriority)
-		t.Run(name, func(t *testing.T) {
-			its := legacyInstanceStatusSet(tt.replicas)
-			its.Spec.Instances = nil
-			its.Spec.PodManagementPolicy = "Parallel"
-			its.Spec.ParallelPodManagementConcurrency = ptr.To(intstr.FromString("100%"))
-			its.Spec.MemberUpdateStrategy = &tt.strategy
-			if tt.primary != "" {
-				its.Spec.Roles = []workloads.ReplicaRole{
-					{Name: "primary", UpdatePriority: tt.primaryPriority, IsExclusive: true},
-					{Name: "secondary", UpdatePriority: tt.primaryPriority - 1},
-				}
-			}
-			its.Spec.InstanceUpdateStrategy = &workloads.InstanceUpdateStrategy{
-				Type:          "RollingUpdate",
-				RollingUpdate: &workloads.RollingUpdate{MaxUnavailable: ptr.To(intstr.FromInt32(tt.maxUnavailable))},
-			}
-			tree := kubebuilderx.NewObjectTree()
-			tree.SetRoot(its)
-			align := func() map[string]*corev1.Pod {
-				runDirectReconciler(t, NewReplicasAlignmentReconciler(), tree)
-				pods := map[string]*corev1.Pod{}
-				for _, obj := range tree.List(&corev1.Pod{}) {
-					pod := obj.(*corev1.Pod)
-					pod.Status.Phase = corev1.PodRunning
-					pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
-					if pod.Name == tt.primary {
-						pod.Labels[RoleLabelKey] = "primary"
-					} else if tt.primary != "" {
-						pod.Labels[RoleLabelKey] = "secondary"
-					}
-					pods[pod.Name] = pod
-				}
-				return pods
-			}
-			runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
-			pods := align()
-			its.Generation++
-			its.Spec.Template.Annotations = map[string]string{constant.RestartAnnotationKey: "2026-01-01T00:00:00Z"}
-			runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
-			checkRound := func(want ...string) {
-				t.Helper()
-				runDirectReconciler(t, NewUpdateReconciler(), tree)
-				var got []string
-				for name, pod := range pods {
-					obj, err := tree.Get(pod)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if obj == nil {
-						got = append(got, name)
-					}
-				}
-				slices.Sort(got)
-				if !slices.Equal(got, want) {
-					t.Fatalf("deleted pods %v, want %v", got, want)
-				}
-			}
-			for _, want := range tt.rounds {
-				checkRound(want...)
-				pods = align()
-				if tt.strategy == workloads.OrderedParallelUpdateStrategy && len(want) == 1 && want[0] == "demo-0" {
-					secondary := pods["demo-0"]
-					secondary.Status.Conditions[0].Status = corev1.ConditionFalse
-					checkRound()
-					// The replacement can become Ready before its role is known.
-					delete(secondary.Labels, RoleLabelKey)
-					checkRound()
-					secondary.Status.Conditions[0].Status = corev1.ConditionTrue
-					checkRound()
-					secondary.Labels[RoleLabelKey] = "unknown"
-					checkRound()
-					secondary.Labels[RoleLabelKey] = "secondary"
-				}
-			}
-			checkRound()
 		})
 	}
 }

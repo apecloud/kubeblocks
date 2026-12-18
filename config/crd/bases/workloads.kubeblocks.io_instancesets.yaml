@@ -5693,15 +5693,12 @@ spec:
                   - `Serial` updates one member at a time in ascending `updatePriority` order,
                     waiting for each member to become ready before updating the next.
                   - `Parallel` allows all members to update together.
-                  - `BestEffortParallel` limits concurrent updates to help maintain quorum.
-                    Members with different priorities may update together.
-                  - `OrderedParallel` allows members with the same `updatePriority` to update together.
-                    Higher-priority members wait for lower-priority members to finish updating and become ready.
+                  - `BestEffortParallel` groups members by quorum participation and `updatePriority`
+                    to help maintain availability. Members with different priorities may update together.
                 enum:
                 - Serial
                 - Parallel
                 - BestEffortParallel
-                - OrderedParallel
                 type: string
               minReadySeconds:
                 default: 0
@@ -5863,9 +5860,15 @@ spec:
                     participatesInQuorum:
                       default: false
                       description: |-
-                        ParticipatesInQuorum indicates whether instances with this role count toward quorum.
-                        Roles that participate in quorum should have higher `updatePriority` values
-                        than roles that do not.
+                        ParticipatesInQuorum indicates whether `BestEffortParallel` treats instances
+                        with this role as quorum members during rolling updates.
+                        Quorum members can include voting members in consensus-based systems
+                        or primary and standby instances in replication-based systems.
+
+                        Assign higher `updatePriority` values to roles that participate in quorum
+                        than to roles that do not. If no role participates in quorum,
+                        `BestEffortParallel` may update instances with different priorities together.
+
                         The default value is false.
 
                         This field is immutable once set.

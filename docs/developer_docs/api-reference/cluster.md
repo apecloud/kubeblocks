@@ -1604,13 +1604,8 @@ UpdateStrategy
 </tr>
 <tr>
 <td><code>BestEffortParallel</code></td>
-<td>Limits concurrent updates to help maintain quorum. Instances with different priorities may update together.</td>
-<td>Voting members need to maintain quorum during updates.</td>
-</tr>
-<tr>
-<td><code>OrderedParallel</code></td>
-<td>Allows instances with the same <code>updatePriority</code> to update together. Higher-priority instances wait for lower-priority instances to finish updating and become ready.</td>
-<td>Updates at different priorities must not overlap.</td>
+<td>Groups instances by quorum participation and <code>updatePriority</code> to help maintain availability. Instances with different priorities may update together.</td>
+<td>Quorum members should update in batches.</td>
 </tr>
 </tbody>
 </table>
@@ -5881,13 +5876,8 @@ UpdateStrategy
 </tr>
 <tr>
 <td><code>BestEffortParallel</code></td>
-<td>Limits concurrent updates to help maintain quorum. Instances with different priorities may update together.</td>
-<td>Voting members need to maintain quorum during updates.</td>
-</tr>
-<tr>
-<td><code>OrderedParallel</code></td>
-<td>Allows instances with the same <code>updatePriority</code> to update together. Higher-priority instances wait for lower-priority instances to finish updating and become ready.</td>
-<td>Updates at different priorities must not overlap.</td>
+<td>Groups instances by quorum participation and <code>updatePriority</code> to help maintain availability. Instances with different priorities may update together.</td>
+<td>Quorum members should update in batches.</td>
 </tr>
 </tbody>
 </table>
@@ -10746,10 +10736,14 @@ bool
 </td>
 <td>
 <em>(Optional)</em>
-<p>ParticipatesInQuorum indicates whether instances with this role count toward quorum.
-Roles that participate in quorum should have higher <code>updatePriority</code> values
-than roles that do not.
-The default value is false.</p>
+<p>ParticipatesInQuorum indicates whether <code>BestEffortParallel</code> treats instances
+with this role as quorum members during rolling updates.
+Quorum members can include voting members in consensus-based systems
+or primary and standby instances in replication-based systems.</p>
+<p>Assign higher <code>updatePriority</code> values to roles that participate in quorum
+than to roles that do not. If no role participates in quorum,
+<code>BestEffortParallel</code> may update instances with different priorities together.</p>
+<p>The default value is false.</p>
 <p>This field is immutable once set.</p>
 </td>
 </tr>
@@ -14028,12 +14022,9 @@ VarOption
 </tr>
 </thead>
 <tbody><tr><td><p>&#34;BestEffortParallel&#34;</p></td>
-<td><p>BestEffortParallelStrategy limits concurrent updates to help maintain quorum.
+<td><p>BestEffortParallelStrategy groups instances by quorum participation and <code>updatePriority</code>
+to help maintain availability.
 Instances with different priorities may update together.</p>
-</td>
-</tr><tr><td><p>&#34;OrderedParallel&#34;</p></td>
-<td><p>OrderedParallelStrategy allows instances with the same <code>updatePriority</code> to update together.
-Higher-priority instances wait for lower-priority instances to finish updating and become ready.</p>
 </td>
 </tr><tr><td><p>&#34;Parallel&#34;</p></td>
 <td><p>ParallelStrategy allows all instances or shards to update together.</p>
@@ -19211,10 +19202,8 @@ MemberUpdateStrategy
 <li><code>Serial</code> updates one member at a time in ascending <code>updatePriority</code> order,
 waiting for each member to become ready before updating the next.</li>
 <li><code>Parallel</code> allows all members to update together.</li>
-<li><code>BestEffortParallel</code> limits concurrent updates to help maintain quorum.
-Members with different priorities may update together.</li>
-<li><code>OrderedParallel</code> allows members with the same <code>updatePriority</code> to update together.
-Higher-priority members wait for lower-priority members to finish updating and become ready.</li>
+<li><code>BestEffortParallel</code> groups members by quorum participation and <code>updatePriority</code>
+to help maintain availability. Members with different priorities may update together.</li>
 </ul>
 </td>
 </tr>
@@ -20022,10 +20011,8 @@ MemberUpdateStrategy
 <li><code>Serial</code> updates one member at a time in ascending <code>updatePriority</code> order,
 waiting for each member to become ready before updating the next.</li>
 <li><code>Parallel</code> allows all members to update together.</li>
-<li><code>BestEffortParallel</code> limits concurrent updates to help maintain quorum.
-Members with different priorities may update together.</li>
-<li><code>OrderedParallel</code> allows members with the same <code>updatePriority</code> to update together.
-Higher-priority members wait for lower-priority members to finish updating and become ready.</li>
+<li><code>BestEffortParallel</code> groups members by quorum participation and <code>updatePriority</code>
+to help maintain availability. Members with different priorities may update together.</li>
 </ul>
 </td>
 </tr>
@@ -21487,12 +21474,9 @@ Data is received through stdin. The action must be idempotent to allow retries f
 </tr>
 </thead>
 <tbody><tr><td><p>&#34;BestEffortParallel&#34;</p></td>
-<td><p>BestEffortParallelUpdateStrategy limits concurrent updates to help maintain quorum.
+<td><p>BestEffortParallelUpdateStrategy groups members by quorum participation and <code>updatePriority</code>
+to help maintain availability.
 Members with different priorities may update together.</p>
-</td>
-</tr><tr><td><p>&#34;OrderedParallel&#34;</p></td>
-<td><p>OrderedParallelUpdateStrategy allows members with the same <code>updatePriority</code> to update together.
-Higher-priority members wait for lower-priority members to finish updating and become ready.</p>
 </td>
 </tr><tr><td><p>&#34;Parallel&#34;</p></td>
 <td><p>ParallelUpdateStrategy allows all members to update together.</p>

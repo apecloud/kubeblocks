@@ -214,12 +214,10 @@ type InstanceSetSpec struct {
 	// - `Serial` updates one member at a time in ascending `updatePriority` order,
 	//   waiting for each member to become ready before updating the next.
 	// - `Parallel` allows all members to update together.
-	// - `BestEffortParallel` limits concurrent updates to help maintain quorum.
-	//   Members with different priorities may update together.
-	// - `OrderedParallel` allows members with the same `updatePriority` to update together.
-	//   Higher-priority members wait for lower-priority members to finish updating and become ready.
+	// - `BestEffortParallel` groups members by quorum participation and `updatePriority`
+	//   to help maintain availability. Members with different priorities may update together.
 	//
-	// +kubebuilder:validation:Enum={Serial,Parallel,BestEffortParallel,OrderedParallel}
+	// +kubebuilder:validation:Enum={Serial,Parallel,BestEffortParallel}
 	// +optional
 	MemberUpdateStrategy *MemberUpdateStrategy `json:"memberUpdateStrategy,omitempty"`
 
@@ -527,13 +525,10 @@ const (
 	// ParallelUpdateStrategy allows all members to update together.
 	ParallelUpdateStrategy MemberUpdateStrategy = "Parallel"
 
-	// BestEffortParallelUpdateStrategy limits concurrent updates to help maintain quorum.
+	// BestEffortParallelUpdateStrategy groups members by quorum participation and `updatePriority`
+	// to help maintain availability.
 	// Members with different priorities may update together.
 	BestEffortParallelUpdateStrategy MemberUpdateStrategy = "BestEffortParallel"
-
-	// OrderedParallelUpdateStrategy allows members with the same `updatePriority` to update together.
-	// Higher-priority members wait for lower-priority members to finish updating and become ready.
-	OrderedParallelUpdateStrategy MemberUpdateStrategy = "OrderedParallel"
 )
 
 // ReplicaRole represents a role that can be assigned to a component instance, defining its behavior and responsibilities.

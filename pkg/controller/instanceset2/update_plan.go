@@ -131,12 +131,16 @@ func (p *realUpdatePlan) build() {
 		p.buildSerialUpdatePlan()
 	case workloads.ParallelUpdateStrategy:
 		p.buildParallelUpdatePlan()
-	case workloads.BestEffortParallelUpdateStrategy, workloads.OrderedParallelUpdateStrategy:
-		p.buildRoleBasedUpdatePlan(rolePriorityMap, memberUpdateStrategy == workloads.OrderedParallelUpdateStrategy)
+	case workloads.BestEffortParallelUpdateStrategy:
+		p.buildBestEffortParallelUpdatePlan(rolePriorityMap)
 	}
 }
 
-func (p *realUpdatePlan) buildRoleBasedUpdatePlan(rolePriorityMap map[string]int, ordered bool) {
+// unknown & empty & roles that do not participate in quorum & 1/2 followers -> 1/2 followers -> leader
+func (p *realUpdatePlan) buildBestEffortParallelUpdatePlan(rolePriorityMap map[string]int) {
+	currentVertex, _ := model.FindRootVertex(p.dag)
+	preVertex := currentVertex
+
 	quorumPriority := math.MaxInt32
 	leaderPriority := 0
 	for _, role := range p.its.Spec.Roles {
@@ -149,49 +153,54 @@ func (p *realUpdatePlan) buildRoleBasedUpdatePlan(rolePriorityMap map[string]int
 		}
 	}
 
-	// Keep the BestEffortParallel boundaries, including the split between equal-priority followers.
-	followerStart, followerCount := 0, 0
-	for i := range p.instances {
-		role := getInstanceRoleName(&p.instances[i])
-		priority, known := rolePriorityMap[role]
-		if ordered && len(p.its.Spec.Roles) > 0 && (role == "" || !known) {
-			// Wait for the role probe before admitting any batch. Zero is a valid priority,
-			// so using it for an unconfirmed role could let a later batch start early.
-			return
+	// append unknown, empty and roles that do not participate in quorum
+	index := 0
+	instanceList := p.instances
+	for i, inst := range instanceList {
+		roleName := getInstanceRoleName(&inst)
+		if getRolePriority(rolePriorityMap, roleName) < quorumPriority {
+			vertex := &model.ObjectVertex{Obj: &instanceList[i]}
+			p.dag.AddConnect(preVertex, vertex)
+			currentVertex = vertex
+			index++
 		}
-		switch {
-		case priority < quorumPriority:
-			followerStart++
-		case priority < leaderPriority:
+	}
+	preVertex = currentVertex
+
+	// append 1/2 followers
+	instanceList = instanceList[index:]
+	followerCount := 0
+	for _, inst := range instanceList {
+		roleName := getInstanceRoleName(&inst)
+		if getRolePriority(rolePriorityMap, roleName) < leaderPriority {
 			followerCount++
 		}
 	}
-
-	tail, _ := model.FindRootVertex(p.dag)
-	appendBatch := func(start, end int) {
-		parent := tail
-		var previousPriority int
-		for i := start; i < end; i++ {
-			if ordered {
-				priority := getRolePriority(rolePriorityMap, getInstanceRoleName(&p.instances[i]))
-				if i > start && priority != previousPriority {
-					// WalkBFS finishes the current level before visiting children of its last member.
-					parent = tail
-				}
-				previousPriority = priority
-			}
-			vertex := &model.ObjectVertex{Obj: &p.instances[i]}
-			p.dag.AddConnect(parent, vertex)
-			tail = vertex
-		}
+	end := followerCount / 2
+	for i := 0; i < end; i++ {
+		vertex := &model.ObjectVertex{Obj: &instanceList[i]}
+		p.dag.AddConnect(preVertex, vertex)
+		currentVertex = vertex
 	}
+	preVertex = currentVertex
 
-	mid := followerStart + followerCount/2
-	leaderStart := followerStart + followerCount
-	appendBatch(0, followerStart)
-	appendBatch(followerStart, mid)
-	appendBatch(mid, leaderStart)
-	appendBatch(leaderStart, len(p.instances))
+	// append the other 1/2 followers
+	instanceList = instanceList[end:]
+	end = followerCount - end
+	for i := 0; i < end; i++ {
+		vertex := &model.ObjectVertex{Obj: &instanceList[i]}
+		p.dag.AddConnect(preVertex, vertex)
+		currentVertex = vertex
+	}
+	preVertex = currentVertex
+
+	// append leader
+	instanceList = instanceList[end:]
+	end = len(instanceList)
+	for i := 0; i < end; i++ {
+		vertex := &model.ObjectVertex{Obj: &instanceList[i]}
+		p.dag.AddConnect(preVertex, vertex)
+	}
 }
 
 // unknown & empty & all roles

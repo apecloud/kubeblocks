@@ -446,8 +446,7 @@ type ComponentDefinitionSpec struct {
 	// | --- | --- | --- |
 	// | `Serial` | Updates one instance at a time in ascending `updatePriority` order, waiting for each instance to become ready before updating the next. | Only one instance can restart at a time. |
 	// | `Parallel` | Allows all instances to update together. | Instances can restart independently. |
-	// | `BestEffortParallel` | Limits concurrent updates to help maintain quorum. Instances with different priorities may update together. | Voting members need to maintain quorum during updates. |
-	// | `OrderedParallel` | Allows instances with the same `updatePriority` to update together. Higher-priority instances wait for lower-priority instances to finish updating and become ready. | Updates at different priorities must not overlap. |
+	// | `BestEffortParallel` | Groups instances by quorum participation and `updatePriority` to help maintain availability. Instances with different priorities may update together. | Quorum members should update in batches. |
 	//
 	// This field is immutable and defaults to 'Serial'.
 	//
@@ -1471,9 +1470,15 @@ type ReplicaRole struct {
 	// +optional
 	UpdatePriority int `json:"updatePriority"`
 
-	// ParticipatesInQuorum indicates whether instances with this role count toward quorum.
-	// Roles that participate in quorum should have higher `updatePriority` values
-	// than roles that do not.
+	// ParticipatesInQuorum indicates whether `BestEffortParallel` treats instances
+	// with this role as quorum members during rolling updates.
+	// Quorum members can include voting members in consensus-based systems
+	// or primary and standby instances in replication-based systems.
+	//
+	// Assign higher `updatePriority` values to roles that participate in quorum
+	// than to roles that do not. If no role participates in quorum,
+	// `BestEffortParallel` may update instances with different priorities together.
+	//
 	// The default value is false.
 	//
 	// This field is immutable once set.
@@ -1498,7 +1503,7 @@ type ReplicaRole struct {
 // UpdateStrategy defines the update order and concurrency for component instances or shards.
 //
 // +enum
-// +kubebuilder:validation:Enum={Serial,Parallel,BestEffortParallel,OrderedParallel}
+// +kubebuilder:validation:Enum={Serial,BestEffortParallel,Parallel}
 type UpdateStrategy string
 
 const (
@@ -1508,13 +1513,10 @@ const (
 	// ParallelStrategy allows all instances or shards to update together.
 	ParallelStrategy UpdateStrategy = "Parallel"
 
-	// BestEffortParallelStrategy limits concurrent updates to help maintain quorum.
+	// BestEffortParallelStrategy groups instances by quorum participation and `updatePriority`
+	// to help maintain availability.
 	// Instances with different priorities may update together.
 	BestEffortParallelStrategy UpdateStrategy = "BestEffortParallel"
-
-	// OrderedParallelStrategy allows instances with the same `updatePriority` to update together.
-	// Higher-priority instances wait for lower-priority instances to finish updating and become ready.
-	OrderedParallelStrategy UpdateStrategy = "OrderedParallel"
 )
 
 // ComponentLifecycleActions defines a collection of Actions for customizing the behavior of a Component.

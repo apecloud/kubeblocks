@@ -2459,6 +2459,7 @@ var _ = Describe("cluster component transformer test", func() {
 				Expect(transformer.Transform(transCtx, dag)).Should(Succeed())
 				Expect(actionDone).Should(BeTrue())
 				Expect(graphCli.IsAction(dag, shard, model.ActionUpdatePtr())).Should(BeTrue())
+				Expect(reader.Objects[0]).Should(Equal(shard))
 				vertex := graphCli.FindMatchedVertex(dag, shard).(*model.ObjectVertex)
 				Expect(vertex.OriObj).Should(Equal(shard))
 				updated := vertex.Obj.(*appsv1.Component)

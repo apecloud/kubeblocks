@@ -729,6 +729,7 @@ func (r *BackupReconciler) handleRunningPhase(
 		return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "sync continuous backup encryption config failed")
 	}
 	var (
+		nextFailureCheck  time.Time
 		missingTarget     bool
 		existFailedAction bool
 		waiting           bool
@@ -776,7 +777,8 @@ func (r *BackupReconciler) handleRunningPhase(
 			// the backup actions for selected pod
 		targetPodBackupActions:
 			for _, act := range acts {
-				if sts, ok := act.(*action.StatefulSetAction); ok {
+				sts, _ := act.(*action.StatefulSetAction)
+				if sts != nil {
 					sts.StopOnFailure = stopOnFailure
 				}
 				status, err := act.Execute(actionCtx)
@@ -793,36 +795,43 @@ func (r *BackupReconciler) handleRunningPhase(
 					existFailedAction = true
 					break targetPodBackupActions
 				case dpv1alpha1.ActionPhaseRunning:
+					// A failure can outlast its last Pod event. The target may also
+					// lose readiness before the worker timeout without waking us.
+					if archive != nil && sts != nil && !sts.FailureDeadline.IsZero() &&
+						(nextFailureCheck.IsZero() || sts.FailureDeadline.Before(nextFailureCheck)) {
+						nextFailureCheck = sts.FailureDeadline
+					}
 					waiting = true
 					break targetPodBackupActions
 				}
 			}
 		}
 	}
+	var failure error
 	if missingTarget {
-		return r.updateStatusIfFailed(reqCtx, backup, request.Backup, noTargetPodsError(request.BackupPolicy))
+		failure = noTargetPodsError(request.BackupPolicy)
+	} else if existFailedAction && (continuousBackup || !waiting) {
+		failure = fmt.Errorf("there are failed actions, you can obtain the more information in the status.actions")
 	}
-	if continuousBackup && existFailedAction {
-		return r.updateStatusIfFailed(reqCtx, backup, request.Backup,
-			fmt.Errorf("there are failed actions, you can obtain the more information in the status.actions"))
-	}
-	if waiting {
-		// reset time related fields for continuous backup
-		request.Status.CompletionTimestamp = nil
-		request.Status.Duration = nil
-		err = dpbackup.SetExpirationTime(request.Backup)
-		if err != nil {
-			return r.updateStatusIfFailed(reqCtx, backup, request.Backup, fmt.Errorf("failed to set expiration time, %v", err))
+	if waiting || failure != nil {
+		if failure != nil {
+			r.markBackupFailed(request.Backup, failure)
+		} else {
+			request.Status.CompletionTimestamp = nil
+			request.Status.Duration = nil
+			if err = dpbackup.SetExpirationTime(request.Backup); err != nil {
+				return r.updateStatusIfFailed(reqCtx, backup, request.Backup, fmt.Errorf("failed to set expiration time, %v", err))
+			}
 		}
-		// update status
 		if err = r.Client.Status().Patch(reqCtx.Ctx, request.Backup, client.MergeFrom(backup)); err != nil {
 			return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "")
 		}
-		return intctrlutil.Reconciled()
-	}
-	if existFailedAction {
-		return r.updateStatusIfFailed(reqCtx, backup, request.Backup,
-			fmt.Errorf("there are failed actions, you can obtain the more information in the status.actions"))
+		if !nextFailureCheck.IsZero() {
+			// Returning a sibling's failure would replace this deadline with
+			// error backoff. The deadline may already have passed during the patch.
+			return intctrlutil.RequeueAfter(max(time.Until(nextFailureCheck), time.Millisecond), reqCtx.Log, "recheck archive worker failure")
+		}
+		return ctrl.Result{}, failure
 	}
 	return r.completeBackup(reqCtx, backup, request.Backup)
 }
@@ -1045,6 +1054,14 @@ func (r *BackupReconciler) updateStatusIfFailed(
 	if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeRequeue) {
 		return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "")
 	}
+	r.markBackupFailed(backup, err)
+	if errUpdate := r.Client.Status().Patch(reqCtx.Ctx, backup, client.MergeFrom(original)); errUpdate != nil {
+		return intctrlutil.CheckedRequeueWithError(errUpdate, reqCtx.Log, "")
+	}
+	return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "")
+}
+
+func (r *BackupReconciler) markBackupFailed(backup *dpv1alpha1.Backup, err error) {
 	sendWarningEventForError(r.Recorder, backup, err)
 	backup.Status.Phase = dpv1alpha1.BackupPhaseFailed
 	backup.Status.FailureReason = err.Error()
@@ -1052,11 +1069,6 @@ func (r *BackupReconciler) updateStatusIfFailed(
 	// set expiration time for failed backup, make sure the failed backup will be
 	// deleted after the expiration time.
 	_ = dpbackup.SetExpirationTime(backup)
-
-	if errUpdate := r.Client.Status().Patch(reqCtx.Ctx, backup, client.MergeFrom(original)); errUpdate != nil {
-		return intctrlutil.CheckedRequeueWithError(errUpdate, reqCtx.Log, "")
-	}
-	return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "")
 }
 
 func (r *BackupReconciler) deleteVolumeSnapshots(reqCtx intctrlutil.RequestCtx,

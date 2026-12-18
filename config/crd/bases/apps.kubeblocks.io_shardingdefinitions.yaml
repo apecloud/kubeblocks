@@ -1926,19 +1926,14 @@ spec:
                     type: object
                 type: object
               provisionStrategy:
-                allOf:
-                - enum:
-                  - Serial
-                  - Parallel
-                  - BestEffortParallel
-                - enum:
-                  - Serial
-                  - Parallel
                 default: Serial
                 description: |-
                   Specifies the strategy for provisioning shards of the sharding. Only `Serial` and `Parallel` are supported.
 
                   This field is immutable.
+                enum:
+                - Serial
+                - Parallel
                 type: string
               shardsLimit:
                 description: |-
@@ -2015,19 +2010,14 @@ spec:
                     type: boolean
                 type: object
               updateStrategy:
-                allOf:
-                - enum:
-                  - Serial
-                  - Parallel
-                  - BestEffortParallel
-                - enum:
-                  - Serial
-                  - Parallel
                 default: Serial
                 description: |-
                   Specifies the strategy for updating shards of the sharding. Only `Serial` and `Parallel` are supported.
 
                   This field is immutable.
+                enum:
+                - Serial
+                - Parallel
                 type: string
             required:
             - template

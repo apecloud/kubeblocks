@@ -85,6 +85,16 @@ var _ = Describe("ComponentDefinition Controller", func() {
 		cleanEnv()
 	})
 
+	It("accepts BestEffortParallel for component updates", func() {
+		obj := testapps.NewComponentDefinitionFactory(componentDefName).
+			SetRuntime(nil).
+			SetUpdateStrategy(ptr.To(kbappsv1.BestEffortParallelStrategy)).
+			Create(&testCtx).GetObject()
+
+		Expect(obj.Spec.UpdateStrategy).Should(HaveValue(Equal(kbappsv1.BestEffortParallelStrategy)))
+		checkObjectStatus(obj, kbappsv1.AvailablePhase)
+	})
+
 	Context("default", func() {
 		It("reconcile empty object", func() {
 			By("create a ComponentDefinition obj")

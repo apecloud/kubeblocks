@@ -27,6 +27,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -160,25 +161,19 @@ var _ = Describe("ShardingDefinition Controller", func() {
 			checkObjectStatus(shardingDefObj, appsv1.AvailablePhase)
 		})
 
-		It("rejects OrderedParallel for both shard strategies at admission", func() {
+		DescribeTable("rejects unsupported shard strategies at admission", func(strategy appsv1.UpdateStrategy) {
 			obj := testapps.NewShardingDefinitionFactory(shardingDefName, compDefObj.Name).
-				SetProvisionStrategy(appsv1.OrderedParallelStrategy).
-				SetUpdateStrategy(appsv1.OrderedParallelStrategy).
+				SetProvisionStrategy(strategy).
+				SetUpdateStrategy(strategy).
 				GetObject()
 
 			err := k8sClient.Create(testCtx.Ctx, obj, client.DryRunAll)
-			Expect(err).Should(MatchError(And(ContainSubstring("spec.provisionStrategy"), ContainSubstring("spec.updateStrategy"))))
-		})
-
-		It("unsupported strategy", func() {
-			By("create a ShardingDefinition obj")
-			shardingDefObj := testapps.NewShardingDefinitionFactory(shardingDefName, compDefObj.GetName()).
-				SetProvisionStrategy(appsv1.BestEffortParallelStrategy).
-				SetUpdateStrategy(appsv1.BestEffortParallelStrategy).
-				Create(&testCtx).GetObject()
-
-			checkObjectStatus(shardingDefObj, appsv1.UnavailablePhase)
-		})
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected an invalid ShardingDefinition, got %v", err)
+			Expect(err).To(MatchError(And(ContainSubstring("spec.provisionStrategy"), ContainSubstring("spec.updateStrategy"))))
+		},
+			Entry("BestEffortParallel", appsv1.BestEffortParallelStrategy),
+			Entry("OrderedParallel", appsv1.OrderedParallelStrategy),
+		)
 
 		It("provision strategy & vars - serial", func() {
 			By("create a ShardingDefinition obj")

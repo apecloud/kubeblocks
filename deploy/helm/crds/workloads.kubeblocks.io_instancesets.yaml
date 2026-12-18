@@ -5688,13 +5688,13 @@ spec:
                 type: object
               memberUpdateStrategy:
                 description: |-
-                  Specifies how to batch updates for members with roles. Rolling update limits still apply.
+                  Specifies the update order for members with roles.
 
-                  - `Serial` updates one member at a time in ascending priority order.
-                  - `Parallel` allows all members to update in the same batch.
-                  - `BestEffortParallel` uses quorum participation and role priorities to form batches.
-                  - `OrderedParallel` splits each `BestEffortParallel` batch by ascending `updatePriority`.
-                    Members with equal priority in the same batch can update together.
+                  - `Serial` updates one member at a time, starting with the lowest priority.
+                  - `Parallel` allows all members to update together.
+                  - `BestEffortParallel` allows concurrent updates across priorities while trying to maintain quorum.
+                  - `OrderedParallel` waits until all roles are known. Members with equal priority can update together.
+                    Higher-priority members wait for lower-priority members to finish updating and become ready.
                 enum:
                 - Serial
                 - Parallel

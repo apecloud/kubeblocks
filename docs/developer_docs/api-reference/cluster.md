@@ -1582,40 +1582,42 @@ UpdateStrategy
 </td>
 <td>
 <em>(Optional)</em>
-<p>Specifies how to update instances of a Component with roles. Rolling update limits such as
-<code>maxUnavailable</code> still apply. Components without roles skip role-based batching.</p>
+<p>Specifies which instances can update together when the Component defines roles.
+This field has no effect on Components without roles.</p>
 <table>
 <thead>
 <tr>
 <th>Strategy</th>
-<th>Update order</th>
-<th>Suitable for</th>
+<th>Update behavior</th>
+<th>When to use it</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td><code>Serial</code></td>
-<td>Update one instance at a time in ascending <code>updatePriority</code> order.</td>
-<td>Workloads that require one-at-a-time updates.</td>
+<td>Update one instance at a time, starting with the lowest <code>updatePriority</code>. Wait for each instance to become ready.</td>
+<td>Only one instance can restart at a time.</td>
 </tr>
 <tr>
 <td><code>Parallel</code></td>
-<td>Allow all instances to update in the same batch.</td>
-<td>Independent replicas that can restart together.</td>
+<td>Allow instances in all roles to update together.</td>
+<td>Instances can restart independently.</td>
 </tr>
 <tr>
 <td><code>BestEffortParallel</code></td>
-<td>Form batches using quorum participation and role priorities. A batch can span priorities.</td>
-<td>Quorum-based systems with voting members.</td>
+<td>Limit concurrent updates to help maintain quorum. Instances with different priorities may update together.</td>
+<td>Voting members need to maintain quorum during updates.</td>
 </tr>
 <tr>
 <td><code>OrderedParallel</code></td>
-<td>Split each <code>BestEffortParallel</code> batch by ascending <code>updatePriority</code>. Equal priorities within a batch can update together.</td>
-<td>Primary-replica systems where replicas must finish before the primary.</td>
+<td>Wait for lower-priority instances to finish updating and become ready before updating higher-priority instances. Instances with equal priority can update together.</td>
+<td>Replicas should update in parallel before the primary restarts.</td>
 </tr>
 </tbody>
 </table>
-<p>This field is immutable and defaults to <code>Serial</code>.</p>
+<p>With <code>OrderedParallel</code>, assign replicas a lower <code>updatePriority</code> than the primary.
+Updates wait until each instance has a recognized role. Quorum restrictions still apply.</p>
+<p>This field is immutable and defaults to &lsquo;Serial&rsquo;.</p>
 </td>
 </tr>
 <tr>
@@ -5860,40 +5862,42 @@ UpdateStrategy
 </td>
 <td>
 <em>(Optional)</em>
-<p>Specifies how to update instances of a Component with roles. Rolling update limits such as
-<code>maxUnavailable</code> still apply. Components without roles skip role-based batching.</p>
+<p>Specifies which instances can update together when the Component defines roles.
+This field has no effect on Components without roles.</p>
 <table>
 <thead>
 <tr>
 <th>Strategy</th>
-<th>Update order</th>
-<th>Suitable for</th>
+<th>Update behavior</th>
+<th>When to use it</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td><code>Serial</code></td>
-<td>Update one instance at a time in ascending <code>updatePriority</code> order.</td>
-<td>Workloads that require one-at-a-time updates.</td>
+<td>Update one instance at a time, starting with the lowest <code>updatePriority</code>. Wait for each instance to become ready.</td>
+<td>Only one instance can restart at a time.</td>
 </tr>
 <tr>
 <td><code>Parallel</code></td>
-<td>Allow all instances to update in the same batch.</td>
-<td>Independent replicas that can restart together.</td>
+<td>Allow instances in all roles to update together.</td>
+<td>Instances can restart independently.</td>
 </tr>
 <tr>
 <td><code>BestEffortParallel</code></td>
-<td>Form batches using quorum participation and role priorities. A batch can span priorities.</td>
-<td>Quorum-based systems with voting members.</td>
+<td>Limit concurrent updates to help maintain quorum. Instances with different priorities may update together.</td>
+<td>Voting members need to maintain quorum during updates.</td>
 </tr>
 <tr>
 <td><code>OrderedParallel</code></td>
-<td>Split each <code>BestEffortParallel</code> batch by ascending <code>updatePriority</code>. Equal priorities within a batch can update together.</td>
-<td>Primary-replica systems where replicas must finish before the primary.</td>
+<td>Wait for lower-priority instances to finish updating and become ready before updating higher-priority instances. Instances with equal priority can update together.</td>
+<td>Replicas should update in parallel before the primary restarts.</td>
 </tr>
 </tbody>
 </table>
-<p>This field is immutable and defaults to <code>Serial</code>.</p>
+<p>With <code>OrderedParallel</code>, assign replicas a lower <code>updatePriority</code> than the primary.
+Updates wait until each instance has a recognized role. Quorum restrictions still apply.</p>
+<p>This field is immutable and defaults to &lsquo;Serial&rsquo;.</p>
 </td>
 </tr>
 <tr>
@@ -14031,8 +14035,7 @@ VarOption
 </p>
 <div>
 <p>UpdateStrategy defines the update strategy for cluster components. This strategy determines how updates are applied
-across the cluster.
-Each field specifies the strategies it supports.</p>
+across the cluster.</p>
 </div>
 <table>
 <thead>
@@ -14053,7 +14056,8 @@ the operator may allow a maximum of 2 replicas to be simultaneously updated. Thi
 <p>The <code>BestEffortParallel</code> strategy strikes a balance between update speed and component availability.</p>
 </td>
 </tr><tr><td><p>&#34;OrderedParallel&#34;</p></td>
-<td><p>OrderedParallelStrategy splits each BestEffortParallel batch by increasing role update priority.</p>
+<td><p>OrderedParallelStrategy allows instances with equal priority to update together.
+Instances with lower update priorities must finish first.</p>
 </td>
 </tr><tr><td><p>&#34;Parallel&#34;</p></td>
 <td><p>ParallelStrategy indicates that updates are applied simultaneously to all Pods of a Component.
@@ -19231,13 +19235,13 @@ MemberUpdateStrategy
 </td>
 <td>
 <em>(Optional)</em>
-<p>Specifies how to batch updates for members with roles. Rolling update limits still apply.</p>
+<p>Specifies the update order for members with roles.</p>
 <ul>
-<li><code>Serial</code> updates one member at a time in ascending priority order.</li>
-<li><code>Parallel</code> allows all members to update in the same batch.</li>
-<li><code>BestEffortParallel</code> uses quorum participation and role priorities to form batches.</li>
-<li><code>OrderedParallel</code> splits each <code>BestEffortParallel</code> batch by ascending <code>updatePriority</code>.
-Members with equal priority in the same batch can update together.</li>
+<li><code>Serial</code> updates one member at a time, starting with the lowest priority.</li>
+<li><code>Parallel</code> allows all members to update together.</li>
+<li><code>BestEffortParallel</code> allows concurrent updates across priorities while trying to maintain quorum.</li>
+<li><code>OrderedParallel</code> waits until all roles are known. Members with equal priority can update together.
+Higher-priority members wait for lower-priority members to finish updating and become ready.</li>
 </ul>
 </td>
 </tr>
@@ -20040,13 +20044,13 @@ MemberUpdateStrategy
 </td>
 <td>
 <em>(Optional)</em>
-<p>Specifies how to batch updates for members with roles. Rolling update limits still apply.</p>
+<p>Specifies the update order for members with roles.</p>
 <ul>
-<li><code>Serial</code> updates one member at a time in ascending priority order.</li>
-<li><code>Parallel</code> allows all members to update in the same batch.</li>
-<li><code>BestEffortParallel</code> uses quorum participation and role priorities to form batches.</li>
-<li><code>OrderedParallel</code> splits each <code>BestEffortParallel</code> batch by ascending <code>updatePriority</code>.
-Members with equal priority in the same batch can update together.</li>
+<li><code>Serial</code> updates one member at a time, starting with the lowest priority.</li>
+<li><code>Parallel</code> allows all members to update together.</li>
+<li><code>BestEffortParallel</code> allows concurrent updates across priorities while trying to maintain quorum.</li>
+<li><code>OrderedParallel</code> waits until all roles are known. Members with equal priority can update together.
+Higher-priority members wait for lower-priority members to finish updating and become ready.</li>
 </ul>
 </td>
 </tr>

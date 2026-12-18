@@ -440,19 +440,21 @@ type ComponentDefinitionSpec struct {
 	// +optional
 	MinReadySeconds int32 `json:"minReadySeconds,omitempty"`
 
-	// Specifies how to update instances of a Component with roles. Rolling update limits such as
-	// `maxUnavailable` still apply. Components without roles skip role-based batching.
+	// Specifies which instances can update together when the Component defines roles.
+	// This field has no effect on Components without roles.
 	//
-	// | Strategy | Update order | Suitable for |
+	// | Strategy | Update behavior | When to use it |
 	// | --- | --- | --- |
-	// | `Serial` | Update one instance at a time in ascending `updatePriority` order. | Workloads that require one-at-a-time updates. |
-	// | `Parallel` | Allow all instances to update in the same batch. | Independent replicas that can restart together. |
-	// | `BestEffortParallel` | Form batches using quorum participation and role priorities. A batch can span priorities. | Quorum-based systems with voting members. |
-	// | `OrderedParallel` | Split each `BestEffortParallel` batch by ascending `updatePriority`. Equal priorities within a batch can update together. | Primary-replica systems where replicas must finish before the primary. |
+	// | `Serial` | Update one instance at a time, starting with the lowest `updatePriority`. Wait for each instance to become ready. | Only one instance can restart at a time. |
+	// | `Parallel` | Allow instances in all roles to update together. | Instances can restart independently. |
+	// | `BestEffortParallel` | Limit concurrent updates to help maintain quorum. Instances with different priorities may update together. | Voting members need to maintain quorum during updates. |
+	// | `OrderedParallel` | Wait for lower-priority instances to finish updating and become ready before updating higher-priority instances. Instances with equal priority can update together. | Replicas should update in parallel before the primary restarts. |
 	//
-	// This field is immutable and defaults to `Serial`.
+	// With `OrderedParallel`, assign replicas a lower `updatePriority` than the primary.
+	// Updates wait until each instance has a recognized role. Quorum restrictions still apply.
 	//
-	// +kubebuilder:validation:Enum={Serial,BestEffortParallel,Parallel,OrderedParallel}
+	// This field is immutable and defaults to 'Serial'.
+	//
 	// +kubebuilder:default=Serial
 	// +optional
 	UpdateStrategy *UpdateStrategy `json:"updateStrategy,omitempty"`
@@ -1511,9 +1513,9 @@ type ReplicaRole struct {
 
 // UpdateStrategy defines the update strategy for cluster components. This strategy determines how updates are applied
 // across the cluster.
-// Each field specifies the strategies it supports.
 //
 // +enum
+// +kubebuilder:validation:Enum={Serial,BestEffortParallel,Parallel,OrderedParallel}
 type UpdateStrategy string
 
 const (
@@ -1541,7 +1543,8 @@ const (
 	// The `BestEffortParallel` strategy strikes a balance between update speed and component availability.
 	BestEffortParallelStrategy UpdateStrategy = "BestEffortParallel"
 
-	// OrderedParallelStrategy splits each BestEffortParallel batch by increasing role update priority.
+	// OrderedParallelStrategy allows instances with equal priority to update together.
+	// Instances with lower update priorities must finish first.
 	OrderedParallelStrategy UpdateStrategy = "OrderedParallel"
 )
 

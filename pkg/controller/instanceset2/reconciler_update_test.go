@@ -20,6 +20,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package instanceset2
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 
@@ -235,19 +236,24 @@ func TestUpdateReconcilerResolvesTemplateConfigChanges(t *testing.T) {
 
 func TestRollingRestartByMemberStrategy(t *testing.T) {
 	for _, tt := range []struct {
-		strategy workloads.MemberUpdateStrategy
-		replicas int32
-		primary  string
-		rounds   [][]string
+		strategy        workloads.MemberUpdateStrategy
+		replicas        int32
+		primary         string
+		primaryPriority int
+		maxUnavailable  int32
+		rounds          [][]string
 	}{
-		{workloads.SerialUpdateStrategy, 4, "demo-3", [][]string{{"demo-2"}, {"demo-1"}, {"demo-0"}, {"demo-3"}}},
-		{workloads.ParallelUpdateStrategy, 4, "demo-3", [][]string{{"demo-1", "demo-2"}, {"demo-0", "demo-3"}}},
-		{workloads.BestEffortParallelUpdateStrategy, 4, "demo-3", [][]string{{"demo-1", "demo-2"}, {"demo-0", "demo-3"}}},
-		{workloads.OrderedParallelUpdateStrategy, 4, "demo-3", [][]string{{"demo-1", "demo-2"}, {"demo-0"}, {"demo-3"}}},
-		{workloads.OrderedParallelUpdateStrategy, 2, "demo-1", [][]string{{"demo-0"}, {"demo-1"}}},
-		{workloads.OrderedParallelUpdateStrategy, 2, "", [][]string{{"demo-0", "demo-1"}}},
+		{workloads.SerialUpdateStrategy, 4, "demo-3", 2, 2, [][]string{{"demo-2"}, {"demo-1"}, {"demo-0"}, {"demo-3"}}},
+		{workloads.ParallelUpdateStrategy, 4, "demo-3", 2, 2, [][]string{{"demo-1", "demo-2"}, {"demo-0", "demo-3"}}},
+		{workloads.BestEffortParallelUpdateStrategy, 4, "demo-3", 2, 2, [][]string{{"demo-1", "demo-2"}, {"demo-0", "demo-3"}}},
+		{workloads.OrderedParallelUpdateStrategy, 4, "demo-3", 2, 2, [][]string{{"demo-1", "demo-2"}, {"demo-0"}, {"demo-3"}}},
+		{workloads.OrderedParallelUpdateStrategy, 2, "demo-1", 2, 2, [][]string{{"demo-0"}, {"demo-1"}}},
+		{workloads.OrderedParallelUpdateStrategy, 2, "demo-1", 0, 1, [][]string{{"demo-0"}, {"demo-1"}}},
+		{workloads.OrderedParallelUpdateStrategy, 2, "demo-1", -1, 2, [][]string{{"demo-0"}, {"demo-1"}}},
+		{workloads.OrderedParallelUpdateStrategy, 2, "", 0, 2, [][]string{{"demo-0", "demo-1"}}},
 	} {
-		t.Run(string(tt.strategy)+"/primary="+tt.primary, func(t *testing.T) {
+		name := fmt.Sprintf("%s/primary=%s/priority=%d", tt.strategy, tt.primary, tt.primaryPriority)
+		t.Run(name, func(t *testing.T) {
 			its := its2InstanceStatusSet(tt.replicas)
 			its.Spec.Instances = nil
 			its.Spec.PodManagementPolicy = "Parallel"
@@ -255,13 +261,13 @@ func TestRollingRestartByMemberStrategy(t *testing.T) {
 			its.Spec.MemberUpdateStrategy = &tt.strategy
 			if tt.primary != "" {
 				its.Spec.Roles = []workloads.ReplicaRole{
-					{Name: "primary", UpdatePriority: 2, IsExclusive: true},
-					{Name: "secondary", UpdatePriority: 1},
+					{Name: "primary", UpdatePriority: tt.primaryPriority, IsExclusive: true},
+					{Name: "secondary", UpdatePriority: tt.primaryPriority - 1},
 				}
 			}
 			its.Spec.InstanceUpdateStrategy = &workloads.InstanceUpdateStrategy{
 				Type:          "RollingUpdate",
-				RollingUpdate: &workloads.RollingUpdate{MaxUnavailable: ptr.To(intstr.FromInt32(2))},
+				RollingUpdate: &workloads.RollingUpdate{MaxUnavailable: ptr.To(intstr.FromInt32(tt.maxUnavailable))},
 			}
 			_, tree, instances := newITS2InstanceStatusFixtureFromSet(t, its)
 			for name, inst := range instances {
@@ -308,9 +314,16 @@ func TestRollingRestartByMemberStrategy(t *testing.T) {
 				}
 				if tt.strategy == workloads.OrderedParallelUpdateStrategy && len(want) == 1 && want[0] == "demo-0" {
 					// The last secondary is still healthy but has not applied the new spec.
-					instances["demo-0"].Status.UpToDate = false
+					secondary := instances["demo-0"]
+					secondary.Status.UpToDate = false
 					checkRound()
-					instances["demo-0"].Status.UpToDate = true
+					// The new spec can converge before the role probe reports a role.
+					secondary.Status.UpToDate = true
+					secondary.Status.Role = ""
+					checkRound()
+					secondary.Status.Role = "unknown"
+					checkRound()
+					secondary.Status.Role = "secondary"
 				}
 			}
 			checkRound()

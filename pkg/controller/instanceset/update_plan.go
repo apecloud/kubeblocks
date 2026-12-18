@@ -162,7 +162,13 @@ func (p *realUpdatePlan) buildRoleBasedUpdatePlan(rolePriorityMap map[string]int
 	// Keep the BestEffortParallel boundaries, including the split between equal-priority followers.
 	followerStart, followerCount := 0, 0
 	for i := range p.pods {
-		priority := getRolePriority(rolePriorityMap, getRoleName(&p.pods[i]))
+		role := getRoleName(&p.pods[i])
+		priority, known := rolePriorityMap[role]
+		if ordered && len(p.its.Spec.Roles) > 0 && (role == "" || !known) {
+			// Wait for the role probe before admitting any batch. Zero is a valid priority,
+			// so using it for an unconfirmed role could let a later batch start early.
+			return
+		}
 		switch {
 		case priority < quorumPriority:
 			followerStart++

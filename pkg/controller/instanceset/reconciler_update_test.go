@@ -21,6 +21,7 @@ package instanceset
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"slices"
 	"testing"
@@ -1189,19 +1190,24 @@ func TestDirectConfigRollbackPreservesInheritedSameMountReload(t *testing.T) {
 
 func TestRollingRestartByMemberStrategy(t *testing.T) {
 	for _, tt := range []struct {
-		strategy workloads.MemberUpdateStrategy
-		replicas int32
-		primary  string
-		rounds   [][]string
+		strategy        workloads.MemberUpdateStrategy
+		replicas        int32
+		primary         string
+		primaryPriority int
+		maxUnavailable  int32
+		rounds          [][]string
 	}{
-		{workloads.SerialUpdateStrategy, 4, "demo-3", [][]string{{"demo-2"}, {"demo-1"}, {"demo-0"}, {"demo-3"}}},
-		{workloads.ParallelUpdateStrategy, 4, "demo-3", [][]string{{"demo-1", "demo-2"}, {"demo-0", "demo-3"}}},
-		{workloads.BestEffortParallelUpdateStrategy, 4, "demo-3", [][]string{{"demo-1", "demo-2"}, {"demo-0", "demo-3"}}},
-		{workloads.OrderedParallelUpdateStrategy, 4, "demo-3", [][]string{{"demo-1", "demo-2"}, {"demo-0"}, {"demo-3"}}},
-		{workloads.OrderedParallelUpdateStrategy, 2, "demo-1", [][]string{{"demo-0"}, {"demo-1"}}},
-		{workloads.OrderedParallelUpdateStrategy, 2, "", [][]string{{"demo-0", "demo-1"}}},
+		{workloads.SerialUpdateStrategy, 4, "demo-3", 2, 2, [][]string{{"demo-2"}, {"demo-1"}, {"demo-0"}, {"demo-3"}}},
+		{workloads.ParallelUpdateStrategy, 4, "demo-3", 2, 2, [][]string{{"demo-1", "demo-2"}, {"demo-0", "demo-3"}}},
+		{workloads.BestEffortParallelUpdateStrategy, 4, "demo-3", 2, 2, [][]string{{"demo-1", "demo-2"}, {"demo-0", "demo-3"}}},
+		{workloads.OrderedParallelUpdateStrategy, 4, "demo-3", 2, 2, [][]string{{"demo-1", "demo-2"}, {"demo-0"}, {"demo-3"}}},
+		{workloads.OrderedParallelUpdateStrategy, 2, "demo-1", 2, 2, [][]string{{"demo-0"}, {"demo-1"}}},
+		{workloads.OrderedParallelUpdateStrategy, 2, "demo-1", 0, 1, [][]string{{"demo-0"}, {"demo-1"}}},
+		{workloads.OrderedParallelUpdateStrategy, 2, "demo-1", -1, 2, [][]string{{"demo-0"}, {"demo-1"}}},
+		{workloads.OrderedParallelUpdateStrategy, 2, "", 0, 2, [][]string{{"demo-0", "demo-1"}}},
 	} {
-		t.Run(string(tt.strategy)+"/primary="+tt.primary, func(t *testing.T) {
+		name := fmt.Sprintf("%s/primary=%s/priority=%d", tt.strategy, tt.primary, tt.primaryPriority)
+		t.Run(name, func(t *testing.T) {
 			its := legacyInstanceStatusSet(tt.replicas)
 			its.Spec.Instances = nil
 			its.Spec.PodManagementPolicy = "Parallel"
@@ -1209,13 +1215,13 @@ func TestRollingRestartByMemberStrategy(t *testing.T) {
 			its.Spec.MemberUpdateStrategy = &tt.strategy
 			if tt.primary != "" {
 				its.Spec.Roles = []workloads.ReplicaRole{
-					{Name: "primary", UpdatePriority: 2, IsExclusive: true},
-					{Name: "secondary", UpdatePriority: 1},
+					{Name: "primary", UpdatePriority: tt.primaryPriority, IsExclusive: true},
+					{Name: "secondary", UpdatePriority: tt.primaryPriority - 1},
 				}
 			}
 			its.Spec.InstanceUpdateStrategy = &workloads.InstanceUpdateStrategy{
 				Type:          "RollingUpdate",
-				RollingUpdate: &workloads.RollingUpdate{MaxUnavailable: ptr.To(intstr.FromInt32(2))},
+				RollingUpdate: &workloads.RollingUpdate{MaxUnavailable: ptr.To(intstr.FromInt32(tt.maxUnavailable))},
 			}
 			tree := kubebuilderx.NewObjectTree()
 			tree.SetRoot(its)
@@ -1262,10 +1268,17 @@ func TestRollingRestartByMemberStrategy(t *testing.T) {
 				checkRound(want...)
 				pods = align()
 				if tt.strategy == workloads.OrderedParallelUpdateStrategy && len(want) == 1 && want[0] == "demo-0" {
-					// The last secondary has been recreated but is not ready yet.
-					pods["demo-0"].Status.Conditions[0].Status = corev1.ConditionFalse
+					secondary := pods["demo-0"]
+					secondary.Status.Conditions[0].Status = corev1.ConditionFalse
 					checkRound()
-					pods["demo-0"].Status.Conditions[0].Status = corev1.ConditionTrue
+					// The replacement can become Ready before its role is known.
+					delete(secondary.Labels, RoleLabelKey)
+					checkRound()
+					secondary.Status.Conditions[0].Status = corev1.ConditionTrue
+					checkRound()
+					secondary.Labels[RoleLabelKey] = "unknown"
+					checkRound()
+					secondary.Labels[RoleLabelKey] = "secondary"
 				}
 			}
 			checkRound()

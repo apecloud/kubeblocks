@@ -814,7 +814,7 @@ func (r *BackupReconciler) handleRunningPhase(
 				return r.updateStatusIfFailed(reqCtx, backup, request.Backup, fmt.Errorf("failed to set expiration time, %v", err))
 			}
 		}
-		if err = r.Client.Status().Patch(reqCtx.Ctx, request.Backup, client.MergeFrom(backup)); err != nil {
+		if err = r.Client.Status().Patch(reqCtx.Ctx, request.Backup, backupStatusPatch(backup)); err != nil {
 			return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "")
 		}
 		if !nextFailureCheck.IsZero() {
@@ -942,6 +942,15 @@ func (r *BackupReconciler) handleCompletedPhase(
 	return intctrlutil.Reconciled()
 }
 
+func backupStatusPatch(original *dpv1alpha1.Backup) client.Patch {
+	// A merge patch replaces the entire actions list. Retry stale archive
+	// updates so processing one target cannot undo another target's progress.
+	if original.Labels[dptypes.BackupTypeLabelKey] == string(dpv1alpha1.BackupTypeContinuous) && !original.Status.StartTimestamp.IsZero() {
+		return client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})
+	}
+	return client.MergeFrom(original)
+}
+
 func (r *BackupReconciler) updateStatusIfFailed(
 	reqCtx intctrlutil.RequestCtx,
 	original *dpv1alpha1.Backup,
@@ -951,7 +960,7 @@ func (r *BackupReconciler) updateStatusIfFailed(
 		return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "")
 	}
 	r.markBackupFailed(backup, err)
-	if errUpdate := r.Client.Status().Patch(reqCtx.Ctx, backup, client.MergeFrom(original)); errUpdate != nil {
+	if errUpdate := r.Client.Status().Patch(reqCtx.Ctx, backup, backupStatusPatch(original)); errUpdate != nil {
 		return intctrlutil.CheckedRequeueWithError(errUpdate, reqCtx.Log, "")
 	}
 	return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "")

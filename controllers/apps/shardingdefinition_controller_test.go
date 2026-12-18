@@ -27,6 +27,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -96,6 +98,8 @@ var _ = Describe("ShardingDefinition Controller", func() {
 			Eventually(testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(shardingDefObj),
 				func(g Gomega, sdd *appsv1.ShardingDefinition) {
 					g.Expect(sdd.Finalizers).ShouldNot(BeEmpty())
+					g.Expect(sdd.Spec.ProvisionStrategy).Should(HaveValue(Equal(appsv1.SerialStrategy)))
+					g.Expect(sdd.Spec.UpdateStrategy).Should(HaveValue(Equal(appsv1.SerialStrategy)))
 					g.Expect(sdd.Status.ObservedGeneration).Should(Equal(sdd.GetGeneration()))
 					g.Expect(sdd.Status.Phase).Should(Equal(appsv1.AvailablePhase))
 				})).Should(Succeed())
@@ -160,15 +164,22 @@ var _ = Describe("ShardingDefinition Controller", func() {
 			checkObjectStatus(shardingDefObj, appsv1.AvailablePhase)
 		})
 
-		It("unsupported strategy", func() {
-			By("create a ShardingDefinition obj")
-			shardingDefObj := testapps.NewShardingDefinitionFactory(shardingDefName, compDefObj.GetName()).
-				SetProvisionStrategy(appsv1.BestEffortParallelStrategy).
-				SetUpdateStrategy(appsv1.BestEffortParallelStrategy).
-				Create(&testCtx).GetObject()
+		DescribeTable("rejects BestEffortParallel at admission",
+			func(provision, update appsv1.UpdateStrategy, field string) {
+				obj := testapps.NewShardingDefinitionFactory(shardingDefName, compDefObj.GetName()).
+					SetProvisionStrategy(provision).
+					SetUpdateStrategy(update).
+					GetObject()
 
-			checkObjectStatus(shardingDefObj, appsv1.UnavailablePhase)
-		})
+				err := testCtx.CreateObj(ctx, obj)
+				Expect(apierrors.IsInvalid(err)).Should(BeTrue(), "expected an invalid object error, got %v", err)
+				cause, found := apierrors.StatusCause(err, metav1.CauseTypeFieldValueNotSupported)
+				Expect(found).Should(BeTrue(), err.Error())
+				Expect(cause.Field).Should(Equal(field))
+			},
+			Entry("for provisioning", appsv1.BestEffortParallelStrategy, appsv1.SerialStrategy, "spec.provisionStrategy"),
+			Entry("for updates", appsv1.SerialStrategy, appsv1.BestEffortParallelStrategy, "spec.updateStrategy"),
+		)
 
 		It("provision strategy & vars - serial", func() {
 			By("create a ShardingDefinition obj")

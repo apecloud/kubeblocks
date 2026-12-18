@@ -19237,8 +19237,8 @@ spec:
                   This field is immutable and defaults to 'Serial'.
                 enum:
                 - Serial
-                - BestEffortParallel
                 - Parallel
+                - BestEffortParallel
                 type: string
               vars:
                 description: |-

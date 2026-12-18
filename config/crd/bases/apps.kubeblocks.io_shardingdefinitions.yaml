@@ -1933,7 +1933,6 @@ spec:
                   This field is immutable.
                 enum:
                 - Serial
-                - BestEffortParallel
                 - Parallel
                 type: string
               shardsLimit:
@@ -2018,7 +2017,6 @@ spec:
                   This field is immutable.
                 enum:
                 - Serial
-                - BestEffortParallel
                 - Parallel
                 type: string
             required:

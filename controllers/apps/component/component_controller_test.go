@@ -1811,6 +1811,19 @@ var _ = Describe("Component Controller", func() {
 		})).Should(Succeed())
 	}
 
+	It("propagates OrderedParallel from ComponentDefinition to InstanceSet", func() {
+		compDefObj = testapps.NewComponentDefinitionFactory(compDefName).
+			SetDefaultSpec().
+			SetUpdateStrategy(ptr.To(kbappsv1.OrderedParallelStrategy)).
+			Create(&testCtx).GetObject()
+		testapps.MockKBAgentClientDefault()
+		createCompObj(defaultCompName, compDefObj.Name, nil)
+
+		Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
+			g.Expect(its.Spec.MemberUpdateStrategy).Should(HaveValue(Equal(workloads.OrderedParallelUpdateStrategy)))
+		})).Should(Succeed())
+	})
+
 	Context("provisioning", func() {
 		BeforeEach(func() {
 			createDefinitionObjects()

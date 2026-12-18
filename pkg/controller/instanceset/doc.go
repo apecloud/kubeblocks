@@ -26,7 +26,7 @@ additional work is required when the workload pods have specific roles (e.g., le
 
 InstanceSet provides the following features:
 
-1. Role-based Update Strategy (Serial/Parallel/BestEffortParallel)
+1. Role-based Update Strategy (Serial/Parallel/BestEffortParallel/OrderedParallel)
 2. Role-based Access Mode (ReadWrite/Readonly/None)
 3. Automatic Switchover
 4. Membership Reconfiguration

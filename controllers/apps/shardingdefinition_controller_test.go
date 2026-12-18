@@ -160,6 +160,16 @@ var _ = Describe("ShardingDefinition Controller", func() {
 			checkObjectStatus(shardingDefObj, appsv1.AvailablePhase)
 		})
 
+		It("rejects OrderedParallel for both shard strategies at admission", func() {
+			obj := testapps.NewShardingDefinitionFactory(shardingDefName, compDefObj.Name).
+				SetProvisionStrategy(appsv1.OrderedParallelStrategy).
+				SetUpdateStrategy(appsv1.OrderedParallelStrategy).
+				GetObject()
+
+			err := k8sClient.Create(testCtx.Ctx, obj, client.DryRunAll)
+			Expect(err).Should(MatchError(And(ContainSubstring("spec.provisionStrategy"), ContainSubstring("spec.updateStrategy"))))
+		})
+
 		It("unsupported strategy", func() {
 			By("create a ShardingDefinition obj")
 			shardingDefObj := testapps.NewShardingDefinitionFactory(shardingDefName, compDefObj.GetName()).

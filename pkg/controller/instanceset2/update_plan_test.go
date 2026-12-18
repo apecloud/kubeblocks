@@ -43,6 +43,51 @@ func TestBestEffortParallelUpdatePlanNormalizesMixedCaseRoles(t *testing.T) {
 		newUpdatePlanTestInstance("mysql-3", "Follower", roles),
 		newUpdatePlanTestInstance("mysql-4", "Leader", roles),
 	}
+	checkUpdatePlan(t, roles, instances, workloads.BestEffortParallelUpdateStrategy, [][]string{
+		{"mysql-2", "mysql-3"},
+		{"mysql-0", "mysql-1"},
+		{"mysql-4"},
+	})
+}
+
+func TestUpdatePlanPriorityAndQuorumBoundaries(t *testing.T) {
+	roles := []workloads.ReplicaRole{
+		{Name: "Observer", UpdatePriority: 1},
+		{Name: "Learner", UpdatePriority: 2},
+		{Name: "Logger", ParticipatesInQuorum: true, UpdatePriority: 3},
+		{Name: "Follower", ParticipatesInQuorum: true, UpdatePriority: 4},
+		{Name: "Voter", ParticipatesInQuorum: true, UpdatePriority: 4},
+		{Name: "Leader", ParticipatesInQuorum: true, UpdatePriority: 5},
+	}
+	for _, tt := range []struct {
+		strategy workloads.MemberUpdateStrategy
+		layers   [][]string
+	}{
+		{workloads.BestEffortParallelUpdateStrategy, [][]string{
+			{"db-2", "db-3"}, {"db-1", "db-6"}, {"db-0", "db-4"}, {"db-5"}, {},
+		}},
+		{workloads.OrderedParallelUpdateStrategy, [][]string{
+			{"db-2"}, {"db-3"}, {"db-1"}, {"db-6"}, {"db-0", "db-4"}, {"db-5"}, {},
+		}},
+	} {
+		t.Run(string(tt.strategy), func(t *testing.T) {
+			instances := []*workloads.Instance{
+				newUpdatePlanTestInstance("db-0", "follower", roles),
+				newUpdatePlanTestInstance("db-1", "logger", roles),
+				newUpdatePlanTestInstance("db-2", "observer", roles),
+				newUpdatePlanTestInstance("db-3", "learner", roles),
+				newUpdatePlanTestInstance("db-4", "voter", roles),
+				newUpdatePlanTestInstance("db-5", "leader", roles),
+				newUpdatePlanTestInstance("db-6", "follower", roles),
+			}
+			checkUpdatePlan(t, roles, instances, tt.strategy, tt.layers)
+		})
+	}
+}
+
+func checkUpdatePlan(t *testing.T, roles []workloads.ReplicaRole, instances []*workloads.Instance,
+	strategy workloads.MemberUpdateStrategy, expectedLayers [][]string) {
+	t.Helper()
 	updateRevisions := make(map[string]string, len(instances))
 	for _, inst := range instances {
 		updateRevisions[inst.Name] = "new-revision"
@@ -54,16 +99,11 @@ func TestBestEffortParallelUpdatePlanNormalizesMixedCaseRoles(t *testing.T) {
 	its := workloads.InstanceSet{
 		Spec: workloads.InstanceSetSpec{
 			Roles:                roles,
-			MemberUpdateStrategy: ptr.To(workloads.BestEffortParallelUpdateStrategy),
+			MemberUpdateStrategy: ptr.To(strategy),
 		},
 		Status: workloads.InstanceSetStatus{UpdateRevisions: encodedRevisions},
 	}
 
-	expectedLayers := [][]string{
-		{"mysql-2", "mysql-3"},
-		{"mysql-0", "mysql-1"},
-		{"mysql-4"},
-	}
 	for _, expected := range expectedLayers {
 		updated, err := newUpdatePlan(its, instances).Execute()
 		if err != nil {

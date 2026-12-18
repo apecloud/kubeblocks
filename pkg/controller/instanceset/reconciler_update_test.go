@@ -1186,3 +1186,89 @@ func TestDirectConfigRollbackPreservesInheritedSameMountReload(t *testing.T) {
 		})
 	}
 }
+
+func TestRollingRestartByMemberStrategy(t *testing.T) {
+	for _, tt := range []struct {
+		strategy workloads.MemberUpdateStrategy
+		replicas int32
+		primary  string
+		rounds   [][]string
+	}{
+		{workloads.SerialUpdateStrategy, 4, "demo-3", [][]string{{"demo-2"}, {"demo-1"}, {"demo-0"}, {"demo-3"}}},
+		{workloads.ParallelUpdateStrategy, 4, "demo-3", [][]string{{"demo-1", "demo-2"}, {"demo-0", "demo-3"}}},
+		{workloads.BestEffortParallelUpdateStrategy, 4, "demo-3", [][]string{{"demo-1", "demo-2"}, {"demo-0", "demo-3"}}},
+		{workloads.OrderedParallelUpdateStrategy, 4, "demo-3", [][]string{{"demo-1", "demo-2"}, {"demo-0"}, {"demo-3"}}},
+		{workloads.OrderedParallelUpdateStrategy, 2, "demo-1", [][]string{{"demo-0"}, {"demo-1"}}},
+		{workloads.OrderedParallelUpdateStrategy, 2, "", [][]string{{"demo-0", "demo-1"}}},
+	} {
+		t.Run(string(tt.strategy)+"/primary="+tt.primary, func(t *testing.T) {
+			its := legacyInstanceStatusSet(tt.replicas)
+			its.Spec.Instances = nil
+			its.Spec.PodManagementPolicy = "Parallel"
+			its.Spec.ParallelPodManagementConcurrency = ptr.To(intstr.FromString("100%"))
+			its.Spec.MemberUpdateStrategy = &tt.strategy
+			if tt.primary != "" {
+				its.Spec.Roles = []workloads.ReplicaRole{
+					{Name: "primary", UpdatePriority: 2, IsExclusive: true},
+					{Name: "secondary", UpdatePriority: 1},
+				}
+			}
+			its.Spec.InstanceUpdateStrategy = &workloads.InstanceUpdateStrategy{
+				Type:          "RollingUpdate",
+				RollingUpdate: &workloads.RollingUpdate{MaxUnavailable: ptr.To(intstr.FromInt32(2))},
+			}
+			tree := kubebuilderx.NewObjectTree()
+			tree.SetRoot(its)
+			align := func() map[string]*corev1.Pod {
+				runDirectReconciler(t, NewReplicasAlignmentReconciler(), tree)
+				pods := map[string]*corev1.Pod{}
+				for _, obj := range tree.List(&corev1.Pod{}) {
+					pod := obj.(*corev1.Pod)
+					pod.Status.Phase = corev1.PodRunning
+					pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+					if pod.Name == tt.primary {
+						pod.Labels[RoleLabelKey] = "primary"
+					} else if tt.primary != "" {
+						pod.Labels[RoleLabelKey] = "secondary"
+					}
+					pods[pod.Name] = pod
+				}
+				return pods
+			}
+			runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
+			pods := align()
+			its.Generation++
+			its.Spec.Template.Annotations = map[string]string{constant.RestartAnnotationKey: "2026-01-01T00:00:00Z"}
+			runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
+			checkRound := func(want ...string) {
+				t.Helper()
+				runDirectReconciler(t, NewUpdateReconciler(), tree)
+				var got []string
+				for name, pod := range pods {
+					obj, err := tree.Get(pod)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if obj == nil {
+						got = append(got, name)
+					}
+				}
+				slices.Sort(got)
+				if !slices.Equal(got, want) {
+					t.Fatalf("deleted pods %v, want %v", got, want)
+				}
+			}
+			for _, want := range tt.rounds {
+				checkRound(want...)
+				pods = align()
+				if tt.strategy == workloads.OrderedParallelUpdateStrategy && len(want) == 1 && want[0] == "demo-0" {
+					// The last secondary has been recreated but is not ready yet.
+					pods["demo-0"].Status.Conditions[0].Status = corev1.ConditionFalse
+					checkRound()
+					pods["demo-0"].Status.Conditions[0].Status = corev1.ConditionTrue
+				}
+			}
+			checkRound()
+		})
+	}
+}

@@ -19231,22 +19231,23 @@ spec:
                 type: object
               updateStrategy:
                 default: Serial
-                description: "Specifies the concurrency strategy for updating multiple
-                  instances of the Component.\nAvailable strategies:\n\n- `Serial`:
-                  Updates replicas one at a time, ensuring minimal downtime by waiting
-                  for each replica to become ready\n  before updating the next.\n-
-                  `Parallel`: Updates all replicas simultaneously, optimizing for
-                  speed but potentially reducing availability\n  during the update.\n-
-                  `BestEffortParallel`: Updates replicas concurrently with a limit
-                  on simultaneous updates to ensure a minimum\n  number of operational
-                  replicas for maintaining quorum.\n\t For example, in a 5-replica
-                  component, updating a maximum of 2 replicas simultaneously keeps\n\t
-                  at least 3 operational for quorum.\n\nThis field is immutable and
-                  defaults to 'Serial'."
+                description: |-
+                  Specifies how to update instances of a Component with roles. Rolling update limits such as
+                  `maxUnavailable` still apply. Components without roles skip role-based batching.
+
+                  | Strategy | Update order | Suitable for |
+                  | --- | --- | --- |
+                  | `Serial` | Update one instance at a time in ascending `updatePriority` order. | Workloads that require one-at-a-time updates. |
+                  | `Parallel` | Allow all instances to update in the same batch. | Independent replicas that can restart together. |
+                  | `BestEffortParallel` | Form batches using quorum participation and role priorities. A batch can span priorities. | Quorum-based systems with voting members. |
+                  | `OrderedParallel` | Split each `BestEffortParallel` batch by ascending `updatePriority`. Equal priorities within a batch can update together. | Primary-replica systems where replicas must finish before the primary. |
+
+                  This field is immutable and defaults to `Serial`.
                 enum:
                 - Serial
                 - BestEffortParallel
                 - Parallel
+                - OrderedParallel
                 type: string
               vars:
                 description: |-

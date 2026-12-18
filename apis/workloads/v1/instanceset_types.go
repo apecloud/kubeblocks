@@ -209,13 +209,15 @@ type InstanceSetSpec struct {
 	// +optional
 	InstanceUpdateStrategy *InstanceUpdateStrategy `json:"instanceUpdateStrategy,omitempty"`
 
-	// Members(Pods) update strategy.
+	// Specifies how to batch updates for members with roles. Rolling update limits still apply.
 	//
-	// - serial: update Members one by one that guarantee minimum component unavailable time.
-	// - parallel: force parallel
-	// - bestEffortParallel: update Members in parallel that guarantee minimum component un-writable time.
+	// - `Serial` updates one member at a time in ascending priority order.
+	// - `Parallel` allows all members to update in the same batch.
+	// - `BestEffortParallel` uses quorum participation and role priorities to form batches.
+	// - `OrderedParallel` splits each `BestEffortParallel` batch by ascending `updatePriority`.
+	//   Members with equal priority in the same batch can update together.
 	//
-	// +kubebuilder:validation:Enum={Serial,Parallel,BestEffortParallel}
+	// +kubebuilder:validation:Enum={Serial,Parallel,BestEffortParallel,OrderedParallel}
 	// +optional
 	MemberUpdateStrategy *MemberUpdateStrategy `json:"memberUpdateStrategy,omitempty"`
 
@@ -519,6 +521,7 @@ const (
 	SerialUpdateStrategy             MemberUpdateStrategy = "Serial"
 	ParallelUpdateStrategy           MemberUpdateStrategy = "Parallel"
 	BestEffortParallelUpdateStrategy MemberUpdateStrategy = "BestEffortParallel"
+	OrderedParallelUpdateStrategy    MemberUpdateStrategy = "OrderedParallel"
 )
 
 // ReplicaRole represents a role that can be assigned to a component instance, defining its behavior and responsibilities.

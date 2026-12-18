@@ -141,16 +141,12 @@ func (p *realUpdatePlan) build() {
 		p.buildSerialUpdatePlan()
 	case workloads.ParallelUpdateStrategy:
 		p.buildParallelUpdatePlan()
-	case workloads.BestEffortParallelUpdateStrategy:
-		p.buildBestEffortParallelUpdatePlan(rolePriorityMap)
+	case workloads.BestEffortParallelUpdateStrategy, workloads.OrderedParallelUpdateStrategy:
+		p.buildRoleBasedUpdatePlan(rolePriorityMap, memberUpdateStrategy == workloads.OrderedParallelUpdateStrategy)
 	}
 }
 
-// unknown & empty & roles that do not participate in quorum & 1/2 followers -> 1/2 followers -> leader
-func (p *realUpdatePlan) buildBestEffortParallelUpdatePlan(rolePriorityMap map[string]int) {
-	currentVertex, _ := model.FindRootVertex(p.dag)
-	preVertex := currentVertex
-
+func (p *realUpdatePlan) buildRoleBasedUpdatePlan(rolePriorityMap map[string]int, ordered bool) {
 	quorumPriority := math.MaxInt32
 	leaderPriority := 0
 	for _, role := range p.its.Spec.Roles {
@@ -163,54 +159,43 @@ func (p *realUpdatePlan) buildBestEffortParallelUpdatePlan(rolePriorityMap map[s
 		}
 	}
 
-	// append unknown, empty and roles that do not participate in quorum
-	index := 0
-	podList := p.pods
-	for i, pod := range podList {
-		roleName := getRoleName(&pod)
-		if getRolePriority(rolePriorityMap, roleName) < quorumPriority {
-			vertex := &model.ObjectVertex{Obj: &podList[i]}
-			p.dag.AddConnect(preVertex, vertex)
-			currentVertex = vertex
-			index++
-		}
-	}
-	preVertex = currentVertex
-
-	// append 1/2 followers
-	podList = podList[index:]
-	followerCount := 0
-	for _, pod := range podList {
-		roleName := getRoleName(&pod)
-		if getRolePriority(rolePriorityMap, roleName) < leaderPriority {
+	// Keep the BestEffortParallel boundaries, including the split between equal-priority followers.
+	followerStart, followerCount := 0, 0
+	for i := range p.pods {
+		priority := getRolePriority(rolePriorityMap, getRoleName(&p.pods[i]))
+		switch {
+		case priority < quorumPriority:
+			followerStart++
+		case priority < leaderPriority:
 			followerCount++
 		}
 	}
-	end := followerCount / 2
-	for i := 0; i < end; i++ {
-		vertex := &model.ObjectVertex{Obj: &podList[i]}
-		p.dag.AddConnect(preVertex, vertex)
-		currentVertex = vertex
-	}
-	preVertex = currentVertex
 
-	// append the other 1/2 followers
-	podList = podList[end:]
-	end = followerCount - end
-	for i := 0; i < end; i++ {
-		vertex := &model.ObjectVertex{Obj: &podList[i]}
-		p.dag.AddConnect(preVertex, vertex)
-		currentVertex = vertex
+	tail, _ := model.FindRootVertex(p.dag)
+	appendBatch := func(start, end int) {
+		parent := tail
+		var previousPriority int
+		for i := start; i < end; i++ {
+			if ordered {
+				priority := getRolePriority(rolePriorityMap, getRoleName(&p.pods[i]))
+				if i > start && priority != previousPriority {
+					// WalkBFS finishes the current level before visiting children of its last member.
+					parent = tail
+				}
+				previousPriority = priority
+			}
+			vertex := &model.ObjectVertex{Obj: &p.pods[i]}
+			p.dag.AddConnect(parent, vertex)
+			tail = vertex
+		}
 	}
-	preVertex = currentVertex
 
-	// append leader
-	podList = podList[end:]
-	end = len(podList)
-	for i := 0; i < end; i++ {
-		vertex := &model.ObjectVertex{Obj: &podList[i]}
-		p.dag.AddConnect(preVertex, vertex)
-	}
+	mid := followerStart + followerCount/2
+	leaderStart := followerStart + followerCount
+	appendBatch(0, followerStart)
+	appendBatch(followerStart, mid)
+	appendBatch(mid, leaderStart)
+	appendBatch(leaderStart, len(p.pods))
 }
 
 // unknown & empty & all roles

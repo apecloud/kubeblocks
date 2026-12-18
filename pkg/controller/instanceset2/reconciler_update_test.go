@@ -20,6 +20,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package instanceset2
 
 import (
+	"slices"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,6 +28,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
+	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/revisionmap"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
@@ -229,4 +231,89 @@ func TestUpdateReconcilerResolvesTemplateConfigChanges(t *testing.T) {
 	instances := its2ConfigInstances(tree)
 	assertITS2ConfigIntent(t, instances[member], "main-new", "specific-new")
 	assertITS2ConfigIntent(t, instances["demo-0"], "main", "global")
+}
+
+func TestRollingRestartByMemberStrategy(t *testing.T) {
+	for _, tt := range []struct {
+		strategy workloads.MemberUpdateStrategy
+		replicas int32
+		primary  string
+		rounds   [][]string
+	}{
+		{workloads.SerialUpdateStrategy, 4, "demo-3", [][]string{{"demo-2"}, {"demo-1"}, {"demo-0"}, {"demo-3"}}},
+		{workloads.ParallelUpdateStrategy, 4, "demo-3", [][]string{{"demo-1", "demo-2"}, {"demo-0", "demo-3"}}},
+		{workloads.BestEffortParallelUpdateStrategy, 4, "demo-3", [][]string{{"demo-1", "demo-2"}, {"demo-0", "demo-3"}}},
+		{workloads.OrderedParallelUpdateStrategy, 4, "demo-3", [][]string{{"demo-1", "demo-2"}, {"demo-0"}, {"demo-3"}}},
+		{workloads.OrderedParallelUpdateStrategy, 2, "demo-1", [][]string{{"demo-0"}, {"demo-1"}}},
+		{workloads.OrderedParallelUpdateStrategy, 2, "", [][]string{{"demo-0", "demo-1"}}},
+	} {
+		t.Run(string(tt.strategy)+"/primary="+tt.primary, func(t *testing.T) {
+			its := its2InstanceStatusSet(tt.replicas)
+			its.Spec.Instances = nil
+			its.Spec.PodManagementPolicy = "Parallel"
+			its.Spec.ParallelPodManagementConcurrency = ptr.To(intstr.FromString("100%"))
+			its.Spec.MemberUpdateStrategy = &tt.strategy
+			if tt.primary != "" {
+				its.Spec.Roles = []workloads.ReplicaRole{
+					{Name: "primary", UpdatePriority: 2, IsExclusive: true},
+					{Name: "secondary", UpdatePriority: 1},
+				}
+			}
+			its.Spec.InstanceUpdateStrategy = &workloads.InstanceUpdateStrategy{
+				Type:          "RollingUpdate",
+				RollingUpdate: &workloads.RollingUpdate{MaxUnavailable: ptr.To(intstr.FromInt32(2))},
+			}
+			_, tree, instances := newITS2InstanceStatusFixtureFromSet(t, its)
+			for name, inst := range instances {
+				if name == tt.primary {
+					inst.Status.Role = "primary"
+				} else if tt.primary != "" {
+					inst.Status.Role = "secondary"
+				}
+				inst.Status.Conditions = []metav1.Condition{
+					{Type: string(workloads.InstanceReady), Status: metav1.ConditionTrue},
+					{Type: string(workloads.InstanceAvailable), Status: metav1.ConditionTrue},
+				}
+			}
+
+			its.Generation++
+			its.Spec.Template.Annotations = map[string]string{constant.RestartAnnotationKey: "2026-01-01T00:00:00Z"}
+			if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
+				t.Fatal(err)
+			}
+			checkRound := func(want ...string) {
+				t.Helper()
+				before := its2ConfigInstances(tree)
+				if _, err := NewUpdateReconciler().Reconcile(tree); err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for name, inst := range its2ConfigInstances(tree) {
+					if before[name].Spec.Template.Annotations[constant.RestartAnnotationKey] != inst.Spec.Template.Annotations[constant.RestartAnnotationKey] {
+						got = append(got, name)
+					}
+				}
+				slices.Sort(got)
+				if !slices.Equal(got, want) {
+					t.Fatalf("updated instances %v, want %v", got, want)
+				}
+			}
+			for _, want := range tt.rounds {
+				checkRound(want...)
+				instances = its2ConfigInstances(tree)
+				for _, name := range want {
+					inst := instances[name]
+					inst.Generation++
+					inst.Status.ObservedGeneration = inst.Generation
+				}
+				if tt.strategy == workloads.OrderedParallelUpdateStrategy && len(want) == 1 && want[0] == "demo-0" {
+					// The last secondary is still healthy but has not applied the new spec.
+					instances["demo-0"].Status.UpToDate = false
+					checkRound()
+					instances["demo-0"].Status.UpToDate = true
+				}
+			}
+			checkRound()
+		})
+	}
 }

@@ -440,20 +440,19 @@ type ComponentDefinitionSpec struct {
 	// +optional
 	MinReadySeconds int32 `json:"minReadySeconds,omitempty"`
 
-	// Specifies the concurrency strategy for updating multiple instances of the Component.
-	// Available strategies:
+	// Specifies how to update instances of a Component with roles. Rolling update limits such as
+	// `maxUnavailable` still apply. Components without roles skip role-based batching.
 	//
-	// - `Serial`: Updates replicas one at a time, ensuring minimal downtime by waiting for each replica to become ready
-	//   before updating the next.
-	// - `Parallel`: Updates all replicas simultaneously, optimizing for speed but potentially reducing availability
-	//   during the update.
-	// - `BestEffortParallel`: Updates replicas concurrently with a limit on simultaneous updates to ensure a minimum
-	//   number of operational replicas for maintaining quorum.
-	//	 For example, in a 5-replica component, updating a maximum of 2 replicas simultaneously keeps
-	//	 at least 3 operational for quorum.
+	// | Strategy | Update order | Suitable for |
+	// | --- | --- | --- |
+	// | `Serial` | Update one instance at a time in ascending `updatePriority` order. | Workloads that require one-at-a-time updates. |
+	// | `Parallel` | Allow all instances to update in the same batch. | Independent replicas that can restart together. |
+	// | `BestEffortParallel` | Form batches using quorum participation and role priorities. A batch can span priorities. | Quorum-based systems with voting members. |
+	// | `OrderedParallel` | Split each `BestEffortParallel` batch by ascending `updatePriority`. Equal priorities within a batch can update together. | Primary-replica systems where replicas must finish before the primary. |
 	//
-	// This field is immutable and defaults to 'Serial'.
+	// This field is immutable and defaults to `Serial`.
 	//
+	// +kubebuilder:validation:Enum={Serial,BestEffortParallel,Parallel,OrderedParallel}
 	// +kubebuilder:default=Serial
 	// +optional
 	UpdateStrategy *UpdateStrategy `json:"updateStrategy,omitempty"`
@@ -1512,10 +1511,9 @@ type ReplicaRole struct {
 
 // UpdateStrategy defines the update strategy for cluster components. This strategy determines how updates are applied
 // across the cluster.
-// The available strategies are `Serial`, `BestEffortParallel`, and `Parallel`.
+// Each field specifies the strategies it supports.
 //
 // +enum
-// +kubebuilder:validation:Enum={Serial,BestEffortParallel,Parallel}
 type UpdateStrategy string
 
 const (
@@ -1542,6 +1540,9 @@ const (
 	//
 	// The `BestEffortParallel` strategy strikes a balance between update speed and component availability.
 	BestEffortParallelStrategy UpdateStrategy = "BestEffortParallel"
+
+	// OrderedParallelStrategy splits each BestEffortParallel batch by increasing role update priority.
+	OrderedParallelStrategy UpdateStrategy = "OrderedParallel"
 )
 
 // ComponentLifecycleActions defines a collection of Actions for customizing the behavior of a Component.

@@ -1582,19 +1582,40 @@ UpdateStrategy
 </td>
 <td>
 <em>(Optional)</em>
-<p>Specifies the concurrency strategy for updating multiple instances of the Component.
-Available strategies:</p>
-<ul>
-<li><code>Serial</code>: Updates replicas one at a time, ensuring minimal downtime by waiting for each replica to become ready
-before updating the next.</li>
-<li><code>Parallel</code>: Updates all replicas simultaneously, optimizing for speed but potentially reducing availability
-during the update.</li>
-<li><code>BestEffortParallel</code>: Updates replicas concurrently with a limit on simultaneous updates to ensure a minimum
-number of operational replicas for maintaining quorum.
- For example, in a 5-replica component, updating a maximum of 2 replicas simultaneously keeps
-at least 3 operational for quorum.</li>
-</ul>
-<p>This field is immutable and defaults to &lsquo;Serial&rsquo;.</p>
+<p>Specifies how to update instances of a Component with roles. Rolling update limits such as
+<code>maxUnavailable</code> still apply. Components without roles skip role-based batching.</p>
+<table>
+<thead>
+<tr>
+<th>Strategy</th>
+<th>Update order</th>
+<th>Suitable for</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Serial</code></td>
+<td>Update one instance at a time in ascending <code>updatePriority</code> order.</td>
+<td>Workloads that require one-at-a-time updates.</td>
+</tr>
+<tr>
+<td><code>Parallel</code></td>
+<td>Allow all instances to update in the same batch.</td>
+<td>Independent replicas that can restart together.</td>
+</tr>
+<tr>
+<td><code>BestEffortParallel</code></td>
+<td>Form batches using quorum participation and role priorities. A batch can span priorities.</td>
+<td>Quorum-based systems with voting members.</td>
+</tr>
+<tr>
+<td><code>OrderedParallel</code></td>
+<td>Split each <code>BestEffortParallel</code> batch by ascending <code>updatePriority</code>. Equal priorities within a batch can update together.</td>
+<td>Primary-replica systems where replicas must finish before the primary.</td>
+</tr>
+</tbody>
+</table>
+<p>This field is immutable and defaults to <code>Serial</code>.</p>
 </td>
 </tr>
 <tr>
@@ -5839,19 +5860,40 @@ UpdateStrategy
 </td>
 <td>
 <em>(Optional)</em>
-<p>Specifies the concurrency strategy for updating multiple instances of the Component.
-Available strategies:</p>
-<ul>
-<li><code>Serial</code>: Updates replicas one at a time, ensuring minimal downtime by waiting for each replica to become ready
-before updating the next.</li>
-<li><code>Parallel</code>: Updates all replicas simultaneously, optimizing for speed but potentially reducing availability
-during the update.</li>
-<li><code>BestEffortParallel</code>: Updates replicas concurrently with a limit on simultaneous updates to ensure a minimum
-number of operational replicas for maintaining quorum.
- For example, in a 5-replica component, updating a maximum of 2 replicas simultaneously keeps
-at least 3 operational for quorum.</li>
-</ul>
-<p>This field is immutable and defaults to &lsquo;Serial&rsquo;.</p>
+<p>Specifies how to update instances of a Component with roles. Rolling update limits such as
+<code>maxUnavailable</code> still apply. Components without roles skip role-based batching.</p>
+<table>
+<thead>
+<tr>
+<th>Strategy</th>
+<th>Update order</th>
+<th>Suitable for</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Serial</code></td>
+<td>Update one instance at a time in ascending <code>updatePriority</code> order.</td>
+<td>Workloads that require one-at-a-time updates.</td>
+</tr>
+<tr>
+<td><code>Parallel</code></td>
+<td>Allow all instances to update in the same batch.</td>
+<td>Independent replicas that can restart together.</td>
+</tr>
+<tr>
+<td><code>BestEffortParallel</code></td>
+<td>Form batches using quorum participation and role priorities. A batch can span priorities.</td>
+<td>Quorum-based systems with voting members.</td>
+</tr>
+<tr>
+<td><code>OrderedParallel</code></td>
+<td>Split each <code>BestEffortParallel</code> batch by ascending <code>updatePriority</code>. Equal priorities within a batch can update together.</td>
+<td>Primary-replica systems where replicas must finish before the primary.</td>
+</tr>
+</tbody>
+</table>
+<p>This field is immutable and defaults to <code>Serial</code>.</p>
 </td>
 </tr>
 <tr>
@@ -13990,7 +14032,7 @@ VarOption
 <div>
 <p>UpdateStrategy defines the update strategy for cluster components. This strategy determines how updates are applied
 across the cluster.
-The available strategies are <code>Serial</code>, <code>BestEffortParallel</code>, and <code>Parallel</code>.</p>
+Each field specifies the strategies it supports.</p>
 </div>
 <table>
 <thead>
@@ -14009,6 +14051,9 @@ of replicas remain available during the update process to maintain the component
 the operator may allow a maximum of 2 replicas to be simultaneously updated. This ensures that at least
 3 replicas (a quorum) remain available and functional during the update process.</p>
 <p>The <code>BestEffortParallel</code> strategy strikes a balance between update speed and component availability.</p>
+</td>
+</tr><tr><td><p>&#34;OrderedParallel&#34;</p></td>
+<td><p>OrderedParallelStrategy splits each BestEffortParallel batch by increasing role update priority.</p>
 </td>
 </tr><tr><td><p>&#34;Parallel&#34;</p></td>
 <td><p>ParallelStrategy indicates that updates are applied simultaneously to all Pods of a Component.
@@ -19186,11 +19231,13 @@ MemberUpdateStrategy
 </td>
 <td>
 <em>(Optional)</em>
-<p>Members(Pods) update strategy.</p>
+<p>Specifies how to batch updates for members with roles. Rolling update limits still apply.</p>
 <ul>
-<li>serial: update Members one by one that guarantee minimum component unavailable time.</li>
-<li>parallel: force parallel</li>
-<li>bestEffortParallel: update Members in parallel that guarantee minimum component un-writable time.</li>
+<li><code>Serial</code> updates one member at a time in ascending priority order.</li>
+<li><code>Parallel</code> allows all members to update in the same batch.</li>
+<li><code>BestEffortParallel</code> uses quorum participation and role priorities to form batches.</li>
+<li><code>OrderedParallel</code> splits each <code>BestEffortParallel</code> batch by ascending <code>updatePriority</code>.
+Members with equal priority in the same batch can update together.</li>
 </ul>
 </td>
 </tr>
@@ -19993,11 +20040,13 @@ MemberUpdateStrategy
 </td>
 <td>
 <em>(Optional)</em>
-<p>Members(Pods) update strategy.</p>
+<p>Specifies how to batch updates for members with roles. Rolling update limits still apply.</p>
 <ul>
-<li>serial: update Members one by one that guarantee minimum component unavailable time.</li>
-<li>parallel: force parallel</li>
-<li>bestEffortParallel: update Members in parallel that guarantee minimum component un-writable time.</li>
+<li><code>Serial</code> updates one member at a time in ascending priority order.</li>
+<li><code>Parallel</code> allows all members to update in the same batch.</li>
+<li><code>BestEffortParallel</code> uses quorum participation and role priorities to form batches.</li>
+<li><code>OrderedParallel</code> splits each <code>BestEffortParallel</code> batch by ascending <code>updatePriority</code>.
+Members with equal priority in the same batch can update together.</li>
 </ul>
 </td>
 </tr>
@@ -21459,6 +21508,8 @@ Data is received through stdin. The action must be idempotent to allow retries f
 </tr>
 </thead>
 <tbody><tr><td><p>&#34;BestEffortParallel&#34;</p></td>
+<td></td>
+</tr><tr><td><p>&#34;OrderedParallel&#34;</p></td>
 <td></td>
 </tr><tr><td><p>&#34;Parallel&#34;</p></td>
 <td></td>

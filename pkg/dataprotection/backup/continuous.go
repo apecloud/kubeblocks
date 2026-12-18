@@ -46,7 +46,8 @@ type ArchiveTarget struct {
 
 // HasArchiveTargetPVC restricts target Pod notifications to continuous workers
 // that actually use data claims. The repository PVC alone is not a target claim.
-func HasArchiveTargetPVC(ctx context.Context, cli client.Client, backup *dpv1alpha1.Backup) (bool, error) {
+// On readiness loss, failedTarget limits the check to the failed worker of that Pod.
+func HasArchiveTargetPVC(ctx context.Context, cli client.Client, backup *dpv1alpha1.Backup, failedTarget string) (bool, error) {
 	method := backup.Status.BackupMethod
 	if method == nil || method.TargetVolumes == nil {
 		return false, nil
@@ -69,11 +70,26 @@ func HasArchiveTargetPVC(ctx context.Context, cli client.Client, backup *dpv1alp
 		if !exists || !metav1.IsControlledBy(sts, backup) {
 			continue
 		}
+		if failedTarget != "" && !archiveWorkerFailed(backup, sts, failedTarget) {
+			continue
+		}
 		if len(targetClaims(&corev1.Pod{Spec: sts.Spec.Template.Spec}, method.TargetVolumes)) > 0 {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+func archiveWorkerFailed(backup *dpv1alpha1.Backup, sts *appsv1.StatefulSet, targetPod string) bool {
+	for _, act := range backup.Status.Actions {
+		ref := act.ObjectRef
+		if act.ActionType == dpv1alpha1.ActionTypeStatefulSet && act.Phase == dpv1alpha1.ActionPhaseFailed &&
+			(targetPod == "" || act.TargetPodName == targetPod) &&
+			ref != nil && ref.Name == sts.Name && (ref.UID == "" || ref.UID == sts.UID) {
+			return true
+		}
+	}
+	return false
 }
 
 // ReconcileArchiveTarget releases stale data volumes before a replacement

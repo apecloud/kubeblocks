@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/pointer"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -47,7 +48,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kbappsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
@@ -162,8 +162,7 @@ func (r *BackupReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&appsv1.StatefulSet{}).
 		Owns(&batchv1.Job{}).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.filterBackupPods)).
-		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.continuousBackupsForPod),
-			builder.WithPredicates(predicate.Funcs{UpdateFunc: targetPodChanged})).
+		Watches(&corev1.Pod{}, r.archiveTargetPodHandler()).
 		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(r.parseBackupJob)).
 		Watches(&kbappsv1.Cluster{}, handler.EnqueueRequestsFromMapFunc(r.filterContinuousBackupsOfCluster))
 
@@ -199,7 +198,7 @@ func (r *BackupReconciler) filterBackupPods(ctx context.Context, obj client.Obje
 				}
 				continue
 			}
-			if r.watchesArchivePods(ctx, backup) {
+			if r.watchesArchivePods(ctx, backup, "") {
 				return []reconcile.Request{{NamespacedName: key}}
 			}
 		}
@@ -207,8 +206,8 @@ func (r *BackupReconciler) filterBackupPods(ctx context.Context, obj client.Obje
 	return nil
 }
 
-func (r *BackupReconciler) watchesArchivePods(ctx context.Context, backup *dpv1alpha1.Backup) bool {
-	usesPVC, err := dpbackup.HasArchiveTargetPVC(ctx, r.Client, backup)
+func (r *BackupReconciler) watchesArchivePods(ctx context.Context, backup *dpv1alpha1.Backup, failedTarget string) bool {
+	usesPVC, err := dpbackup.HasArchiveTargetPVC(ctx, r.Client, backup, failedTarget)
 	if err != nil {
 		// Let reconciliation retry the read instead of losing the event.
 		log.FromContext(ctx).Error(err, "failed to check archive target volumes", "backup", backup.Name)
@@ -217,25 +216,41 @@ func (r *BackupReconciler) watchesArchivePods(ctx context.Context, backup *dpv1a
 	return usesPVC
 }
 
-// Apply this filter only to target Pods. Worker container failures still need
-// to wake the backup even when none of the target selection inputs change.
-// Losing readiness alone does not require releasing a volume. Becoming ready
-// can make a replacement or a preferred instance available.
-func targetPodChanged(e event.UpdateEvent) bool {
-	old, pod := e.ObjectOld.(*corev1.Pod), e.ObjectNew.(*corev1.Pod)
-	return old.UID != pod.UID || !old.DeletionTimestamp.Equal(pod.DeletionTimestamp) ||
-		old.Spec.NodeName != pod.Spec.NodeName || old.Status.Phase != pod.Status.Phase ||
-		(!intctrlutil.IsPodReady(old) && intctrlutil.IsPodReady(pod)) ||
-		!reflect.DeepEqual(old.Labels, pod.Labels)
+func (r *BackupReconciler) archiveTargetPodHandler() handler.EventHandler {
+	all := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+		return r.continuousBackupsForPod(ctx, obj, "")
+	})
+	return handler.Funcs{
+		CreateFunc:  all.Create,
+		DeleteFunc:  all.Delete,
+		GenericFunc: all.Generic,
+		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.RateLimitingInterface) {
+			old, pod := e.ObjectOld.(*corev1.Pod), e.ObjectNew.(*corev1.Pod)
+			wasReady, ready := intctrlutil.IsPodReady(old), intctrlutil.IsPodReady(pod)
+			if old.UID != pod.UID || !old.DeletionTimestamp.Equal(pod.DeletionTimestamp) ||
+				old.Spec.NodeName != pod.Spec.NodeName || old.Status.Phase != pod.Status.Phase ||
+				!reflect.DeepEqual(old.Labels, pod.Labels) || (!wasReady && ready) {
+				// Map both objects in case the Pod changed role or cluster.
+				all.Update(ctx, e, q)
+			} else if wasReady && !ready {
+				// After the worker timeout there may be no pending retry. Only
+				// wake failed archives of this Pod, leaving healthy workers alone.
+				for _, req := range r.continuousBackupsForPod(ctx, pod, pod.Name) {
+					q.Add(req)
+				}
+			}
+		},
+	}
 }
 
-func (r *BackupReconciler) continuousBackupsForPod(ctx context.Context, obj client.Object) []reconcile.Request {
+func (r *BackupReconciler) continuousBackupsForPod(ctx context.Context, obj client.Object, failedTarget string) []reconcile.Request {
 	labels := obj.GetLabels()
 	if labels[constant.AppManagedByLabelKey] != constant.AppName || labels[constant.AppInstanceLabelKey] == "" {
 		return nil
 	}
-	// Include newly eligible instances and Pods that just lost their role.
-	return r.continuousBackupsForCluster(ctx, obj.GetNamespace(), labels[constant.AppInstanceLabelKey], true)
+	return r.continuousBackupsForCluster(ctx, obj.GetNamespace(), labels[constant.AppInstanceLabelKey], func(b *dpv1alpha1.Backup) bool {
+		return r.watchesArchivePods(ctx, b, failedTarget)
+	})
 }
 
 func (r *BackupReconciler) parseBackupJob(_ context.Context, object client.Object) []reconcile.Request {
@@ -268,10 +283,10 @@ func (r *BackupReconciler) filterContinuousBackupsOfCluster(ctx context.Context,
 		return nil
 	}
 
-	return r.continuousBackupsForCluster(ctx, cluster.Namespace, cluster.Name, false)
+	return r.continuousBackupsForCluster(ctx, cluster.Namespace, cluster.Name, nil)
 }
 
-func (r *BackupReconciler) continuousBackupsForCluster(ctx context.Context, namespace, name string, fromPod bool) []reconcile.Request {
+func (r *BackupReconciler) continuousBackupsForCluster(ctx context.Context, namespace, name string, include func(*dpv1alpha1.Backup) bool) []reconcile.Request {
 	backupList := &dpv1alpha1.BackupList{}
 	if err := r.Client.List(ctx, backupList,
 		client.InNamespace(namespace),
@@ -286,7 +301,7 @@ func (r *BackupReconciler) continuousBackupsForCluster(ctx context.Context, name
 
 	requests := make([]reconcile.Request, 0, len(backupList.Items))
 	for i := range backupList.Items {
-		if fromPod && !r.watchesArchivePods(ctx, &backupList.Items[i]) {
+		if include != nil && !include(&backupList.Items[i]) {
 			continue
 		}
 		requests = append(requests, reconcile.Request{

@@ -24,6 +24,8 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -111,6 +113,7 @@ var _ = Describe("Cluster Controller", func() {
 		// non-namespaced
 		testapps.ClearResources(&testCtx, generics.ActionSetSignature, ml)
 		testapps.ClearResources(&testCtx, generics.StorageClassSignature, ml)
+		testapps.ClearResourcesWithRemoveFinalizerOption(&testCtx, generics.ShardingDefinitionSignature, true, ml)
 		resetTestContext()
 	}
 
@@ -812,6 +815,110 @@ var _ = Describe("Cluster Controller", func() {
 		It("create sharding cluster", func() {
 			testShardingClusterComponent(defaultCompName, compDefObj.Name, createClusterObjWithSharding, defaultShardCount)
 		})
+
+		DescribeTable("shard update strategy", func(strategy appsv1.UpdateStrategy, repair bool) {
+			def := testapps.NewShardingDefinitionFactory("rolling-shards", compDefObj.Name).
+				WithRandomName().SetProvisionStrategy(appsv1.ParallelStrategy)
+			def.AddAnnotations(constant.CRDAPIVersionAnnotationKey, appsv1.GroupVersion.String())
+			if strategy != "" {
+				def.SetUpdateStrategy(strategy)
+			}
+			shardingDef := def.Create(&testCtx).GetObject()
+			Eventually(testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(shardingDef),
+				func(g Gomega, obj *appsv1.ShardingDefinition) {
+					g.Expect(obj.Status.Phase).To(Equal(appsv1.AvailablePhase))
+				})).Should(Succeed())
+			createClusterObjNoWait("", func(factory *testapps.MockClusterFactory) {
+				factory.AddSharding(defaultCompName, shardingDef.Name, "").SetShards(3)
+				if repair {
+					factory.Get().Spec.Shardings[0].Template.SchedulingPolicy = &appsv1.SchedulingPolicy{
+						NodeSelector: map[string]string{"pool": "missing"},
+					}
+				}
+			})
+
+			list := func(g Gomega) []appsv1.Component {
+				comps := &appsv1.ComponentList{}
+				g.Expect(testCtx.Cli.List(testCtx.Ctx, comps, client.InNamespace(clusterKey.Namespace),
+					client.MatchingLabels(constant.GetClusterLabels(clusterKey.Name)))).To(Succeed())
+				g.Expect(comps.Items).To(HaveLen(3))
+				slices.SortFunc(comps.Items, func(a, b appsv1.Component) int {
+					return strings.Compare(a.Name, b.Name)
+				})
+				return comps.Items
+			}
+			setPhase := func(comp appsv1.Component, phase appsv1.ComponentPhase, available bool) {
+				patch := client.MergeFrom(comp.DeepCopy())
+				comp.Status.ObservedGeneration = comp.Generation
+				comp.Status.Phase = phase
+				status := metav1.ConditionFalse
+				if available {
+					status = metav1.ConditionTrue
+				}
+				meta.SetStatusCondition(&comp.Status.Conditions, metav1.Condition{
+					Type: appsv1.ConditionTypeAvailable, Status: status, ObservedGeneration: comp.Generation, Reason: "Test",
+				})
+				Expect(testCtx.Cli.Status().Patch(testCtx.Ctx, &comp, patch)).To(Succeed())
+			}
+			By("creating all shards before any shard reports ready")
+			var shards []appsv1.Component
+			Eventually(func(g Gomega) { shards = list(g) }).Should(Succeed())
+			startPhase := appsv1.RunningComponentPhase
+			if repair {
+				startPhase = appsv1.CreatingComponentPhase
+			}
+			for _, comp := range shards {
+				setPhase(comp, startPhase, !repair)
+			}
+			Eventually(testapps.ClusterReconciled(&testCtx, clusterKey)).Should(BeTrue())
+
+			const restart = "2026-12-18T10:00:00Z"
+			Eventually(testapps.GetAndChangeObj(&testCtx, clusterKey, func(cluster *appsv1.Cluster) {
+				template := &cluster.Spec.Shardings[0].Template
+				if repair {
+					template.SchedulingPolicy.NodeSelector["pool"] = "available"
+				} else {
+					template.Annotations = map[string]string{constant.RestartAnnotationKey: restart}
+				}
+			})).Should(Succeed())
+			checkUpdated := func(count int) func(Gomega) {
+				return func(g Gomega) {
+					shards = list(g)
+					for i, comp := range shards {
+						updated := comp.Spec.Annotations[constant.RestartAnnotationKey] == restart
+						if repair {
+							updated = comp.Spec.SchedulingPolicy.NodeSelector["pool"] == "available"
+						}
+						g.Expect(updated).To(Equal(i < count), comp.Name)
+					}
+				}
+			}
+			if strategy == appsv1.ParallelStrategy {
+				Eventually(checkUpdated(3)).Should(Succeed())
+				return
+			}
+			Eventually(checkUpdated(1)).Should(Succeed())
+			Expect(shards[0].Status.Phase).To(Equal(startPhase))
+			Expect(shards[0].Status.ObservedGeneration).To(BeNumerically("<", shards[0].Generation))
+			Consistently(checkUpdated(1), 300*time.Millisecond, 20*time.Millisecond).Should(Succeed())
+			setPhase(shards[0], appsv1.UpdatingComponentPhase, true)
+			Consistently(checkUpdated(1), 300*time.Millisecond, 20*time.Millisecond).Should(Succeed())
+			setPhase(shards[0], appsv1.RunningComponentPhase, false)
+			Consistently(checkUpdated(1), 300*time.Millisecond, 20*time.Millisecond).Should(Succeed())
+			for i := range shards {
+				setPhase(shards[i], appsv1.RunningComponentPhase, true)
+				if i+1 < len(shards) {
+					Eventually(checkUpdated(i + 2)).Should(Succeed())
+				}
+			}
+			Eventually(testapps.CheckObj(&testCtx, clusterKey, func(g Gomega, cluster *appsv1.Cluster) {
+				g.Expect(cluster.Status.Shardings[defaultCompName].UpToDate).To(BeTrue())
+			})).Should(Succeed())
+		},
+			Entry("defaults to Serial for a restart", appsv1.UpdateStrategy(""), false),
+			Entry("updates all shards with Parallel", appsv1.ParallelStrategy, false),
+			Entry("repairs unschedulable shards one at a time with Serial", appsv1.SerialStrategy, true),
+		)
 
 		It("create cluster with default topology", func() {
 			testClusterComponentWithTopology("", defaultCompName, nil, compDefObj.Name, latestServiceVersion)

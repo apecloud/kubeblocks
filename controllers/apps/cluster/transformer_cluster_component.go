@@ -29,7 +29,9 @@ import (
 
 	"golang.org/x/exp/maps"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -584,7 +586,7 @@ func (c *phasePrecondition) compMatch(transCtx *clusterTransformContext, dag *gr
 	if err := transCtx.Client.Get(transCtx.Context, compKey, comp); err != nil {
 		return c.ignoreNotExist, client.IgnoreNotFound(err)
 	}
-	if !c.expected(comp) {
+	if !componentInExpectedPhase(comp) {
 		transCtx.Logger.Info("waiting for predecessor component in expected phase",
 			"component", comp.Name, "predecessor", name)
 		return false, nil
@@ -624,8 +626,13 @@ func (c *phasePrecondition) shardingMatch(transCtx *clusterTransformContext, dag
 		}
 		return false, nil
 	}
+	serial := c.ignoreNotExist && (&clusterShardingHandler{}).serialUpdate(transCtx, name)
 	for _, comp := range comps {
-		if !c.expected(&comp) {
+		if serial && (comp.Annotations[constant.KubeBlocksGenerationKey] != strconv.FormatInt(transCtx.Cluster.Generation, 10) ||
+			!shardUpdateComplete(&comp)) {
+			return false, nil
+		}
+		if !componentInExpectedPhase(&comp) {
 			transCtx.Logger.Info("waiting for predecessor sharding in expected phase",
 				"shard", comp.Name, "predecessor sharding", name)
 			return false, nil
@@ -640,7 +647,7 @@ func (c *phasePrecondition) shardingMatch(transCtx *clusterTransformContext, dag
 	return true, nil
 }
 
-func (c *phasePrecondition) expected(comp *appsv1.Component) bool {
+func componentInExpectedPhase(comp *appsv1.Component) bool {
 	if comp.Generation == comp.Status.ObservedGeneration {
 		expect := appsv1.RunningComponentPhase
 		if comp.Spec.Stop != nil && *comp.Spec.Stop {
@@ -891,12 +898,94 @@ func (h *clusterShardingHandler) update(transCtx *clusterTransformContext, dag *
 
 	toCreate, toDelete, toUpdate := mapDiff(runningCompsMap, protoCompsMap)
 
-	// TODO: update strategy
 	h.deleteComps(transCtx, dag, runningCompsMap, toDelete)
-	h.updateComps(transCtx, dag, runningCompsMap, protoCompsMap, toUpdate)
+	if h.serialUpdate(transCtx, name) {
+		if len(toCreate) == 0 && len(toDelete) == 0 {
+			h.updateSerially(transCtx, dag, runningCompsMap, protoCompsMap)
+		}
+	} else {
+		h.updateComps(transCtx, dag, runningCompsMap, protoCompsMap, toUpdate)
+	}
 	h.createComps(transCtx, dag, protoCompsMap, toCreate)
 
 	return nil
+}
+
+func (h *clusterShardingHandler) serialUpdate(transCtx *clusterTransformContext, name string) bool {
+	for _, sharding := range transCtx.shardings {
+		if sharding.Name == name {
+			def := transCtx.shardingDefs[sharding.ShardingDef]
+			return def != nil && def.Spec.UpdateStrategy != nil && *def.Spec.UpdateStrategy == appsv1.SerialStrategy
+		}
+	}
+	return false
+}
+
+func shardUpdateComplete(comp *appsv1.Component) bool {
+	if !componentInExpectedPhase(comp) {
+		return false
+	}
+	if comp.Status.Phase == appsv1.StoppedComponentPhase {
+		return true
+	}
+	// Running alone does not imply the serving role has recovered.
+	available := meta.FindStatusCondition(comp.Status.Conditions, appsv1.ConditionTypeAvailable)
+	return available == nil || (available.ObservedGeneration == comp.Generation && available.Status == metav1.ConditionTrue)
+}
+
+// A shard can already have the desired spec while its workload is still rolling.
+// Only that shard may receive a newer target until its update completes.
+func serialUpdateCandidates(running map[string]*appsv1.Component) sets.Set[string] {
+	creating, updating := sets.New[string](), sets.New[string]()
+	for key, comp := range running {
+		if !comp.DeletionTimestamp.IsZero() {
+			return nil
+		}
+		if shardUpdateComplete(comp) {
+			continue
+		}
+		// Parallel provisioning can leave multiple shards waiting for a corrected
+		// template. Once a correction changes the spec, that shard takes priority.
+		if comp.Generation == 1 && (comp.Status.Phase == "" || comp.Status.Phase == appsv1.CreatingComponentPhase ||
+			comp.Status.Phase == appsv1.FailedComponentPhase) {
+			creating.Insert(key)
+		} else {
+			updating.Insert(key)
+		}
+	}
+	switch {
+	case len(updating) > 1:
+		return nil
+	case len(updating) == 1:
+		return updating
+	case len(creating) > 0:
+		return creating
+	default:
+		return sets.KeySet(running)
+	}
+}
+
+func (h *clusterShardingHandler) updateSerially(transCtx *clusterTransformContext, dag *graph.DAG,
+	running, desired map[string]*appsv1.Component) {
+	candidates := serialUpdateCandidates(running)
+	graphCli := transCtx.Client.(model.GraphClient)
+	var next *appsv1.Component
+	for _, key := range sets.List(sets.KeySet(running)) {
+		comp := running[key]
+		obj := copyAndMergeComponent(comp, desired[key])
+		if obj == nil {
+			continue
+		}
+		// A Cluster generation change alone does not roll a workload.
+		if equality.Semantic.DeepEqual(comp.Spec, obj.Spec) {
+			graphCli.Update(dag, comp, obj)
+		} else if next == nil && candidates.Has(key) {
+			next = obj
+		}
+	}
+	if next != nil {
+		graphCli.Update(dag, running[next.Name], next)
+	}
 }
 
 func (h *clusterShardingHandler) createComps(transCtx *clusterTransformContext, dag *graph.DAG,

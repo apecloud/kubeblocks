@@ -2475,6 +2475,51 @@ var _ = Describe("cluster component transformer test", func() {
 				Expect(graphCli.FindAll(dag, &appsv1.Component{})).Should(BeEmpty())
 			}, Entry("with only the add marker changed", int32(1)), Entry("with a replica change", int32(2)))
 
+			DescribeTable("serial updates during shard add", func(phase appsv1.ComponentPhase, fail bool) {
+				transCtx.shardingDefs[shardingDefName].Spec.UpdateStrategy = ptr.To(appsv1.SerialStrategy)
+				shard, pod := mockShardCompWithPod(phase, map[string]string{
+					constant.KBAppClusterUIDKey: "test-uid",
+					shardingAddShardKey:         "pending",
+				})
+				shard.Generation, shard.Status.ObservedGeneration = 1, 1
+				spec := transCtx.shardingCompsWithTpl[sharding1aName][""][0]
+				spec.Replicas = shard.Spec.Replicas + 1
+				other := spec.DeepCopy()
+				other.Name = "aaa"
+				transCtx.shardingCompsWithTpl[sharding1aName][""] = []*appsv1.ClusterComponentSpec{other, spec}
+				existing := shard.DeepCopy()
+				existing.Name = component.FullName(transCtx.Cluster.Name, other.Name)
+				existing.Status.Phase = appsv1.RunningComponentPhase
+				delete(existing.Annotations, shardingAddShardKey)
+				cli := model.NewGraphClient(&appsutil.MockReader{Objects: []client.Object{existing, shard, pod}})
+				transCtx.Client = cli
+				if fail {
+					mockKBAgentWithError(shardingAddShardAction)
+					Expect(transformer.Transform(transCtx, dag)).To(MatchError(ContainSubstring("action call error")))
+					Expect(cli.FindAll(dag, &appsv1.Component{})).To(HaveLen(1))
+				} else {
+					mockKBAgent(shardingAddShardAction)
+					Expect(transformer.Transform(transCtx, dag)).To(Succeed())
+					Expect(actionDone).To(BeTrue())
+					deferred := cli.FindMatchedVertex(dag, shard).(*model.ObjectVertex).Obj.(*appsv1.Component)
+					Expect(deferred.Annotations).NotTo(HaveKey(shardingAddShardKey))
+					Expect(deferred.Spec.Replicas).To(Equal(shard.Spec.Replicas))
+				}
+				target := existing
+				if phase == appsv1.CreatingComponentPhase {
+					target = shard
+				}
+				updated := cli.FindMatchedVertex(dag, target).(*model.ObjectVertex).Obj.(*appsv1.Component)
+				Expect(updated.Spec.Replicas).To(Equal(spec.Replicas))
+				if target == shard {
+					Expect(updated.Annotations).To(HaveKeyWithValue(shardingAddShardKey, "pending"))
+				}
+			},
+				Entry("allows a correction on the creating shard", appsv1.CreatingComponentPhase, true),
+				Entry("keeps normal shard order when both are running", appsv1.RunningComponentPhase, true),
+				Entry("persists a successful add even when the spec update is deferred", appsv1.RunningComponentPhase, false),
+			)
+
 			It("error", func() {
 				shardComp, pod := mockShardCompWithPod(appsv1.RunningComponentPhase, map[string]string{
 					constant.KBAppClusterUIDKey: "test-uid",

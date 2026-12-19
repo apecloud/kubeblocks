@@ -2422,32 +2422,26 @@ spec:
                     participatesInQuorum:
                       default: false
                       description: |-
-                        ParticipatesInQuorum indicates if pods with this role are counted when determining quorum.
-                        This affects update strategies that need to maintain quorum for availability. Roles participate
-                        in quorum should have higher update priority than roles do not participate in quorum.
-                        The default value is false.
+                        ParticipatesInQuorum indicates whether instances with this role
+                        count toward the quorum required to maintain component availability.
 
-                        For example, in a 5-pod component where:
-                        - 2 learner pods (participatesInQuorum=false)
-                        - 2 follower pods (participatesInQuorum=true)
-                        - 1 leader pod (participatesInQuorum=true)
-                        The quorum size would be 3 (based on the 3 participating pods), allowing parallel updates
-                        of 2 learners and 1 follower while maintaining quorum.
+                        Quorum members can include voting members in consensus-based systems
+                        or primary and standby instances in replication-based systems.
+
+                        Roles that participate in quorum should have higher `updatePriority`
+                        values than roles that do not.
+
+                        The default value is false.
 
                         This field is immutable once set.
                       type: boolean
                     updatePriority:
                       default: 0
                       description: |-
-                        UpdatePriority determines the order in which pods with different roles are updated.
-                        Pods are sorted by this priority (higher numbers = higher priority) and updated accordingly.
-                        Roles with the highest priority will be updated last.
-                        The default priority is 0.
-
-                        For example:
-                        - Leader role may have priority 2 (updated last)
-                        - Follower role may have priority 1 (updated before leader)
-                        - Learner role may have priority 0 (updated first)
+                        UpdatePriority specifies the relative update order of instances with this role.
+                        Lower values come first. The update strategy determines whether instances
+                        with different priorities can update together.
+                        The default value is 0.
 
                         This field is immutable once set.
                       type: integer

@@ -933,6 +933,49 @@ var _ = Describe("cluster component transformer test", func() {
 		})
 	})
 
+	DescribeTable("serial template updates during shard scaling", func(scaleOut bool) {
+		_, transCtx, dag := newTransformerNCtx(clusterTopologyNoOrders4Sharding, func(f *testapps.MockClusterFactory) {
+			f.AddSharding(sharding1aName, shardingDefName, compDefName).SetShards(3)
+		})
+		transCtx.shardingDefs = map[string]*appsv1.ShardingDefinition{
+			shardingDefName: testapps.NewShardingDefinitionFactory(shardingDefName, compDefName).
+				SetUpdateStrategy(appsv1.SerialStrategy).GetObject(),
+		}
+		specs := transCtx.shardingComps[sharding1aName]
+		var running []client.Object
+		for i, spec := range specs {
+			spec.Name = fmt.Sprintf("%s-%d", sharding1aName, i)
+			comp := newCompObj(transCtx, spec)
+			comp.Labels[constant.KBAppShardingNameLabelKey] = sharding1aName
+			comp.Status.Phase = appsv1.RunningComponentPhase
+			running = append(running, comp)
+			spec.Replicas++
+		}
+		if scaleOut {
+			running = running[:2]
+		} else {
+			transCtx.shardingComps[sharding1aName] = specs[:2]
+			running[2].(*appsv1.Component).Status.Phase = appsv1.UpdatingComponentPhase
+		}
+		cli := model.NewGraphClient(&appsutil.MockReader{Objects: running})
+		transCtx.Client = cli
+		Expect((&clusterShardingHandler{}).update(transCtx, dag, sharding1aName)).To(Succeed())
+		Expect(cli.IsAction(dag, running[0], model.ActionUpdatePtr())).To(BeTrue())
+		Expect(cli.IsAction(dag, running[1], model.ActionUpdatePtr())).To(BeFalse())
+		if scaleOut {
+			Expect(cli.IsAction(dag, newCompObj(transCtx, specs[2]), model.ActionCreatePtr())).To(BeTrue())
+		} else {
+			// Scale-in schedules both an annotation update and a deletion for this shard.
+			Expect(dag.Vertices()).To(ContainElement(And(
+				HaveField("Action", model.ActionDeletePtr()),
+				HaveField("Obj", HaveField("Name", running[2].GetName())),
+			)))
+		}
+	},
+		Entry("creates a new shard and updates one retained shard", true),
+		Entry("deletes an outdated shard and updates one retained shard", false),
+	)
+
 	Context("sharding orders", func() {
 		It("w/o orders", func() {
 			transformer, transCtx, dag := newTransformerNCtx(clusterTopologyNoOrders4Sharding, func(f *testapps.MockClusterFactory) {

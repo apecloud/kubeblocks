@@ -20,6 +20,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package cluster
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"reflect"
@@ -29,7 +30,9 @@ import (
 
 	"golang.org/x/exp/maps"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -584,7 +587,7 @@ func (c *phasePrecondition) compMatch(transCtx *clusterTransformContext, dag *gr
 	if err := transCtx.Client.Get(transCtx.Context, compKey, comp); err != nil {
 		return c.ignoreNotExist, client.IgnoreNotFound(err)
 	}
-	if !c.expected(comp) {
+	if !componentInExpectedPhase(comp) {
 		transCtx.Logger.Info("waiting for predecessor component in expected phase",
 			"component", comp.Name, "predecessor", name)
 		return false, nil
@@ -624,8 +627,13 @@ func (c *phasePrecondition) shardingMatch(transCtx *clusterTransformContext, dag
 		}
 		return false, nil
 	}
+	serial := c.ignoreNotExist && (&clusterShardingHandler{}).serialUpdate(transCtx, name)
 	for _, comp := range comps {
-		if !c.expected(&comp) {
+		if serial && (comp.Annotations[constant.KubeBlocksGenerationKey] != strconv.FormatInt(transCtx.Cluster.Generation, 10) ||
+			!shardUpdateComplete(&comp)) {
+			return false, nil
+		}
+		if !componentInExpectedPhase(&comp) {
 			transCtx.Logger.Info("waiting for predecessor sharding in expected phase",
 				"shard", comp.Name, "predecessor sharding", name)
 			return false, nil
@@ -640,7 +648,7 @@ func (c *phasePrecondition) shardingMatch(transCtx *clusterTransformContext, dag
 	return true, nil
 }
 
-func (c *phasePrecondition) expected(comp *appsv1.Component) bool {
+func componentInExpectedPhase(comp *appsv1.Component) bool {
 	if comp.Generation == comp.Status.ObservedGeneration {
 		expect := appsv1.RunningComponentPhase
 		if comp.Spec.Stop != nil && *comp.Spec.Stop {
@@ -891,9 +899,8 @@ func (h *clusterShardingHandler) update(transCtx *clusterTransformContext, dag *
 
 	toCreate, toDelete, toUpdate := mapDiff(runningCompsMap, protoCompsMap)
 
-	// TODO: update strategy
 	h.deleteComps(transCtx, dag, runningCompsMap, toDelete)
-	h.updateComps(transCtx, dag, runningCompsMap, protoCompsMap, toUpdate)
+	h.updateComps(transCtx, dag, name, runningCompsMap, protoCompsMap, toUpdate)
 	h.createComps(transCtx, dag, protoCompsMap, toCreate)
 
 	return nil
@@ -917,12 +924,90 @@ func (h *clusterShardingHandler) deleteComps(transCtx *clusterTransformContext, 
 	}
 }
 
-func (h *clusterShardingHandler) updateComps(transCtx *clusterTransformContext, dag *graph.DAG,
-	runningComps map[string]*appsv1.Component, protoComps map[string]*appsv1.Component, updateSet sets.Set[string]) {
+func (h *clusterShardingHandler) serialUpdate(transCtx *clusterTransformContext, name string) bool {
+	for _, sharding := range transCtx.shardings {
+		if sharding.Name == name {
+			def := transCtx.shardingDefs[sharding.ShardingDef]
+			return def != nil && def.Spec.UpdateStrategy != nil && *def.Spec.UpdateStrategy == appsv1.SerialStrategy
+		}
+	}
+	return false
+}
+
+func shardUpdateComplete(comp *appsv1.Component) bool {
+	if !componentInExpectedPhase(comp) {
+		return false
+	}
+	if comp.Status.Phase == appsv1.StoppedComponentPhase {
+		return true
+	}
+	// Running alone does not imply the serving role has recovered.
+	available := meta.FindStatusCondition(comp.Status.Conditions, appsv1.ConditionTypeAvailable)
+	return available == nil || (available.ObservedGeneration == comp.Generation && available.Status == metav1.ConditionTrue)
+}
+
+// serialShardUpdates keeps metadata changes and selects at most one spec change.
+// Prefer a revised target for a shard still in transition, then other unfinished
+// shards, before starting a healthy shard. Break ties by name.
+func serialShardUpdates(running, desired map[string]*appsv1.Component, updateSet sets.Set[string]) map[string]*appsv1.Component {
+	updates := make(map[string]*appsv1.Component)
+	var transitioning, repair, pending *appsv1.Component
+	var unfinished int
+	var wait, unobserved bool
+	for _, name := range sets.List(updateSet) {
+		comp := running[name]
+		obj := copyAndMergeComponent(comp, desired[name])
+		complete := shardUpdateComplete(comp)
+		if !comp.DeletionTimestamp.IsZero() {
+			wait = true
+		}
+		if obj == nil || equality.Semantic.DeepEqual(comp.Spec, obj.Spec) {
+			// A matching spec can still be rolling. Wait for it to finish.
+			wait = wait || !complete
+			updates[name] = obj
+			continue
+		}
+		if complete {
+			pending = cmp.Or(pending, obj)
+			continue
+		}
+		unfinished++
+		if comp.Status.ObservedGeneration > 0 && comp.Status.ObservedGeneration != comp.Generation {
+			unobserved = true
+		}
+		switch comp.Status.Phase {
+		case appsv1.UpdatingComponentPhase, appsv1.StartingComponentPhase, appsv1.StoppingComponentPhase:
+			transitioning = cmp.Or(transitioning, obj)
+		default:
+			repair = cmp.Or(repair, obj)
+		}
+	}
+	// With multiple unfinished shards, wait for earlier writes to be observed
+	// before choosing a repair. New shards may never have been observed.
+	if wait || (unfinished > 1 && unobserved) {
+		return updates
+	}
+	if next := cmp.Or(transitioning, repair, pending); next != nil {
+		updates[next.Name] = next
+	}
+	return updates
+}
+
+func (h *clusterShardingHandler) updateComps(transCtx *clusterTransformContext, dag *graph.DAG, shardingName string,
+	runningComps, protoComps map[string]*appsv1.Component, updateSet sets.Set[string]) {
 	graphCli, _ := transCtx.Client.(model.GraphClient)
+	serial := h.serialUpdate(transCtx, shardingName)
+	var updates map[string]*appsv1.Component
+	if serial {
+		updates = serialShardUpdates(runningComps, protoComps, updateSet)
+	}
 	for name := range updateSet {
-		running, proto := runningComps[name], protoComps[name]
-		if obj := copyAndMergeComponent(running, proto); obj != nil {
+		running := runningComps[name]
+		obj := updates[name]
+		if !serial {
+			obj = copyAndMergeComponent(running, protoComps[name])
+		}
+		if obj != nil {
 			graphCli.Update(dag, running, obj)
 		}
 	}

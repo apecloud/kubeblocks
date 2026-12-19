@@ -763,7 +763,7 @@ func (h *clusterComponentHandler) delete(transCtx *clusterTransformContext, dag 
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
-	if apierrors.IsNotFound(err) || model.IsObjectDeleting(comp) {
+	if apierrors.IsNotFound(err) {
 		return nil
 	}
 
@@ -866,18 +866,16 @@ func (h *clusterShardingHandler) delete(transCtx *clusterTransformContext, dag *
 
 func (h *clusterShardingHandler) deleteComp(transCtx *clusterTransformContext,
 	graphCli model.GraphClient, dag *graph.DAG, comp *appsv1.Component, scaleIn *bool) {
-	if !model.IsObjectDeleting(comp) {
-		transCtx.Logger.Info(fmt.Sprintf("deleting sharding component %s", comp.Name))
+	transCtx.Logger.Info(fmt.Sprintf("deleting sharding component %s", comp.Name))
 
-		vertex := graphCli.Do(dag, nil, comp, model.ActionDeletePtr(), nil)
-		if scaleIn != nil && *scaleIn {
-			compCopy := comp.DeepCopy()
-			if comp.Annotations == nil {
-				comp.Annotations = make(map[string]string)
-			}
-			comp.Annotations[constant.ComponentScaleInAnnotationKey] = "true"
-			graphCli.Do(dag, compCopy, comp, model.ActionUpdatePtr(), vertex)
+	vertex := graphCli.Do(dag, nil, comp, model.ActionDeletePtr(), nil)
+	if scaleIn != nil && *scaleIn && !model.IsObjectDeleting(comp) {
+		compCopy := comp.DeepCopy()
+		if comp.Annotations == nil {
+			comp.Annotations = make(map[string]string)
 		}
+		comp.Annotations[constant.ComponentScaleInAnnotationKey] = "true"
+		graphCli.Do(dag, compCopy, comp, model.ActionUpdatePtr(), vertex)
 	}
 }
 

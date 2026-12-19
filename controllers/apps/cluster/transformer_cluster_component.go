@@ -20,6 +20,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package cluster
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math/rand"
@@ -969,59 +970,66 @@ func shardUpdateComplete(comp *appsv1.Component) bool {
 	return available == nil || (available.ObservedGeneration == comp.Generation && available.Status == metav1.ConditionTrue)
 }
 
-// A shard can already have the desired spec while its workload is still rolling.
-// Only that shard may receive a newer target until its update completes.
-func serialUpdateCandidates(running map[string]*appsv1.Component, updateSet sets.Set[string]) sets.Set[string] {
-	creating, updating := sets.New[string](), sets.New[string]()
-	for key := range updateSet {
-		comp := running[key]
+// serialShardUpdates keeps metadata changes and selects at most one spec change.
+// Prefer a revised target for a shard still in transition, then other unfinished
+// shards, before starting a healthy shard. Break ties by name.
+func serialShardUpdates(running, desired map[string]*appsv1.Component, updateSet sets.Set[string]) map[string]*appsv1.Component {
+	updates := make(map[string]*appsv1.Component)
+	var transitioning, repair, pending *appsv1.Component
+	var unfinished int
+	var wait, unobserved bool
+	for _, name := range sets.List(updateSet) {
+		comp := running[name]
+		obj := copyAndMergeComponent(comp, desired[name])
+		complete := shardUpdateComplete(comp)
 		if !comp.DeletionTimestamp.IsZero() {
-			return nil
+			wait = true
 		}
-		if shardUpdateComplete(comp) {
+		if obj == nil || equality.Semantic.DeepEqual(comp.Spec, obj.Spec) {
+			// A matching spec can still be rolling. Wait for it to finish.
+			wait = wait || !complete
+			updates[name] = obj
 			continue
 		}
-		// Parallel provisioning can leave multiple shards waiting for a corrected
-		// template. Once a correction changes the spec, that shard takes priority.
-		if comp.Generation == 1 && (comp.Status.Phase == "" || comp.Status.Phase == appsv1.CreatingComponentPhase ||
-			comp.Status.Phase == appsv1.FailedComponentPhase) {
-			creating.Insert(key)
-		} else {
-			updating.Insert(key)
+		if complete {
+			pending = cmp.Or(pending, obj)
+			continue
+		}
+		unfinished++
+		if comp.Status.ObservedGeneration > 0 && comp.Status.ObservedGeneration != comp.Generation {
+			unobserved = true
+		}
+		switch comp.Status.Phase {
+		case appsv1.UpdatingComponentPhase, appsv1.StartingComponentPhase, appsv1.StoppingComponentPhase:
+			transitioning = cmp.Or(transitioning, obj)
+		default:
+			repair = cmp.Or(repair, obj)
 		}
 	}
-	switch {
-	case len(updating) > 1:
-		return nil
-	case len(updating) == 1:
-		return updating
-	case len(creating) > 0:
-		return creating
-	default:
-		return updateSet
+	// With multiple unfinished shards, wait for earlier writes to be observed
+	// before choosing a repair. New shards may never have been observed.
+	if wait || (unfinished > 1 && unobserved) {
+		return updates
 	}
+	if next := cmp.Or(transitioning, repair, pending); next != nil {
+		updates[next.Name] = next
+	}
+	return updates
 }
 
 func (h *clusterShardingHandler) updateComps(transCtx *clusterTransformContext, dag *graph.DAG, shardingName string,
 	runningComps, protoComps map[string]*appsv1.Component, updateSet, completedAdds sets.Set[string]) {
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	serial := h.serialUpdate(transCtx, shardingName)
-	names := updateSet.UnsortedList()
-	var candidates sets.Set[string]
+	var updates map[string]*appsv1.Component
 	if serial {
-		slices.Sort(names)
-		candidates = serialUpdateCandidates(runningComps, updateSet)
+		updates = serialShardUpdates(runningComps, protoComps, updateSet)
 	}
-	for _, name := range names {
-		running, proto := runningComps[name], protoComps[name]
-		obj := copyAndMergeComponent(running, proto)
-		// Defer only the spec update. The action result below must still be persisted.
-		if serial && obj != nil && !equality.Semantic.DeepEqual(running.Spec, obj.Spec) {
-			if candidates.Has(name) {
-				candidates = nil
-			} else {
-				obj = nil
-			}
+	for name := range updateSet {
+		running := runningComps[name]
+		obj := updates[name]
+		if !serial {
+			obj = copyAndMergeComponent(running, protoComps[name])
 		}
 		if completedAdds.Has(name) {
 			if obj == nil {

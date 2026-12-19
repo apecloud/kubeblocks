@@ -52,6 +52,35 @@ type TestResourceUnit struct {
 	expectStorageSize int64
 }
 
+func TestGetPodFailure(t *testing.T) {
+	g := NewWithT(t)
+	now := metav1.Now()
+	pod := &corev1.Pod{Status: corev1.PodStatus{
+		ContainerStatuses: []corev1.ContainerStatus{{State: corev1.ContainerState{
+			Waiting: &corev1.ContainerStateWaiting{Message: "restart"},
+		}}},
+		Conditions: []corev1.PodCondition{{Type: corev1.ContainersReady, LastTransitionTime: now}},
+	}}
+	failed, deadline, message := GetPodFailure(pod)
+	g.Expect(failed).To(BeTrue())
+	g.Expect(deadline).To(Equal(now.Add(PodContainerFailedTimeout)))
+	g.Expect(message).To(Equal("restart"))
+
+	// Init failures use PodInitialized, never the regular container deadline.
+	pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{State: corev1.ContainerState{
+		Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Message: "init failed"},
+	}}}
+	failed, deadline, message = GetPodFailure(pod)
+	g.Expect(failed).To(BeTrue())
+	g.Expect(deadline.IsZero()).To(BeTrue())
+	g.Expect(message).To(Equal("init failed"))
+	pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
+		Type: corev1.PodInitialized, LastTransitionTime: metav1.NewTime(now.Add(-time.Minute)),
+	})
+	_, deadline, _ = GetPodFailure(pod)
+	g.Expect(deadline).To(Equal(now.Add(-time.Minute + PodContainerFailedTimeout)))
+}
+
 func TestPodIsReady(t *testing.T) {
 	pod := testk8s.NewFakePod("foo", 1)
 	pod.Status.Conditions = []corev1.PodCondition{

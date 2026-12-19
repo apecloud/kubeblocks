@@ -2504,6 +2504,51 @@ var _ = Describe("cluster component transformer test", func() {
 				Expect(graphCli.FindAll(dag, &appsv1.Component{})).Should(BeEmpty())
 			}, Entry("with only the add marker changed", int32(1)), Entry("with a replica change", int32(2)))
 
+			DescribeTable("serial updates during shard add", func(phase appsv1.ComponentPhase, fail bool) {
+				transCtx.shardingDefs[shardingDefName].Spec.UpdateStrategy = ptr.To(appsv1.SerialStrategy)
+				shard, pod := mockShardCompWithPod(phase, map[string]string{
+					constant.KBAppClusterUIDKey: "test-uid",
+					shardingAddShardKey:         "pending",
+				})
+				shard.Generation, shard.Status.ObservedGeneration = 1, 1
+				spec := transCtx.shardingCompsWithTpl[sharding1aName][""][0]
+				spec.Replicas = shard.Spec.Replicas + 1
+				other := spec.DeepCopy()
+				other.Name = "aaa"
+				transCtx.shardingCompsWithTpl[sharding1aName][""] = []*appsv1.ClusterComponentSpec{other, spec}
+				existing := shard.DeepCopy()
+				existing.Name = component.FullName(transCtx.Cluster.Name, other.Name)
+				existing.Status.Phase = appsv1.RunningComponentPhase
+				delete(existing.Annotations, shardingAddShardKey)
+				cli := model.NewGraphClient(&appsutil.MockReader{Objects: []client.Object{existing, shard, pod}})
+				transCtx.Client = cli
+				if fail {
+					mockKBAgentWithError(shardingAddShardAction)
+					Expect(transformer.Transform(transCtx, dag)).To(MatchError(ContainSubstring("action call error")))
+					Expect(cli.FindAll(dag, &appsv1.Component{})).To(HaveLen(1))
+				} else {
+					mockKBAgent(shardingAddShardAction)
+					Expect(transformer.Transform(transCtx, dag)).To(Succeed())
+					Expect(actionDone).To(BeTrue())
+					deferred := cli.FindMatchedVertex(dag, shard).(*model.ObjectVertex).Obj.(*appsv1.Component)
+					Expect(deferred.Annotations).NotTo(HaveKey(shardingAddShardKey))
+					Expect(deferred.Spec.Replicas).To(Equal(shard.Spec.Replicas))
+				}
+				target := existing
+				if phase == appsv1.CreatingComponentPhase {
+					target = shard
+				}
+				updated := cli.FindMatchedVertex(dag, target).(*model.ObjectVertex).Obj.(*appsv1.Component)
+				Expect(updated.Spec.Replicas).To(Equal(spec.Replicas))
+				if target == shard {
+					Expect(updated.Annotations).To(HaveKeyWithValue(shardingAddShardKey, "pending"))
+				}
+			},
+				Entry("allows a correction on the creating shard", appsv1.CreatingComponentPhase, true),
+				Entry("keeps normal shard order when both are running", appsv1.RunningComponentPhase, true),
+				Entry("persists a successful add even when the spec update is deferred", appsv1.RunningComponentPhase, false),
+			)
+
 			It("error", func() {
 				shardComp, pod := mockShardCompWithPod(appsv1.RunningComponentPhase, map[string]string{
 					constant.KBAppClusterUIDKey: "test-uid",
@@ -2814,6 +2859,55 @@ var _ = Describe("cluster component transformer test", func() {
 					sharding1aName, runningComps, protoComps, toCreate, toDelete, toUpdate)
 				return blocked, err
 			}
+
+			It("keeps serial shard updates on the active shard across a target change", func() {
+				transCtx.shardingDefs[shardingDefName].Spec.UpdateStrategy = ptr.To(appsv1.SerialStrategy)
+				a, _ := buildShard("shard-a", "pod-a")
+				b, _ := buildShard("shard-b", "pod-b")
+				a.Generation, a.Status.ObservedGeneration = 1, 1
+				b.Generation, b.Status.ObservedGeneration = 2, 1
+				b.Spec.ServiceVersion = "2.0"
+				running := map[string]*appsv1.Component{a.Name: a, b.Name: b}
+				desired := map[string]*appsv1.Component{a.Name: a.DeepCopy(), b.Name: b.DeepCopy()}
+				desired[a.Name].Spec.ServiceVersion = "3.0"
+				plan := func() []client.Object {
+					cli := transCtx.Client.(model.GraphClient)
+					dag = newDAG(cli, transCtx.Cluster)
+					Expect((&clusterShardingHandler{}).updateShards(transCtx, dag, sharding1aName, running, desired)).To(Succeed())
+					return cli.FindAll(dag, &appsv1.Component{})
+				}
+
+				By("waiting for B to observe its current spec before starting A")
+				Expect(plan()).To(BeEmpty())
+				By("allowing a corrected target on B even when A sorts first")
+				b.Status.ObservedGeneration = b.Generation
+				b.Status.Phase = appsv1.FailedComponentPhase
+				desired[b.Name].Spec.ServiceVersion = "3.0"
+				updates := plan()
+				Expect(updates).To(HaveLen(1))
+				Expect(updates[0].GetName()).To(Equal(b.Name))
+				Expect(updates[0].(*appsv1.Component).Spec.ServiceVersion).To(Equal("3.0"))
+
+				By("keeping B first when A fails during the rollout")
+				a.Status.Phase = appsv1.FailedComponentPhase
+				b.Status.Phase = appsv1.UpdatingComponentPhase
+				updates = plan()
+				Expect(updates).To(HaveLen(1))
+				Expect(updates[0].GetName()).To(Equal(b.Name))
+
+				By("waiting when multiple earlier writes are still in progress")
+				a.Status.Phase = appsv1.RunningComponentPhase
+				b.Status.Phase = appsv1.FailedComponentPhase
+				a.Generation++
+				Expect(plan()).To(BeEmpty())
+				By("synchronizing metadata without starting a workload update")
+				desired[a.Name].Spec = a.Spec
+				desired[a.Name].Annotations[constant.KubeBlocksGenerationKey] = "4"
+				updates = plan()
+				Expect(updates).To(HaveLen(1))
+				Expect(updates[0].GetName()).To(Equal(a.Name))
+				Expect(updates[0].GetAnnotations()).To(HaveKeyWithValue(constant.KubeBlocksGenerationKey, "4"))
+			})
 
 			It("continues blocking adds into non-blocking remove preparation in one call", func() {
 				retained, retainedPods := buildShard("shard-0", "pod-0")

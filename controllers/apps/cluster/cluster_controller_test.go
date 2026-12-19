@@ -816,7 +816,7 @@ var _ = Describe("Cluster Controller", func() {
 			testShardingClusterComponent(defaultCompName, compDefObj.Name, createClusterObjWithSharding, defaultShardCount)
 		})
 
-		DescribeTable("shard update strategy", func(strategy appsv1.UpdateStrategy, repair bool) {
+		DescribeTable("shard update strategy", func(strategy appsv1.UpdateStrategy, repair bool, recovery appsv1.ComponentPhase) {
 			def := testapps.NewShardingDefinitionFactory("rolling-shards", compDefObj.Name).
 				WithRandomName().SetProvisionStrategy(appsv1.ParallelStrategy)
 			def.AddAnnotations(constant.CRDAPIVersionAnnotationKey, appsv1.GroupVersion.String())
@@ -911,13 +911,74 @@ var _ = Describe("Cluster Controller", func() {
 					Eventually(checkUpdated(i + 2)).Should(Succeed())
 				}
 			}
-			Eventually(testapps.CheckObj(&testCtx, clusterKey, func(g Gomega, cluster *appsv1.Cluster) {
+			upToDate := testapps.CheckObj(&testCtx, clusterKey, func(g Gomega, cluster *appsv1.Cluster) {
 				g.Expect(cluster.Status.Shardings[defaultCompName].UpToDate).To(BeTrue())
+			})
+			Eventually(upToDate).Should(Succeed())
+			if recovery == "" {
+				return
+			}
+
+			By("failing two shards after the restart has completed")
+			Eventually(func(g Gomega) {
+				shards = list(g)
+				for _, comp := range shards {
+					g.Expect(comp.Generation).To(BeNumerically(">", 1))
+					g.Expect(comp.Status.ObservedGeneration).To(Equal(comp.Generation))
+					g.Expect(comp.Status.Phase).To(Equal(appsv1.RunningComponentPhase))
+				}
+			}).Should(Succeed())
+			for _, comp := range shards[1:] {
+				setPhase(comp, appsv1.FailedComponentPhase, false)
+			}
+			Eventually(testapps.CheckObj(&testCtx, clusterKey, func(g Gomega, cluster *appsv1.Cluster) {
+				g.Expect(cluster.Status.Shardings[defaultCompName].Phase).To(Equal(appsv1.FailedComponentPhase))
 			})).Should(Succeed())
+
+			stop := recovery == appsv1.StoppedComponentPhase
+			Eventually(testapps.GetAndChangeObj(&testCtx, clusterKey, func(cluster *appsv1.Cluster) {
+				template := &cluster.Spec.Shardings[0].Template
+				if stop {
+					template.Stop = &stop
+				} else {
+					template.SchedulingPolicy = &appsv1.SchedulingPolicy{NodeSelector: map[string]string{"pool": "fixed"}}
+				}
+			})).Should(Succeed())
+
+			By("waiting for each failed shard to recover or stop before moving on")
+			order := []int{1, 2, 0}
+			checkRecovery := func(count int) func(Gomega) {
+				return func(g Gomega) {
+					shards = list(g)
+					for i, index := range order {
+						comp := shards[index]
+						updated := comp.Spec.Stop != nil && *comp.Spec.Stop
+						if !stop {
+							policy := comp.Spec.SchedulingPolicy
+							updated = policy != nil && policy.NodeSelector["pool"] == "fixed"
+						}
+						g.Expect(updated).To(Equal(i < count), comp.Name)
+					}
+				}
+			}
+			for i, index := range order {
+				Eventually(checkRecovery(i + 1)).Should(Succeed())
+				if i == 0 {
+					phase := appsv1.FailedComponentPhase
+					if stop {
+						phase = appsv1.StoppingComponentPhase
+					}
+					setPhase(shards[index], phase, false)
+					Consistently(checkRecovery(1), 300*time.Millisecond, 20*time.Millisecond).Should(Succeed())
+				}
+				setPhase(shards[index], recovery, !stop)
+			}
+			Eventually(upToDate).Should(Succeed())
 		},
-			Entry("defaults to Serial for a restart", appsv1.UpdateStrategy(""), false),
-			Entry("updates all shards with Parallel", appsv1.ParallelStrategy, false),
-			Entry("repairs unschedulable shards one at a time with Serial", appsv1.SerialStrategy, true),
+			Entry("defaults to Serial for a restart and stops failed shards", appsv1.UpdateStrategy(""), false, appsv1.StoppedComponentPhase),
+			Entry("repairs failed shards after a restart", appsv1.SerialStrategy, false, appsv1.RunningComponentPhase),
+			Entry("updates all shards with Parallel", appsv1.ParallelStrategy, false, appsv1.ComponentPhase("")),
+			Entry("repairs unschedulable shards one at a time with Serial", appsv1.SerialStrategy, true, appsv1.ComponentPhase("")),
 		)
 
 		It("create cluster with default topology", func() {

@@ -72,6 +72,10 @@ var _ = Describe("custom ops helpers", func() {
 		return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
 	}
 
+	newServiceAccount := func(name string) *corev1.ServiceAccount {
+		return &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+	}
+
 	envByName := func(envs []corev1.EnvVar) map[string]corev1.EnvVar {
 		result := map[string]corev1.EnvVar{}
 		for i := range envs {
@@ -428,12 +432,7 @@ var _ = Describe("custom ops helpers", func() {
 	It("builds workload pod specs with extracted volumes, envs, defaults, and image mappings", func() {
 		opsRequest := newOpsRequest()
 		targetPod := newTargetPod("target-0")
-		cli := newFakeClient(&corev1.ServiceAccount{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      constant.GenerateDefaultServiceAccountName("cmpd"),
-				Namespace: namespace,
-			},
-		})
+		cli := newFakeClient(newServiceAccount("kb-cluster-mysql"))
 		workloadAction := &WorkloadAction{
 			OpsRequest: opsRequest,
 			Cluster:    newCluster(),
@@ -444,6 +443,7 @@ var _ = Describe("custom ops helpers", func() {
 			},
 			Comp: newComponentSpec(),
 		}
+		workloadAction.Comp.ServiceAccountName = "component-sa"
 		actionCtx := ActionContext{
 			ReqCtx: reqCtx,
 			Client: cli,
@@ -468,7 +468,7 @@ var _ = Describe("custom ops helpers", func() {
 		Expect(err).ShouldNot(HaveOccurred())
 		Expect(podSpec.RestartPolicy).Should(Equal(corev1.RestartPolicyNever))
 		Expect(podSpec.NodeSelector).Should(HaveKeyWithValue(corev1.LabelHostname, "node-1"))
-		Expect(podSpec.ServiceAccountName).Should(Equal(constant.GenerateDefaultServiceAccountName("cmpd")))
+		Expect(podSpec.ServiceAccountName).Should(Equal("component-sa"))
 		Expect(podSpec.Containers[0].Image).Should(Equal("new"))
 		Expect(podSpec.Containers[0].Env).Should(ContainElement(corev1.EnvVar{Name: "SQL", Value: "select 1"}))
 		Expect(podSpec.Containers[0].VolumeMounts).Should(ContainElement(corev1.VolumeMount{Name: "data", MountPath: "/data"}))
@@ -687,7 +687,7 @@ var _ = Describe("custom ops helpers", func() {
 		)
 		actionCtx := ActionContext{
 			ReqCtx: reqCtx,
-			Client: newFakeClient(),
+			Client: newFakeClient(newServiceAccount("kb-cluster-mysql")),
 			Action: &opsv1alpha1.OpsAction{
 				Name: "pod-action",
 				Workload: &opsv1alpha1.OpsWorkloadAction{
@@ -713,6 +713,7 @@ var _ = Describe("custom ops helpers", func() {
 		}, pod)).Should(Succeed())
 		Expect(pod.Labels).Should(HaveKeyWithValue(constant.OpsRequestNameLabelKey, opsRequest.Name))
 		Expect(pod.Labels).Should(HaveKeyWithValue(KBOpsActionNameLabelKey, "pod-action"))
+		Expect(pod.Spec.ServiceAccountName).Should(Equal("kb-cluster-mysql"))
 		Expect(pod.Spec.RestartPolicy).Should(Equal(corev1.RestartPolicyNever))
 
 		duplicateTask, err := workloadAction.createPod(actionCtx, &pod.Spec, "", 0, 0)
@@ -732,7 +733,7 @@ var _ = Describe("custom ops helpers", func() {
 		)
 		actionCtx := ActionContext{
 			ReqCtx: reqCtx,
-			Client: newFakeClient(),
+			Client: newFakeClient(newServiceAccount("kb-cluster-mysql")),
 			Action: &opsv1alpha1.OpsAction{
 				Name: "job-action",
 				Workload: &opsv1alpha1.OpsWorkloadAction{
@@ -756,6 +757,7 @@ var _ = Describe("custom ops helpers", func() {
 			Name:      getNameFromObjectKey(status.ActionTasks[0].ObjectKey),
 		}, job)).Should(Succeed())
 		Expect(job.Spec.BackoffLimit).Should(Equal(ptr.To[int32](2)))
+		Expect(job.Spec.Template.Spec.ServiceAccountName).Should(Equal("kb-cluster-mysql"))
 
 		actionCtx.Action.Workload.Type = opsv1alpha1.OpsWorkloadType("Unknown")
 		_, err = workloadAction.createWorkload(actionCtx, &corev1.PodSpec{}, "", 0)
@@ -774,14 +776,11 @@ var _ = Describe("custom ops helpers", func() {
 			Shards:   2,
 			Template: *newComponentSpec(),
 		}}
-		labels := constant.GetClusterLabels(cluster)
-		labels[constant.KBAppShardingNameLabelKey] = "shard"
+		labels := map[string]string{constant.KBAppShardingNameLabelKey: "shard"}
 		targetPodA := newTargetPod("target-a")
-		targetPodA.Labels = labels
-		targetPodA.Labels[constant.KBAppComponentLabelKey] = "shard-0"
+		targetPodA.Labels = constant.GetCompLabels(cluster, "shard-0", labels)
 		targetPodB := newTargetPod("target-b")
-		targetPodB.Labels = labels
-		targetPodB.Labels[constant.KBAppComponentLabelKey] = "shard-1"
+		targetPodB.Labels = constant.GetCompLabels(cluster, "shard-1", labels)
 
 		opsRequest := newOpsRequest()
 		workloadAction := NewWorkloadAction(
@@ -805,7 +804,8 @@ var _ = Describe("custom ops helpers", func() {
 		)
 		actionCtx := ActionContext{
 			ReqCtx: reqCtx,
-			Client: newFakeClient(targetPodA, targetPodB),
+			Client: newFakeClient(targetPodA, targetPodB,
+				newServiceAccount("kb-cluster-shard-0"), newServiceAccount("kb-cluster-shard-1")),
 			Action: &opsv1alpha1.OpsAction{
 				Name: "workload-all",
 				Workload: &opsv1alpha1.OpsWorkloadAction{
@@ -823,12 +823,14 @@ var _ = Describe("custom ops helpers", func() {
 		Expect(status.ActionTasks).Should(HaveLen(2))
 		Expect(status.ActionTasks[0].TargetPodName).Should(Equal("target-a"))
 		Expect(status.ActionTasks[1].TargetPodName).Should(Equal("target-b"))
+		expectedSAs := []string{"kb-cluster-shard-0", "kb-cluster-shard-1"}
 		for i := range status.ActionTasks {
 			pod := &corev1.Pod{}
 			Expect(actionCtx.Client.Get(reqCtx.Ctx, client.ObjectKey{
 				Namespace: namespace,
 				Name:      getNameFromObjectKey(status.ActionTasks[i].ObjectKey),
 			}, pod)).Should(Succeed())
+			Expect(pod.Spec.ServiceAccountName).Should(Equal(expectedSAs[i]))
 			Expect(pod.Spec.NodeSelector).Should(HaveKeyWithValue(corev1.LabelHostname, "node-1"))
 			Expect(pod.Spec.Containers[0].Env).Should(ContainElement(corev1.EnvVar{Name: "SQL", Value: "select 1"}))
 			Expect(pod.Spec.Containers[0].VolumeMounts).Should(ContainElement(corev1.VolumeMount{Name: "data", MountPath: "/data"}))

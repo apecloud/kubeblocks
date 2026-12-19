@@ -917,11 +917,11 @@ func (h *clusterShardingHandler) update(transCtx *clusterTransformContext, dag *
 func (h *clusterShardingHandler) updateShards(transCtx *clusterTransformContext, dag *graph.DAG, name string,
 	runningComps, protoComps map[string]*appsv1.Component) error {
 	toCreate, toDelete, toUpdate := mapDiff(runningComps, protoComps)
-	blocked, err := h.handleShardAddNRemove(transCtx, dag, name, runningComps, protoComps, toCreate, toDelete, toUpdate)
+	blocked, originals, err := h.handleShardAddNRemove(transCtx, dag, name, runningComps, protoComps, toCreate, toDelete, toUpdate)
 
 	// TODO: update strategy
 	h.deleteComps(transCtx, dag, runningComps, toDelete.Difference(blocked))
-	h.updateComps(transCtx, dag, runningComps, protoComps, toUpdate.Difference(blocked))
+	h.updateComps(transCtx, dag, originals, runningComps, protoComps, toUpdate.Difference(blocked))
 	h.createComps(transCtx, dag, protoComps, toCreate.Difference(blocked))
 
 	return err
@@ -945,12 +945,21 @@ func (h *clusterShardingHandler) deleteComps(transCtx *clusterTransformContext, 
 }
 
 func (h *clusterShardingHandler) updateComps(transCtx *clusterTransformContext, dag *graph.DAG,
-	runningComps map[string]*appsv1.Component, protoComps map[string]*appsv1.Component, updateSet sets.Set[string]) {
+	originals, runningComps, protoComps map[string]*appsv1.Component, updateSet sets.Set[string]) {
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	for name := range updateSet {
-		running, proto := runningComps[name], protoComps[name]
-		if obj := copyAndMergeShardComponent(running, proto); obj != nil {
-			graphCli.Update(dag, running, obj)
+		original, running, proto := originals[name], runningComps[name], protoComps[name]
+		obj := copyAndMergeShardComponent(running, proto)
+		if original == nil {
+			original = running
+		} else if obj == nil && shardingActionStateChanged(original, running) {
+			// The merge compares against running after the action. If a blocking
+			// shardAdd only cleared its marker, the merge sees no other change
+			// and we still need to write the removal.
+			obj = running.DeepCopy()
+		}
+		if obj != nil {
+			graphCli.Update(dag, original, obj)
 		}
 	}
 }
@@ -1379,11 +1388,13 @@ func (h *clusterShardingHandler) updateActionStatus(transCtx *clusterTransformCo
 	transCtx.Cluster.Status.Shardings[shardingName] = shardingStatus
 }
 
-// handleShardAddNRemove owns action prerequisites and their persisted state.
-// The returned names block topology writes, not just failed deletions.
+// handleShardAddNRemove persists only action progress for shards whose topology
+// changes are blocked. Other shards carry that progress in their ordinary update.
 func (h *clusterShardingHandler) handleShardAddNRemove(transCtx *clusterTransformContext, dag *graph.DAG,
 	shardingName string, runningCompsMap, protoCompsMap map[string]*appsv1.Component,
-	toCreate, toDelete, toUpdate sets.Set[string]) (sets.Set[string], error) {
+	toCreate, toDelete, toUpdate sets.Set[string]) (sets.Set[string], map[string]*appsv1.Component, error) {
+	// Actions mutate annotations in place. Save the observed state before we
+	// know which shards will be blocked so both write paths can detect changes.
 	originals := make(map[string]*appsv1.Component)
 	for name, comp := range runningCompsMap {
 		if hasPendingNonBlockingAction(comp) || comp.Annotations[shardingAddShardKey] != "" || toDelete.Has(name) {
@@ -1404,9 +1415,8 @@ func (h *clusterShardingHandler) handleShardAddNRemove(transCtx *clusterTransfor
 
 	blocked, err := h.handleShardActions(transCtx, shardingName, runningCompsMap, toCreate, toDelete, toUpdate)
 
-	// Preserve completed adds when a subsequent remove failure keeps the shard alive.
-	// The same path persists non-blocking action progress for blocked Components.
-	// Unblocked Components use the ordinary update/delete path.
+	// For example, if a remove fails after a successful add, persist the
+	// cleared add marker so that retrying the remove does not repeat the add.
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	for name, original := range originals {
 		current := runningCompsMap[name]
@@ -1414,7 +1424,7 @@ func (h *clusterShardingHandler) handleShardAddNRemove(transCtx *clusterTransfor
 			graphCli.Update(dag, original, current.DeepCopy(), &model.ReplaceIfExistingOption{})
 		}
 	}
-	return blocked, err
+	return blocked, originals, err
 }
 
 func shardingActionStateChanged(original, current *appsv1.Component) bool {

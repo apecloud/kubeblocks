@@ -29,7 +29,7 @@ import (
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
-// clusterOwnershipTransformer adds finalizer to all none cluster objects
+// clusterOwnershipTransformer sets ownership of resources managed by the Cluster.
 type clusterOwnershipTransformer struct{}
 
 var _ graph.Transformer = &clusterOwnershipTransformer{}
@@ -43,7 +43,12 @@ func (f *clusterOwnershipTransformer) Transform(ctx graph.TransformContext, dag 
 
 	controllerutil.AddFinalizer(cluster, constant.DBClusterFinalizerName)
 	for _, object := range objects {
-		if err := intctrlutil.SetOwnership(cluster, object, model.GetScheme(), constant.DBClusterFinalizerName); err != nil {
+		finalizer := constant.DBClusterFinalizerName
+		if _, ok := object.(*appsv1.Component); ok {
+			// Components manage their own cleanup, including during foreground deletion.
+			finalizer = ""
+		}
+		if err := intctrlutil.SetOwnership(cluster, object, model.GetScheme(), finalizer); err != nil {
 			if _, ok := err.(*controllerutil.AlreadyOwnedError); ok {
 				continue
 			}

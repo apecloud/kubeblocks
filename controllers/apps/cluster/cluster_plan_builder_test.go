@@ -28,6 +28,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -132,6 +133,77 @@ func TestClusterReconcilePreservesConcurrentScaling(t *testing.T) {
 				g.Expect(cluster.Spec.ComponentSpecs[0].ServiceVersion).To(Equal("1.0"))
 				g.Expect(components.Items).To(HaveLen(1))
 				g.Expect(components.Items[0].Spec.Replicas).To(Equal(int32(3)))
+			}
+		})
+	}
+}
+
+func TestClusterComponentFinalizers(t *testing.T) {
+	ctx := context.Background()
+	scheme := model.GetScheme()
+	for _, tc := range []struct {
+		name     string
+		legacy   bool
+		deleting bool
+	}{
+		{name: "new component"},
+		{name: "upgraded component", legacy: true},
+		{name: "foreground deletion during upgrade", legacy: true, deleting: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			def := testapps.NewComponentDefinitionFactory("mysql-v1").SetServiceVersion("1.0").GetObject()
+			def.Status.Phase = appsv1.AvailablePhase
+			cluster := testapps.NewClusterFactory("default", "db", "").AddComponent("mysql", def.Name).GetObject()
+			cluster.UID = "cluster-uid"
+			cluster.Generation = 1
+			cluster.Finalizers = []string{constant.DBClusterFinalizerName}
+			key := client.ObjectKey{Namespace: cluster.Namespace, Name: "db-mysql"}
+			builder := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(cluster, &appsv1.Component{})
+			if tc.legacy {
+				// KubeBlocks 1.0 and 1.1 added the Cluster finalizer to every Component.
+				comp := testapps.NewComponentFactory(key.Namespace, key.Name, def.Name).GetObject()
+				comp.Labels = constant.GetCompLabels(cluster.Name, "mysql")
+				g.Expect(intctrlutil.SetOwnership(cluster, comp, scheme, constant.DBClusterFinalizerName)).To(Succeed())
+				if tc.deleting {
+					now := metav1.Now()
+					cluster.DeletionTimestamp = &now
+					cluster.Finalizers = append(cluster.Finalizers, metav1.FinalizerDeleteDependents)
+					comp.DeletionTimestamp = &now
+				} else {
+					comp.Finalizers = append(comp.Finalizers, constant.DBComponentFinalizerName, "example.com/other")
+					// An upgrade can interrupt a failed apply. Finalizer cleanup must not report it as successful.
+					cluster.Status.Conditions = []metav1.Condition{
+						newProvisioningStartedCondition(cluster.Name, cluster.Generation),
+						newFailedApplyResourcesCondition(apierrors.NewServiceUnavailable("unavailable")),
+					}
+				}
+				builder.WithObjects(comp)
+			}
+			cli := builder.WithObjects(cluster, def).Build()
+			r := &ClusterReconciler{Client: cli, Scheme: scheme, Recorder: record.NewFakeRecorder(10)}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}
+			_, err := r.Reconcile(ctx, req)
+			g.Expect(err).NotTo(HaveOccurred())
+			comp := &appsv1.Component{}
+			err = cli.Get(ctx, key, comp)
+			if tc.deleting {
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+				_, err = r.Reconcile(ctx, req)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(cli.Get(ctx, req.NamespacedName, cluster)).To(Succeed())
+				g.Expect(cluster.Finalizers).To(ConsistOf(metav1.FinalizerDeleteDependents))
+				return
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(metav1.IsControlledBy(comp, cluster)).To(BeTrue())
+			g.Expect(metav1.GetControllerOf(comp).BlockOwnerDeletion).To(HaveValue(BeTrue()))
+			g.Expect(comp.Finalizers).NotTo(ContainElement(constant.DBClusterFinalizerName))
+			if tc.legacy {
+				g.Expect(comp.Finalizers).To(ConsistOf(constant.DBComponentFinalizerName, "example.com/other"))
+				live := &appsv1.Cluster{}
+				g.Expect(cli.Get(ctx, req.NamespacedName, live)).To(Succeed())
+				g.Expect(live.Status.Conditions).To(Equal(cluster.Status.Conditions))
 			}
 		})
 	}

@@ -52,6 +52,9 @@ type clusterTransformContext struct {
 	Cluster     *appsv1.Cluster
 	OrigCluster *appsv1.Cluster
 
+	// A finalizer-only migration stops before applying the Cluster spec.
+	migratingComponentFinalizers bool
+
 	clusterDef    *appsv1.ClusterDefinition
 	shardingDefs  map[string]*appsv1.ShardingDefinition
 	componentDefs map[string]*appsv1.ComponentDefinition
@@ -177,9 +180,7 @@ func (c *clusterPlanBuilder) AddTransformer(transformer ...graph.Transformer) gr
 func (c *clusterPlanBuilder) Build() (graph.Plan, error) {
 	var err error
 	defer func() {
-		// set apply resource condition
-		// if cluster is being deleted, no need to set apply resource condition
-		if c.transCtx.Cluster.IsDeleting() {
+		if c.transCtx.Cluster.IsDeleting() || c.transCtx.migratingComponentFinalizers {
 			return
 		}
 		preCheckCondition := meta.FindStatusCondition(c.transCtx.Cluster.Status.Conditions, appsv1.ConditionTypeProvisioningStarted)
@@ -215,7 +216,7 @@ func (c *clusterPlanBuilder) Build() (graph.Plan, error) {
 
 func (p *clusterPlan) Execute() error {
 	err := p.dag.WalkReverseTopoOrder(p.walkFunc, nil)
-	if err != nil {
+	if err != nil && !p.transCtx.migratingComponentFinalizers {
 		if hErr := p.handlePlanExecutionError(err); hErr != nil {
 			return hErr
 		}

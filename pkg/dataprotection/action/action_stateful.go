@@ -48,6 +48,10 @@ type StatefulSetAction struct {
 	// ObjectMeta is the metadata of the volume snapshot.
 	ObjectMeta metav1.ObjectMeta
 	Replicas   *int32
+	// StopOnFailure allows a failed archive to release its PVC for failover.
+	StopOnFailure bool
+	// FailureDeadline is the timeout of the worker observed by Execute.
+	FailureDeadline time.Time
 
 	PodSpec *corev1.PodSpec
 
@@ -91,7 +95,12 @@ func (s *StatefulSetAction) Execute(ctx ActionContext) (actionStatus *dpv1alpha1
 			StartTimestamp: &metav1.Time{Time: time.Now()},
 		}, nil
 	}
+	s.FailureDeadline = s.workerFailureDeadline(ctx)
+	failed := !s.FailureDeadline.IsZero() && time.Now().After(s.FailureDeadline)
 	sts.Spec.Replicas = s.Replicas
+	if failed && s.StopOnFailure {
+		sts.Spec.Replicas = new(int32)
+	}
 	sts.Spec.Template.Spec = *s.PodSpec
 
 	// update the statefulSet
@@ -106,7 +115,7 @@ func (s *StatefulSetAction) Execute(ctx ActionContext) (actionStatus *dpv1alpha1
 	}
 	s.Backup.Status.Phase = dpv1alpha1.BackupPhaseRunning
 	actionStatus.ObjectRef, _ = ref.GetReference(ctx.Scheme, sts)
-	if s.stsIsFailed(ctx) {
+	if failed {
 		actionStatus.Phase = dpv1alpha1.ActionPhaseFailed
 		actionStatus.FailureReason = fmt.Sprintf("pod %s-0 is not running", sts.Name)
 	}
@@ -206,12 +215,12 @@ loop:
 	return interval + "s"
 }
 
-func (s *StatefulSetAction) stsIsFailed(ctx ActionContext) bool {
+func (s *StatefulSetAction) workerFailureDeadline(ctx ActionContext) time.Time {
 	pod := &corev1.Pod{}
 	if err := ctx.Client.Get(ctx.Ctx, client.ObjectKey{Name: s.ObjectMeta.Name + "-0",
 		Namespace: s.ObjectMeta.Namespace}, pod); err != nil {
-		return false
+		return time.Time{}
 	}
-	isFailed, isTimeout, _ := intctrlutil.IsPodFailedAndTimedOut(pod)
-	return isFailed && isTimeout
+	_, deadline, _ := intctrlutil.GetPodFailure(pod)
+	return deadline
 }

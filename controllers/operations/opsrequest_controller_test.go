@@ -1393,6 +1393,167 @@ func TestOpsRequestRunningDeletionStillWaitsForCompletion(t *testing.T) {
 	}
 }
 
+func TestReconfigureSubmissionTimeout(t *testing.T) {
+	parameter := func(name string, generation int64) *parametersv1alpha1.ComponentParameter {
+		return &parametersv1alpha1.ComponentParameter{
+			ObjectMeta: metav1.ObjectMeta{Name: "demo-" + name, Namespace: "default", Generation: generation},
+			Spec:       parametersv1alpha1.ComponentParameterSpec{ClusterName: "demo", ComponentName: name},
+			Status:     parametersv1alpha1.ComponentParameterStatus{Phase: parametersv1alpha1.CFinishedPhase, ObservedGeneration: 1},
+		}
+	}
+	start := func(t *testing.T, parameters ...*parametersv1alpha1.ComponentParameter) (*OpsRequestReconciler, *appsv1.Cluster, *opsv1alpha1.OpsRequest) {
+		t.Helper()
+		g := NewWithT(t)
+		cluster, ops := ownerTestObjects()
+		ops.Name = "reconfigure-demo"
+		ops.Spec.Type = opsv1alpha1.ReconfiguringType
+		ops.Labels[constant.OpsRequestTypeLabelKey] = string(ops.Spec.Type)
+		ops.Spec.TimeoutSeconds = ptr.To(int32(2))
+		ops.Status.Phase = opsv1alpha1.OpsPendingPhase
+		cluster.Spec.ComponentSpecs = nil
+		r := ownerTestReconciler(t)
+		g.Expect(parametersv1alpha1.AddToScheme(r.Scheme)).To(Succeed())
+		builder := fake.NewClientBuilder().WithScheme(r.Scheme).WithStatusSubresource(cluster, ops, &parametersv1alpha1.ComponentParameter{})
+		for _, cp := range parameters {
+			builder.WithObjects(cp)
+			name := cp.Spec.ComponentName
+			cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: name, ComponentDef: "database", Replicas: 1})
+			ops.Spec.Reconfigures = append(ops.Spec.Reconfigures, opsv1alpha1.Reconfigure{
+				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: name},
+				Parameters:   []opsv1alpha1.ParameterPair{{Key: "max_connections", Value: ptr.To("0")}},
+			})
+		}
+		r.Client = builder.WithObjects(cluster, ops).Build()
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+		g.Expect(ops.Status.StartTimestamp.IsZero()).To(BeFalse())
+		g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Annotations).To(HaveKey(constant.OpsRequestAnnotationKey))
+		return r, cluster, ops
+	}
+	checkAborted := func(t *testing.T, r *OpsRequestReconciler, cluster *appsv1.Cluster, ops *opsv1alpha1.OpsRequest) {
+		t.Helper()
+		g := NewWithT(t)
+		g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+		g.Expect(ops.Status.CompletionTimestamp.IsZero()).To(BeFalse())
+		condition := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeAborted)
+		g.Expect(condition).NotTo(BeNil())
+		g.Expect(condition.Message).To(ContainSubstring("timeoutSeconds"))
+		g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+	}
+	for _, ready := range []bool{false, true} {
+		t.Run(fmt.Sprintf("validation ready at deadline=%t", ready), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := NewWithT(t)
+				ctx := t.Context()
+				cp := parameter("db", 2)
+				r, cluster, ops := start(t, cp)
+				result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+				g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+				time.Sleep(2 * time.Second)
+				if ready {
+					g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+					cp.Status.ObservedGeneration = cp.Generation
+					g.Expect(r.Status().Update(ctx, cp)).To(Succeed())
+				}
+				reconcileOwnerTest(t, r, ops)
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+				g.Expect(cp.Spec.Desired).To(BeNil())
+				checkAborted(t, r, cluster, ops)
+			})
+		})
+	}
+
+	t.Run("a stale Creating event cannot abort a running request", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			cp := parameter("db", 1)
+			r, cluster, ops := start(t, cp)
+			creating := ops.DeepCopy()
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			time.Sleep(2 * time.Second)
+
+			base := r.Client.(client.WithWatch)
+			r.Client = interceptor.NewClient(base, interceptor.Funcs{
+				Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if request, ok := obj.(*opsv1alpha1.OpsRequest); ok && key == client.ObjectKeyFromObject(ops) {
+						creating.DeepCopyInto(request)
+						return nil
+					}
+					return cli.Get(ctx, key, obj, opts...)
+				},
+			})
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)})
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			g.Expect(cluster.Annotations).To(HaveKey(constant.OpsRequestAnnotationKey))
+			g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+		})
+	})
+
+	t.Run("retry rejected submission recovery without submitting the next component", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			db, other := parameter("db", 1), parameter("other", 1)
+			r, cluster, ops := start(t, db, other)
+			base := r.Client.(client.WithWatch)
+			r.Client = interceptor.NewClient(base, interceptor.Funcs{
+				Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					cp, ok := obj.(*parametersv1alpha1.ComponentParameter)
+					if !ok {
+						return cli.Patch(ctx, obj, patch, opts...)
+					}
+					g.Expect(cp.Name).To(Equal(db.Name), "submitted another component after timeout")
+					if cp.Spec.Desired == nil {
+						return apierrors.NewConflict(parametersv1alpha1.GroupVersion.WithResource("componentparameters").GroupResource(), cp.Name, errors.New("rollback conflict"))
+					}
+					// Parameters rejects the first write while the submission is still in flight.
+					g.Expect(cli.Patch(ctx, obj, patch, opts...)).To(Succeed())
+					g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+					g.Expect(db.Spec.Desired.Assignments["max_connections"]).To(HaveValue(Equal("0")))
+					db.Status.Phase = parametersv1alpha1.CMergeFailedPhase
+					db.Status.Validation = &parametersv1alpha1.ParameterValidationStatus{
+						ObservedGeneration: db.Generation,
+						Errors: []parametersv1alpha1.ParameterValidationError{{
+							Parameter: "max_connections",
+							Reason:    parametersv1alpha1.ParameterValidationReasonInvalidValue,
+							Message:   "invalid max_connections",
+						}},
+					}
+					g.Expect(cli.Status().Update(ctx, db)).To(Succeed())
+					time.Sleep(2 * time.Second)
+					return nil
+				},
+			})
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)})
+			g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			g.Expect(cluster.Annotations).To(HaveKey(constant.OpsRequestAnnotationKey))
+			r.Client = base
+			reconcileOwnerTest(t, r, ops)
+			checkAborted(t, r, cluster, ops)
+			for _, cp := range []*parametersv1alpha1.ComponentParameter{db, other} {
+				current := &parametersv1alpha1.ComponentParameter{}
+				g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cp), current)).To(Succeed())
+				g.Expect(current.Spec.Desired).To(BeNil(), "component %s", cp.Name)
+			}
+		})
+	})
+}
+
 func TestRestartRejectsStalePending(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := NewWithT(t)

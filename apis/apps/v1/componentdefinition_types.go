@@ -440,20 +440,17 @@ type ComponentDefinitionSpec struct {
 	// +optional
 	MinReadySeconds int32 `json:"minReadySeconds,omitempty"`
 
-	// Specifies the concurrency strategy for updating multiple instances of the Component.
-	// Available strategies:
+	// Specifies the update order and concurrency for instances when the Component defines roles.
 	//
-	// - `Serial`: Updates replicas one at a time, ensuring minimal downtime by waiting for each replica to become ready
-	//   before updating the next.
-	// - `Parallel`: Updates all replicas simultaneously, optimizing for speed but potentially reducing availability
-	//   during the update.
-	// - `BestEffortParallel`: Updates replicas concurrently with a limit on simultaneous updates to ensure a minimum
-	//   number of operational replicas for maintaining quorum.
-	//	 For example, in a 5-replica component, updating a maximum of 2 replicas simultaneously keeps
-	//	 at least 3 operational for quorum.
+	// | Strategy | Update behavior | When to use it |
+	// | --- | --- | --- |
+	// | `Serial` | Updates one instance at a time in ascending `updatePriority` order, waiting for each instance to become ready before updating the next. | Only one instance can restart at a time. |
+	// | `Parallel` | Allows all instances to update together. | Instances can restart independently. |
+	// | `BestEffortParallel` | Groups instances by quorum participation and `updatePriority` to help maintain availability. Instances with different priorities may update together. | Quorum members should update in batches. |
 	//
 	// This field is immutable and defaults to 'Serial'.
 	//
+	// +kubebuilder:validation:Enum={Serial,Parallel,BestEffortParallel}
 	// +kubebuilder:default=Serial
 	// +optional
 	UpdateStrategy *UpdateStrategy `json:"updateStrategy,omitempty"`
@@ -1463,15 +1460,10 @@ type ReplicaRole struct {
 	// +kubebuilder:validation:Pattern=`^.*[^\s]+.*$`
 	Name string `json:"name"`
 
-	// UpdatePriority determines the order in which pods with different roles are updated.
-	// Pods are sorted by this priority (higher numbers = higher priority) and updated accordingly.
-	// Roles with the highest priority will be updated last.
-	// The default priority is 0.
-	//
-	// For example:
-	// - Leader role may have priority 2 (updated last)
-	// - Follower role may have priority 1 (updated before leader)
-	// - Learner role may have priority 0 (updated first)
+	// UpdatePriority specifies the relative update order of instances with this role.
+	// Lower values come first. The update strategy determines whether instances
+	// with different priorities can update together.
+	// The default value is 0.
 	//
 	// This field is immutable once set.
 	//
@@ -1479,17 +1471,16 @@ type ReplicaRole struct {
 	// +optional
 	UpdatePriority int `json:"updatePriority"`
 
-	// ParticipatesInQuorum indicates if pods with this role are counted when determining quorum.
-	// This affects update strategies that need to maintain quorum for availability. Roles participate
-	// in quorum should have higher update priority than roles do not participate in quorum.
-	// The default value is false.
+	// ParticipatesInQuorum indicates whether instances with this role
+	// count toward the quorum required to maintain component availability.
 	//
-	// For example, in a 5-pod component where:
-	// - 2 learner pods (participatesInQuorum=false)
-	// - 2 follower pods (participatesInQuorum=true)
-	// - 1 leader pod (participatesInQuorum=true)
-	// The quorum size would be 3 (based on the 3 participating pods), allowing parallel updates
-	// of 2 learners and 1 follower while maintaining quorum.
+	// Quorum members can include voting members in consensus-based systems
+	// or primary and standby instances in replication-based systems.
+	//
+	// Roles that participate in quorum should have higher `updatePriority`
+	// values than roles that do not.
+	//
+	// The default value is false.
 	//
 	// This field is immutable once set.
 	//
@@ -1510,37 +1501,21 @@ type ReplicaRole struct {
 	IsExclusive bool `json:"isExclusive"`
 }
 
-// UpdateStrategy defines the update strategy for cluster components. This strategy determines how updates are applied
-// across the cluster.
-// The available strategies are `Serial`, `BestEffortParallel`, and `Parallel`.
+// UpdateStrategy defines the update order and concurrency for component instances or shards.
 //
 // +enum
-// +kubebuilder:validation:Enum={Serial,BestEffortParallel,Parallel}
 type UpdateStrategy string
 
 const (
-	// SerialStrategy indicates that updates are applied one at a time in a sequential manner.
-	// The operator waits for each replica to be updated and ready before proceeding to the next one.
-	// This ensures that only one replica is unavailable at a time during the update process.
+	// SerialStrategy updates one instance or shard at a time.
 	SerialStrategy UpdateStrategy = "Serial"
 
-	// ParallelStrategy indicates that updates are applied simultaneously to all Pods of a Component.
-	// The replicas are updated in parallel, with the operator updating all replicas concurrently.
-	// This strategy provides the fastest update time but may lead to a period of reduced availability or
-	// capacity during the update process.
+	// ParallelStrategy allows all instances or shards to update together.
 	ParallelStrategy UpdateStrategy = "Parallel"
 
-	// BestEffortParallelStrategy indicates that the replicas are updated in parallel, with the operator making
-	// a best-effort attempt to update as many replicas as possible concurrently
-	// while maintaining the component's availability.
-	// Unlike the `Parallel` strategy, the `BestEffortParallel` strategy aims to ensure that a minimum number
-	// of replicas remain available during the update process to maintain the component's quorum and functionality.
-	//
-	// For example, consider a component with 5 replicas. To maintain the component's availability and quorum,
-	// the operator may allow a maximum of 2 replicas to be simultaneously updated. This ensures that at least
-	// 3 replicas (a quorum) remain available and functional during the update process.
-	//
-	// The `BestEffortParallel` strategy strikes a balance between update speed and component availability.
+	// BestEffortParallelStrategy groups instances by quorum participation and `updatePriority`
+	// to help maintain availability.
+	// Instances with different priorities may update together.
 	BestEffortParallelStrategy UpdateStrategy = "BestEffortParallel"
 )
 

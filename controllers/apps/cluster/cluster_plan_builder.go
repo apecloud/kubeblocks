@@ -349,10 +349,14 @@ func (c *clusterPlanBuilder) reconcileDeleteObject(ctx context.Context, node *mo
 			return err
 		}
 	}
-	if _, ok := node.Obj.(*appsv1.Cluster); ok || model.IsObjectDeleting(node.Obj) {
-		return nil
+
+	if !model.IsObjectDeleting(node.Obj) {
+		err := c.cli.Delete(ctx, node.Obj, client.PropagationPolicy(metav1.DeletePropagationBackground), clientOption(node))
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
 	}
-	return client.IgnoreNotFound(c.cli.Delete(ctx, node.Obj, client.PropagationPolicy(metav1.DeletePropagationBackground), clientOption(node)))
+	return nil
 }
 
 func (c *clusterPlanBuilder) reconcileStatusObject(ctx context.Context, node *model.ObjectVertex) error {

@@ -763,7 +763,7 @@ func (h *clusterComponentHandler) delete(transCtx *clusterTransformContext, dag 
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
-	if apierrors.IsNotFound(err) || !shouldPlanComponentDelete(transCtx.Cluster, comp) {
+	if apierrors.IsNotFound(err) {
 		return nil
 	}
 
@@ -772,13 +772,6 @@ func (h *clusterComponentHandler) delete(transCtx *clusterTransformContext, dag 
 	graphCli.Delete(dag, comp)
 
 	return nil
-}
-
-func shouldPlanComponentDelete(cluster *appsv1.Cluster, comp *appsv1.Component) bool {
-	// Foreground GC can start deletion first. We still need a DELETE vertex
-	// to release our finalizer while the Component finishes its own cleanup.
-	return !model.IsObjectDeleting(comp) ||
-		(metav1.IsControlledBy(comp, cluster) && slices.Contains(comp.Finalizers, constant.DBClusterFinalizerName))
 }
 
 func (h *clusterComponentHandler) update(transCtx *clusterTransformContext, dag *graph.DAG, name string) error {
@@ -873,18 +866,16 @@ func (h *clusterShardingHandler) delete(transCtx *clusterTransformContext, dag *
 
 func (h *clusterShardingHandler) deleteComp(transCtx *clusterTransformContext,
 	graphCli model.GraphClient, dag *graph.DAG, comp *appsv1.Component, scaleIn *bool) {
-	if shouldPlanComponentDelete(transCtx.Cluster, comp) {
-		transCtx.Logger.Info(fmt.Sprintf("deleting sharding component %s", comp.Name))
+	transCtx.Logger.Info(fmt.Sprintf("deleting sharding component %s", comp.Name))
 
-		vertex := graphCli.Do(dag, nil, comp, model.ActionDeletePtr(), nil)
-		if scaleIn != nil && *scaleIn && !model.IsObjectDeleting(comp) {
-			compCopy := comp.DeepCopy()
-			if comp.Annotations == nil {
-				comp.Annotations = make(map[string]string)
-			}
-			comp.Annotations[constant.ComponentScaleInAnnotationKey] = "true"
-			graphCli.Do(dag, compCopy, comp, model.ActionUpdatePtr(), vertex)
+	vertex := graphCli.Do(dag, nil, comp, model.ActionDeletePtr(), nil)
+	if scaleIn != nil && *scaleIn && !model.IsObjectDeleting(comp) {
+		compCopy := comp.DeepCopy()
+		if comp.Annotations == nil {
+			comp.Annotations = make(map[string]string)
 		}
+		comp.Annotations[constant.ComponentScaleInAnnotationKey] = "true"
+		graphCli.Do(dag, compCopy, comp, model.ActionUpdatePtr(), vertex)
 	}
 }
 

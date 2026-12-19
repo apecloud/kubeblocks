@@ -188,6 +188,8 @@ func TestClusterForegroundDeletion(t *testing.T) {
 			reconcile()
 			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(comp), comp)).To(Succeed())
 			g.Expect(comp.Finalizers).To(ConsistOf(constant.DBComponentFinalizerName))
+			// Reconcile again while the Component is still cleaning up.
+			reconcile()
 			g.Expect(cli.Get(ctx, req.NamespacedName, cluster)).To(Succeed())
 			g.Expect(cluster.Finalizers).To(ContainElement(constant.DBClusterFinalizerName))
 

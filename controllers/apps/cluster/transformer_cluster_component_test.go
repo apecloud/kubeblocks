@@ -2981,19 +2981,21 @@ var _ = Describe("cluster component transformer test", func() {
 					var deleted []string
 					Expect(dag.WalkReverseTopoOrder(func(v graph.Vertex) error {
 						n := v.(*model.ObjectVertex)
-						if comp, ok := n.Obj.(*appsv1.Component); ok && *n.Action == model.DELETE {
-							deleted = append(deleted, comp.Name)
+						if comp, ok := n.Obj.(*appsv1.Component); ok {
+							if comp.Name == first.Name && model.IsObjectDeleting(comp) {
+								Expect(*n.Action).Should(Equal(model.DELETE))
+							}
+							if *n.Action == model.DELETE {
+								deleted = append(deleted, comp.Name)
+							}
 						}
 						return nil
 					}, nil)).Should(Succeed())
-					if round < 2 {
-						Expect(deleted).Should(ConsistOf(first.Name))
-					} else {
-						Expect(deleted).Should(BeEmpty())
-					}
 					if round < 3 {
+						Expect(deleted).Should(ConsistOf(first.Name))
 						Expect(next.Annotations).ShouldNot(HaveKey(shardingAddActionTargetsKey))
 					} else {
+						Expect(deleted).Should(BeEmpty())
 						targets, found, err := getShardingActionTargets(next, shardingAddActionTargetsKey)
 						Expect(err).ShouldNot(HaveOccurred())
 						Expect(found).Should(BeTrue())

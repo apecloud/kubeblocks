@@ -52,9 +52,6 @@ type clusterTransformContext struct {
 	Cluster     *appsv1.Cluster
 	OrigCluster *appsv1.Cluster
 
-	// A finalizer-only migration stops before applying the Cluster spec.
-	migratingComponentFinalizers bool
-
 	clusterDef    *appsv1.ClusterDefinition
 	shardingDefs  map[string]*appsv1.ShardingDefinition
 	componentDefs map[string]*appsv1.ComponentDefinition
@@ -180,7 +177,9 @@ func (c *clusterPlanBuilder) AddTransformer(transformer ...graph.Transformer) gr
 func (c *clusterPlanBuilder) Build() (graph.Plan, error) {
 	var err error
 	defer func() {
-		if c.transCtx.Cluster.IsDeleting() || c.transCtx.migratingComponentFinalizers {
+		// set apply resource condition
+		// if cluster is being deleted, no need to set apply resource condition
+		if c.transCtx.Cluster.IsDeleting() {
 			return
 		}
 		preCheckCondition := meta.FindStatusCondition(c.transCtx.Cluster.Status.Conditions, appsv1.ConditionTypeProvisioningStarted)
@@ -216,7 +215,7 @@ func (c *clusterPlanBuilder) Build() (graph.Plan, error) {
 
 func (p *clusterPlan) Execute() error {
 	err := p.dag.WalkReverseTopoOrder(p.walkFunc, nil)
-	if err != nil && !p.transCtx.migratingComponentFinalizers {
+	if err != nil {
 		if hErr := p.handlePlanExecutionError(err); hErr != nil {
 			return hErr
 		}
@@ -350,24 +349,10 @@ func (c *clusterPlanBuilder) reconcileDeleteObject(ctx context.Context, node *mo
 			return err
 		}
 	}
-	backgroundDeleteObject := func() error {
-		deletePropagation := metav1.DeletePropagationBackground
-		deleteOptions := &client.DeleteOptions{
-			PropagationPolicy: &deletePropagation,
-		}
-		if err := c.cli.Delete(ctx, node.Obj, deleteOptions, clientOption(node)); err != nil {
-			return client.IgnoreNotFound(err)
-		}
+	if _, ok := node.Obj.(*appsv1.Cluster); ok || model.IsObjectDeleting(node.Obj) {
 		return nil
 	}
-	// delete secondary objects
-	if _, ok := node.Obj.(*appsv1.Cluster); !ok {
-		err := backgroundDeleteObject()
-		if err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
-	}
-	return nil
+	return client.IgnoreNotFound(c.cli.Delete(ctx, node.Obj, client.PropagationPolicy(metav1.DeletePropagationBackground), clientOption(node)))
 }
 
 func (c *clusterPlanBuilder) reconcileStatusObject(ctx context.Context, node *model.ObjectVertex) error {

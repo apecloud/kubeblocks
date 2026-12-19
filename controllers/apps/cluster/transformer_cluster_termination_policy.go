@@ -20,9 +20,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package cluster
 
 import (
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
@@ -37,6 +35,9 @@ var _ graph.Transformer = &clusterTerminationPolicyTransformer{}
 func (t *clusterTerminationPolicyTransformer) Transform(ctx graph.TransformContext, dag *graph.DAG) error {
 	transCtx, _ := ctx.(*clusterTransformContext)
 	cluster := transCtx.OrigCluster
+	if !cluster.IsDeleting() {
+		return nil
+	}
 
 	compList := &appsv1.ComponentList{}
 	ml := client.MatchingLabels{constant.AppInstanceLabelKey: cluster.Name}
@@ -44,30 +45,18 @@ func (t *clusterTerminationPolicyTransformer) Transform(ctx graph.TransformConte
 		return err
 	}
 
-	var hasUpdate, policyChanged bool
+	hasUpdate := false
 	graphCli, _ := transCtx.Client.(model.GraphClient)
-	for i := range compList.Items {
-		comp := &compList.Items[i]
-		// Remove the finalizer left by 1.0 and 1.1 even if GC has already started deletion.
-		legacy := metav1.IsControlledBy(comp, cluster) && controllerutil.ContainsFinalizer(comp, constant.DBClusterFinalizerName)
-		syncPolicy := cluster.IsDeleting() && cluster.Spec.TerminationPolicy != comp.Spec.TerminationPolicy
-		if !legacy && !syncPolicy {
-			continue
-		}
-		obj := comp.DeepCopy()
-		if legacy {
-			controllerutil.RemoveFinalizer(obj, constant.DBClusterFinalizerName)
-		}
-		if syncPolicy {
+	for i, comp := range compList.Items {
+		if cluster.Spec.TerminationPolicy != comp.Spec.TerminationPolicy {
+			hasUpdate = true
+			obj := compList.Items[i].DeepCopy()
 			obj.Spec.TerminationPolicy = cluster.Spec.TerminationPolicy
-			policyChanged = true
+			graphCli.Update(dag, &compList.Items[i], obj)
 		}
-		graphCli.Update(dag, comp, obj)
-		hasUpdate = true
 	}
 
 	if hasUpdate {
-		transCtx.migratingComponentFinalizers = !policyChanged
 		return graph.ErrPrematureStop
 	}
 	return nil

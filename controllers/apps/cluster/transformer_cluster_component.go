@@ -767,7 +767,9 @@ func (h *clusterComponentHandler) delete(transCtx *clusterTransformContext, dag 
 		return nil
 	}
 
-	transCtx.Logger.Info(fmt.Sprintf("deleting component %s", comp.Name))
+	if !model.IsObjectDeleting(comp) {
+		transCtx.Logger.Info(fmt.Sprintf("deleting component %s", comp.Name))
+	}
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	graphCli.Delete(dag, comp)
 
@@ -866,10 +868,13 @@ func (h *clusterShardingHandler) delete(transCtx *clusterTransformContext, dag *
 
 func (h *clusterShardingHandler) deleteComp(transCtx *clusterTransformContext,
 	graphCli model.GraphClient, dag *graph.DAG, comp *appsv1.Component, scaleIn *bool) {
-	transCtx.Logger.Info(fmt.Sprintf("deleting sharding component %s", comp.Name))
-
 	vertex := graphCli.Do(dag, nil, comp, model.ActionDeletePtr(), nil)
-	if scaleIn != nil && *scaleIn && !model.IsObjectDeleting(comp) {
+	if model.IsObjectDeleting(comp) {
+		return
+	}
+
+	transCtx.Logger.Info(fmt.Sprintf("deleting sharding component %s", comp.Name))
+	if ptr.Deref(scaleIn, false) {
 		compCopy := comp.DeepCopy()
 		if comp.Annotations == nil {
 			comp.Annotations = make(map[string]string)

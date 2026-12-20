@@ -868,6 +868,7 @@ func (h *clusterShardingHandler) delete(transCtx *clusterTransformContext, dag *
 
 func (h *clusterShardingHandler) deleteComp(transCtx *clusterTransformContext,
 	graphCli model.GraphClient, dag *graph.DAG, comp *appsv1.Component, scaleIn *bool) {
+	// Always add the DELETE vertex so the executor can remove the Cluster finalizer even if GC started deletion first.
 	vertex := graphCli.Do(dag, nil, comp, model.ActionDeletePtr(), nil)
 	if model.IsObjectDeleting(comp) {
 		return

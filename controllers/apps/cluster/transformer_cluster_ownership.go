@@ -29,7 +29,7 @@ import (
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
-// clusterOwnershipTransformer sets ownership on non-deleting child objects.
+// clusterOwnershipTransformer adds finalizer to all none cluster objects
 type clusterOwnershipTransformer struct{}
 
 var _ graph.Transformer = &clusterOwnershipTransformer{}

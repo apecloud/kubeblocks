@@ -816,14 +816,22 @@ func selectParameterOverrides(inputs *parametersv1alpha1.ParameterInputs, keys m
 
 func restoreParameterValues(ctx context.Context, cli client.Client, cp *parametersv1alpha1.ComponentParameter,
 	previous *opsv1alpha1.LastParameters, keys map[string]bool) error {
-	restored := parameters.MergeManagedParameterInputs(cp.Spec.Desired, nil, slices.Collect(maps.Keys(keys))...)
+	restored := cp.Spec.Desired.DeepCopy()
+	if restored == nil {
+		restored = &parametersv1alpha1.ParameterInputs{}
+	}
+	// The rollback keys are already normalized. Only normalize the stored names.
+	maps.DeleteFunc(restored.Assignments, func(key string, _ *string) bool {
+		return keys[parameterscore.GetValidFieldName(key)]
+	})
+	restored.Updates = slices.DeleteFunc(restored.Updates, func(update parametersv1alpha1.ParameterUpdate) bool {
+		return keys[parameterscore.GetValidFieldName(update.Key)]
+	})
+
 	saved := selectParameterOverrides(&parametersv1alpha1.ParameterInputs{
 		Assignments: previous.Assignments,
 		Updates:     previous.Updates,
 	}, keys)
-	if restored == nil {
-		restored = &parametersv1alpha1.ParameterInputs{}
-	}
 	if len(saved.Assignments) > 0 && restored.Assignments == nil {
 		restored.Assignments = make(map[string]*string)
 	}

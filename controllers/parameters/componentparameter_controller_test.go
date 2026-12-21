@@ -673,6 +673,21 @@ var _ = Describe("ComponentParameter Controller", func() {
 			mockReconfigureDone(its.Namespace, its.Name, configSpecName, previousHash)
 			advance(previous, opsv1alpha1.OpsSucceedPhase)
 
+			By("rolling back @@max_connections without removing max_connections")
+			prefixed := newRequest("invalid-prefixed-key", set(defaultCompName, "@@max_connections", "1"))
+			advance(prefixed, opsv1alpha1.OpsRunningPhase)
+			cp := &parametersv1alpha1.ComponentParameter{}
+			Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
+			Expect(cp.Spec.Desired.Assignments).To(And(
+				HaveKeyWithValue("max_connections", cfgutil.ToPointer("2000")),
+				HaveKeyWithValue("@@max_connections", cfgutil.ToPointer("1")),
+			))
+			rejected := advance(prefixed, opsv1alpha1.OpsFailedPhase)
+			Expect(rejected.Status.Components[defaultCompName].Reason).To(Equal("ParameterValidationFailed"))
+			Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
+			Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("2000")))
+			Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("@@max_connections"))
+
 			By("rejecting and restoring the ordinary component and every shard")
 			invalid := set(defaultCompName, "max_connections", "0")
 			invalid.Parameters = append(invalid.Parameters, opsv1alpha1.ParameterPair{
@@ -751,7 +766,6 @@ var _ = Describe("ComponentParameter Controller", func() {
 			blocked := newRequest("blocked-by-existing-error", set(defaultCompName, "general_log", "0"))
 			blockedResult := advance(blocked, opsv1alpha1.OpsAbortedPhase).Status.Components[defaultCompName]
 			Expect(blockedResult.Message).To(ContainSubstring("max_connectionz"))
-			cp := &parametersv1alpha1.ComponentParameter{}
 			Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
 			Expect(cp.Spec.Desired.Assignments).To(And(
 				HaveKeyWithValue("max_connectionz", cfgutil.ToPointer("1")),

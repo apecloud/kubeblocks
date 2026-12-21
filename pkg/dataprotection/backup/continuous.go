@@ -40,9 +40,23 @@ import (
 // ArchiveTarget describes an archive sharing its target's PVCs. A nil result
 // leaves target selection and failure handling to the regular backup path.
 type ArchiveTarget struct {
-	Current  *corev1.Pod
-	Stopping bool
-	Failed   bool
+	Current   *corev1.Pod
+	Stopping  bool
+	Failed    bool
+	sts       *appsv1.StatefulSet
+	preferred labels.Selector
+}
+
+// Prefers reports whether the selected Pod outranks the current fallback.
+func (a *ArchiveTarget) Prefers(pod *corev1.Pod) bool {
+	return a.Current != nil && a.preferred != nil && a.Current.Name != pod.Name && a.preferred.Matches(labels.Set(pod.Labels))
+}
+
+// Stop scales down the StatefulSet observed during target validation.
+func (a *ArchiveTarget) Stop(r *Request) error {
+	a.Stopping = true
+	a.Failed = archiveWorkerFailed(r.Backup, a.sts, "")
+	return stopBackupStatefulSet(r.Ctx, r.Client, a.sts)
 }
 
 // HasArchiveTargetPVC restricts target Pod notifications to continuous workers
@@ -131,26 +145,21 @@ func (r *Request) ReconcileArchiveTarget(target *dpv1alpha1.BackupTarget) (*Arch
 	if len(claims) == 0 {
 		return nil, nil
 	}
+	archive.sts = sts
 	if sts.Spec.Replicas != nil && *sts.Spec.Replicas == 0 {
 		archive.Stopping = exists || sts.Status.Replicas > 0
-	} else {
-		current, err := r.archiveTargetPod(worker, target.PodSelector, claims)
-		if err != nil {
-			return nil, err
-		}
-		// Keep a valid Ready template target while the worker is being created.
-		if current != nil && (exists || intctrlutil.IsPodReady(current)) {
-			archive.Current = current
-		} else {
-			archive.Stopping = true
-			if err := stopBackupStatefulSet(r.Ctx, r.Client, sts); err != nil {
-				return nil, err
-			}
-		}
+		archive.Failed = archive.Stopping && archiveWorkerFailed(r.Backup, sts, "")
+		return archive, nil
 	}
-	// A running sibling must not mask the last failure of a worker that
-	// cannot execute again until its old Pod has exited.
-	archive.Failed = archive.Stopping && archiveWorkerFailed(r.Backup, sts, "")
+	current, err := r.archiveTargetPod(worker, target.PodSelector, claims, archive)
+	if err != nil {
+		return nil, err
+	}
+	// Keep a valid Ready template target while the worker is being created.
+	if current == nil || (!exists && !intctrlutil.IsPodReady(current)) {
+		return archive, archive.Stop(r)
+	}
+	archive.Current = current
 	return archive, nil
 }
 
@@ -165,7 +174,7 @@ func targetClaims(pod *corev1.Pod, volumes *dpv1alpha1.TargetVolumeInfo) map[str
 	return claims
 }
 
-func (r *Request) archiveTargetPod(worker *corev1.Pod, selector *dpv1alpha1.PodSelector, claims map[string]string) (*corev1.Pod, error) {
+func (r *Request) archiveTargetPod(worker *corev1.Pod, selector *dpv1alpha1.PodSelector, claims map[string]string, archive *ArchiveTarget) (*corev1.Pod, error) {
 	container := intctrlutil.GetPodContainer(worker, BackupDataContainerName)
 	if container == nil {
 		return nil, fmt.Errorf("missing archive container %s", BackupDataContainerName)
@@ -199,10 +208,7 @@ func (r *Request) archiveTargetPod(worker *corev1.Pod, selector *dpv1alpha1.PodS
 	if err != nil || !fallback.Matches(labels.Set(pod.Labels)) {
 		return nil, err
 	}
-	// A fallback worker yields when a preferred instance becomes available.
-	pods, err := utils.GetPodListByLabelSelector(r.RequestCtx, r.Client, selector.LabelSelector)
-	if err != nil || utils.GetFirstIndexRunningPod(pods) != nil {
-		return nil, err
-	}
+	// GetTargetPods will select the best Ready candidate after repository validation.
+	archive.preferred = primary
 	return pod, nil
 }

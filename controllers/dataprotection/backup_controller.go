@@ -588,7 +588,7 @@ func noTargetPodsError(policy *dpv1alpha1.BackupPolicy) error {
 }
 
 func (r *BackupReconciler) prepareRequestTargetInfo(reqCtx intctrlutil.RequestCtx,
-	request *dpbackup.Request, target *dpv1alpha1.BackupTarget, archive *dpbackup.ArchiveTarget) error {
+	request *dpbackup.Request, target *dpv1alpha1.BackupTarget, archives map[string]*dpbackup.ArchiveTarget) error {
 	request.Target = target
 	backupType := dpv1alpha1.BackupType(request.GetBackupType())
 	pods, err := GetTargetPods(reqCtx, r.Client,
@@ -598,18 +598,17 @@ func (r *BackupReconciler) prepareRequestTargetInfo(reqCtx intctrlutil.RequestCt
 	}
 	request.TargetPods = pods
 	if len(pods) == 0 {
-		if archive != nil {
-			// Defer this error until the other targets have had a chance to run.
-			return nil
-		}
-		if backupType == dpv1alpha1.BackupTypeContinuous {
+		if backupType == dpv1alpha1.BackupTypeContinuous && archives[target.Name] == nil {
 			if err = dpbackup.StopStatefulSetsWhenFailed(reqCtx.Ctx, r.Client, request.Backup, target.Name); err != nil {
 				return err
 			}
 		}
-		return noTargetPodsError(request.BackupPolicy)
+		if len(archives) == 0 {
+			return noTargetPodsError(request.BackupPolicy)
+		}
+		// Let shared archives resume before reporting the missing target.
+		return nil
 	}
-
 	saName := target.ServiceAccountName
 	if saName == "" {
 		// TODO: update the mcMgr param
@@ -728,12 +727,15 @@ func (r *BackupReconciler) handleRunningPhase(
 		return r.updateStatusIfFailed(reqCtx, backup.DeepCopy(), backup, err)
 	}
 	targets := dputils.GetBackupTargets(request.BackupPolicy, request.BackupMethod)
-	archives := make([]*dpbackup.ArchiveTarget, len(targets))
+	archives := make(map[string]*dpbackup.ArchiveTarget)
 	if continuousBackup {
 		for i := range targets {
-			archives[i], err = request.ReconcileArchiveTarget(&targets[i])
+			archive, err := request.ReconcileArchiveTarget(&targets[i])
 			if err != nil {
 				return intctrlutil.RequeueWithError(err, reqCtx.Log, "checking continuous backup target")
+			}
+			if archive != nil {
+				archives[targets[i].Name] = archive
 			}
 		}
 	}
@@ -744,11 +746,12 @@ func (r *BackupReconciler) handleRunningPhase(
 		return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "sync continuous backup encryption config failed")
 	}
 	var (
-		nextFailureCheck  time.Time
-		missingTarget     bool
-		existFailedAction bool
-		waiting           bool
-		actionCtx         = action.ActionContext{
+		nextFailureCheck   time.Time
+		missingTarget      bool
+		skipRegularTargets bool
+		existFailedAction  bool
+		waiting            bool
+		actionCtx          = action.ActionContext{
 			Ctx:              reqCtx.Ctx,
 			Client:           r.Client,
 			Recorder:         r.Recorder,
@@ -757,8 +760,13 @@ func (r *BackupReconciler) handleRunningPhase(
 		}
 	)
 	for i := range targets {
-		archive := archives[i]
-		if err = r.prepareRequestTargetInfo(reqCtx, request, &targets[i], archive); err != nil {
+		archive := archives[targets[i].Name]
+		// Keep the original early return for unrelated targets, but always
+		// revisit archives that may have released their data claims.
+		if skipRegularTargets && archive == nil {
+			continue
+		}
+		if err = r.prepareRequestTargetInfo(reqCtx, request, &targets[i], archives); err != nil {
 			waiting, existFailedAction, err = r.syncJobActions(reqCtx.Ctx, request.Backup, err)
 			if err != nil {
 				return r.updateStatusIfFailed(reqCtx, backup, request.Backup, err)
@@ -767,6 +775,9 @@ func (r *BackupReconciler) handleRunningPhase(
 		}
 		if len(request.TargetPods) == 0 {
 			missingTarget = true
+			if archive == nil {
+				skipRegularTargets = true
+			}
 			continue
 		}
 		if archive != nil && archive.Stopping {
@@ -777,13 +788,23 @@ func (r *BackupReconciler) handleRunningPhase(
 		// Keep the current worker through readiness fluctuations. If its target
 		// is NotReady, a confirmed worker failure can yield to the Ready alternative.
 		stopOnFailure := false
-		if archive != nil && archive.Current != nil {
+		switchTarget := archive != nil && archive.Prefers(request.TargetPods[0])
+		if archive != nil && archive.Current != nil && !switchTarget {
 			stopOnFailure = archive.Current.Name != request.TargetPods[0].Name && !intctrlutil.IsPodReady(archive.Current)
 			request.TargetPods = []*corev1.Pod{archive.Current}
 		}
 		actions, err := request.BuildActions()
 		if err != nil {
 			return r.updateStatusIfFailed(reqCtx, backup, request.Backup, err)
+		}
+		// A healthy fallback can keep running until the replacement actions build.
+		if switchTarget {
+			if err = archive.Stop(request); err != nil {
+				return intctrlutil.RequeueWithError(err, reqCtx.Log, "stopping fallback archive")
+			}
+			existFailedAction = existFailedAction || archive.Failed
+			waiting = true
+			continue
 		}
 		// check all actions status, if any action failed, update backup status to failed
 		// if all actions completed, update backup status to completed, otherwise,

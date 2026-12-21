@@ -1801,14 +1801,17 @@ var _ = Describe("Backup Controller test", func() {
 				})).Should(Succeed())
 			})
 
-			makeTarget := func(name, node, role, claim string) *corev1.Pod {
+			makeTarget := func(name, node, role, claim string, ports ...corev1.ContainerPort) *corev1.Pod {
 				volume := corev1.Volume{Name: testdp.DataVolumeName, VolumeSource: corev1.VolumeSource{
 					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim},
 				}}
+				if claim == "" {
+					volume.VolumeSource = corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}
+				}
 				pod := testapps.NewPodFactory(testCtx.DefaultNamespace, name).
 					AddAppInstanceLabel(testdp.ClusterName).AddAppComponentLabel(testdp.ComponentName).
 					AddAppManagedByLabel().AddRoleLabel(role).AddNodeName(node).AddVolume(volume).
-					AddContainer(corev1.Container{Name: "db", Image: testapps.ApeCloudMySQLImage}).
+					AddContainer(corev1.Container{Name: "db", Image: testapps.ApeCloudMySQLImage, Ports: ports}).
 					Apply(func(p *corev1.Pod) { p.Spec.TerminationGracePeriodSeconds = pointer.Int64(0) }).
 					Create(&testCtx).GetObject()
 				Expect(testapps.ChangeObjStatus(&testCtx, pod, func() {
@@ -1925,14 +1928,7 @@ var _ = Describe("Backup Controller test", func() {
 				Consistently(failed, time.Second).Should(Succeed())
 			})
 
-			startTwoArchives := func(aFirst bool) (client.ObjectKey, *corev1.Pod, *corev1.Pod, *corev1.Pod, *corev1.Pod) {
-				a := makeTarget("a-0", "node-a", "a", clusterInfo.TargetPVC)
-				b := makeTarget("b-0", "node-b", "b", "data-"+testdp.ClusterName+"-"+testdp.ComponentName+"-1")
-				roles := []string{"a", "b"}
-				if !aFirst {
-					slices.Reverse(roles)
-				}
-				key := startArchive(archiveTargets(roles...))
+			createWorkers := func(key client.ObjectKey) (*corev1.Pod, *corev1.Pod) {
 				backup := &dpv1alpha1.Backup{}
 				Eventually(func() error { return k8sClient.Get(ctx, key, backup) }).Should(Succeed())
 				getWorker := func(role string) *corev1.Pod {
@@ -1941,7 +1937,19 @@ var _ = Describe("Backup Controller test", func() {
 					Eventually(func() error { return k8sClient.Get(ctx, stsKey, sts) }).Should(Succeed())
 					return createArchivePod(sts)
 				}
-				return key, a, b, getWorker("a"), getWorker("b")
+				return getWorker("a"), getWorker("b")
+			}
+
+			startTwoArchives := func(aFirst bool) (client.ObjectKey, *corev1.Pod, *corev1.Pod, *corev1.Pod, *corev1.Pod) {
+				a := makeTarget("a-0", "node-a", "a", clusterInfo.TargetPVC)
+				b := makeTarget("b-0", "node-b", "b", "data-"+testdp.ClusterName+"-"+testdp.ComponentName+"-1")
+				roles := []string{"a", "b"}
+				if !aFirst {
+					slices.Reverse(roles)
+				}
+				key := startArchive(archiveTargets(roles...))
+				workerA, workerB := createWorkers(key)
+				return key, a, b, workerA, workerB
 			}
 
 			checkWorker := func(stsKey client.ObjectKey, replicas int32, pod *corev1.Pod) func(Gomega) {
@@ -1951,6 +1959,103 @@ var _ = Describe("Backup Controller test", func() {
 					g.Expect(sts.Spec.Template.Spec.Volumes).To(ContainElement(pod.Spec.Volumes[0]))
 				})
 			}
+
+			DescribeTable("keeps the fallback until the preferred archive can be built", func(repoUnavailable bool) {
+				port := corev1.ContainerPort{Name: "sql", ContainerPort: 5432}
+				old := makeTarget("db-0", "node-a", "primary", clusterInfo.TargetPVC, port)
+				key := startArchive(func(bp *dpv1alpha1.BackupPolicy) {
+					target := bp.Spec.Target
+					target.ContainerPort = &dpv1alpha1.ContainerPort{ContainerName: "db", PortName: port.Name}
+					sel := target.PodSelector
+					sel.MatchLabels[constant.RoleLabelKey] = "standby"
+					sel.FallbackLabelSelector = sel.LabelSelector.DeepCopy()
+					sel.FallbackLabelSelector.MatchLabels[constant.RoleLabelKey] = "primary"
+				})
+				sts := &appsv1.StatefulSet{}
+				Eventually(func() error { return k8sClient.Get(ctx, key, sts) }).Should(Succeed())
+				worker := createArchivePod(sts)
+				setRepo := func(name string) {
+					Eventually(testapps.GetAndChangeObj(&testCtx, key, func(b *dpv1alpha1.Backup) {
+						b.Labels[dataProtectionBackupRepoKey] = name
+					})).Should(Succeed())
+				}
+				var next *corev1.Pod
+				failure := "containerPort of targetPod is not found"
+				if repoUnavailable {
+					failure = "missing-repo"
+					setRepo(failure)
+					// Establish the outage before making a preferred Pod available.
+					Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, b *dpv1alpha1.Backup) {
+						g.Expect(b.Status.FailureReason).To(ContainSubstring(failure))
+					})).Should(Succeed())
+					next = makeTarget("db-1", "node-b", "standby", "data-db-1", port)
+				} else {
+					next = makeTarget("db-1", "node-b", "standby", "data-db-1")
+				}
+				Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, b *dpv1alpha1.Backup) {
+					g.Expect(b.Status.Phase).To(Equal(dpv1alpha1.BackupPhaseFailed))
+					g.Expect(b.Status.FailureReason).To(ContainSubstring(failure))
+					g.Expect(b.Status.Actions[0].TargetPodName).To(Equal(old.Name))
+					g.Expect(b.Status.Actions[0].Phase).To(Equal(dpv1alpha1.ActionPhaseRunning))
+				})).Should(Succeed())
+				Consistently(checkWorker(key, 1, old), time.Second).Should(Succeed())
+
+				By("switching only after the replacement is usable")
+				if repoUnavailable {
+					setRepo(testdp.BackupRepoName)
+				} else {
+					Expect(k8sClient.Delete(ctx, next, client.GracePeriodSeconds(0))).To(Succeed())
+					next = makeTarget("db-1", "node-b", "standby", "data-db-1", port)
+				}
+				Eventually(checkWorker(key, 0, old)).Should(Succeed())
+				Expect(k8sClient.Delete(ctx, worker, client.GracePeriodSeconds(0))).To(Succeed())
+				Eventually(checkWorker(key, 1, next)).Should(Succeed())
+			},
+				Entry("missing named port", false),
+				Entry("repository unavailable", true),
+			)
+
+			DescribeTable("resumes a shared archive with a missing mixed target", func(first, all bool) {
+				roles := []string{"a", "b"}
+				if !first {
+					slices.Reverse(roles)
+				}
+				claim := ""
+				if all {
+					claim = clusterInfo.TargetPVC
+				}
+				a := makeTarget("a-0", "node-a", "a", claim)
+				b := makeTarget("b-0", "node-b", "b", "data-b-0")
+				key := startArchive(func(bp *dpv1alpha1.BackupPolicy) {
+					archiveTargets(roles...)(bp)
+					for i := range bp.Spec.BackupMethods[0].Targets {
+						target := &bp.Spec.BackupMethods[0].Targets[i]
+						if all && target.Name == "a" {
+							target.PodSelector.Strategy = dpv1alpha1.PodSelectionStrategyAll
+						}
+					}
+				})
+				_, worker := createWorkers(key)
+				stsKey := client.ObjectKey{Namespace: key.Namespace, Name: metav1.GetControllerOf(worker).Name}
+				Eventually(checkWorker(stsKey, 1, b)).Should(Succeed())
+				Expect(k8sClient.Delete(ctx, a, client.GracePeriodSeconds(0))).To(Succeed())
+				missing := testapps.CheckObj(&testCtx, key, func(g Gomega, backup *dpv1alpha1.Backup) {
+					g.Expect(backup.Status.Phase).To(Equal(dpv1alpha1.BackupPhaseFailed))
+					g.Expect(backup.Status.FailureReason).To(ContainSubstring("failed to get target pods"))
+				})
+				Eventually(missing).Should(Succeed())
+				Expect(k8sClient.Delete(ctx, b, client.GracePeriodSeconds(0))).To(Succeed())
+				Eventually(checkWorker(stsKey, 0, b)).Should(Succeed())
+				Expect(k8sClient.Delete(ctx, worker, client.GracePeriodSeconds(0))).To(Succeed())
+				next := makeTarget(b.Name, "node-c", "b", "data-b-0")
+				Eventually(checkWorker(stsKey, 1, next)).Should(Succeed())
+				Eventually(missing).Should(Succeed())
+			},
+				Entry("emptyDir first", true, false),
+				Entry("emptyDir last", false, false),
+				Entry("All first", true, true),
+				Entry("All last", false, true),
+			)
 
 			DescribeTable("preserves running actions on a stale backup retry", func(aFirst, invalidPort bool) {
 				key, a, _, _, _ := startTwoArchives(aFirst)

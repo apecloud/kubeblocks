@@ -1755,6 +1755,85 @@ var _ = Describe("Component Controller", func() {
 			testCompTLSConfig(defaultCompName, compDefObj.Name)
 		})
 
+		createPolicyDef := func(verbs ...string) string {
+			return testapps.NewComponentDefinitionFactory("rbac").WithRandomName().SetDefaultSpec().
+				SetPolicyRules([]rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: verbs}}).
+				Create(&testCtx).GetObject().Name
+		}
+
+		DescribeTable("replaces the policy RoleBinding when switching component definitions", func(saName string, verbs []string) {
+			oldDef := createPolicyDef("get")
+			if saName != "" {
+				testapps.CheckedCreateK8sResource(&testCtx, builder.NewServiceAccountBuilder(testCtx.DefaultNamespace, saName).GetObject())
+			}
+			testCompRBAC(defaultCompName, oldDef, saName, true)
+			if saName == "" {
+				saName = constant.GenerateDefaultServiceAccountNameNew(compObj.Name)
+			}
+			key := types.NamespacedName{Namespace: compKey.Namespace, Name: saName}
+			sa := &corev1.ServiceAccount{}
+			old := &rbacv1.RoleBinding{}
+			Expect(k8sClient.Get(ctx, key, sa)).To(Succeed())
+			Expect(k8sClient.Get(ctx, key, old)).To(Succeed())
+			Expect(old.RoleRef.Name).To(Equal(constant.GenerateDefaultRoleName(oldDef)))
+
+			newDef := createPolicyDef(verbs...)
+			Eventually(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+				comp.Spec.CompDef = newDef
+			})).Should(Succeed())
+
+			Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, rb *rbacv1.RoleBinding) {
+				g.Expect(rb.RoleRef).To(Equal(rbacv1.RoleRef{
+					APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: constant.GenerateDefaultRoleName(newDef),
+				}))
+				g.Expect(rb.UID).NotTo(Equal(old.UID))
+				g.Expect(rb.Subjects).To(Equal(old.Subjects))
+				g.Expect(metav1.IsControlledBy(rb, compObj)).To(BeTrue())
+			})).Should(Succeed())
+			Eventually(testapps.ComponentReconciled(&testCtx, compKey)).Should(BeTrue())
+			current := &corev1.ServiceAccount{}
+			Expect(k8sClient.Get(ctx, key, current)).To(Succeed())
+			Expect(current.UID).To(Equal(sa.UID))
+		},
+			Entry("with the default service account and unchanged rules", "", []string{"get"}),
+			Entry("with the default service account and changed rules", "", []string{"get", "list"}),
+			Entry("with a custom service account", "custom-sa", []string{"get", "list"}),
+		)
+
+		It("preserves a shared legacy RoleBinding when only its owner switches definitions with identical rules", func() {
+			oldDef := createPolicyDef("get")
+			createLegacyComponent := func(name string) {
+				testCompRBAC(name, oldDef, "", false)
+				// The pre-existing mock InstanceSet needs its real owner for deletion events.
+				Eventually(testapps.GetAndChangeObj(&testCtx, compKey, func(its *workloads.InstanceSet) {
+					its.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(compObj, kbappsv1.GroupVersion.WithKind("Component"))}
+				})).Should(Succeed())
+			}
+			createLegacyComponent("owner")
+			ownerKey := compKey
+			key := types.NamespacedName{Namespace: compKey.Namespace, Name: constant.GenerateDefaultServiceAccountName(oldDef)}
+			old := &rbacv1.RoleBinding{}
+			Expect(k8sClient.Get(ctx, key, old)).To(Succeed())
+			Expect(metav1.IsControlledBy(old, compObj)).To(BeTrue())
+			createLegacyComponent("peer")
+
+			newDef := createPolicyDef("get")
+			Eventually(testapps.GetAndChangeObj(&testCtx, ownerKey, func(comp *kbappsv1.Component) {
+				comp.Spec.CompDef = newDef
+			})).Should(Succeed())
+			Eventually(testapps.ComponentReconciled(&testCtx, ownerKey)).Should(BeTrue())
+			current := &rbacv1.RoleBinding{}
+			Expect(k8sClient.Get(ctx, key, current)).To(Succeed())
+			Expect(current.UID).To(Equal(old.UID))
+			Expect(current.RoleRef).To(Equal(old.RoleRef))
+
+			By("reconciling the peer that still uses the original definition")
+			Eventually(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+				comp.Spec.Replicas = 2
+			})).Should(Succeed())
+			Eventually(testapps.ComponentReconciled(&testCtx, compKey)).Should(BeTrue())
+		})
+
 		Context("rbac", func() {
 			It("creates component RBAC resources", func() {
 				testCompWithRBAC(defaultCompName, compDefObj.Name)

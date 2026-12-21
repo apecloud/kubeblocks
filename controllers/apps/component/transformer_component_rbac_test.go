@@ -41,6 +41,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/factory"
 	"github.com/apecloud/kubeblocks/pkg/controller/graph"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
+	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	"github.com/apecloud/kubeblocks/pkg/generics"
 	testapps "github.com/apecloud/kubeblocks/pkg/testutil/apps"
 )
@@ -273,6 +274,21 @@ var _ = Describe("object rbac transformer test.", func() {
 			rb := actualRoleBinding[0].(*rbacv1.RoleBinding)
 			Expect(reflect.DeepEqual(rb.Subjects, cmpdRoleBinding.Subjects)).To(BeTrue())
 			Expect(reflect.DeepEqual(rb.RoleRef, cmpdRoleBinding.RoleRef)).To(BeTrue())
+		})
+
+		It("leaves a conflicting RoleBinding owned by another Component intact", func() {
+			init(false, true)
+			other := compObj.DeepCopy()
+			other.Name = "another-component"
+			other.UID = uuid.NewUUID()
+			old := factory.BuildRoleBinding(synthesizedComp, serviceAccountName, &rbacv1.RoleRef{
+				APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "kb-previous",
+			}, serviceAccountName)
+			Expect(intctrlutil.SetOwnership(other, old, model.GetScheme(), "")).To(Succeed())
+			Expect(k8sClient.Create(ctx, old)).To(Succeed())
+
+			Expect(transformer.Transform(transCtx, dag)).To(MatchError(ContainSubstring("not owned by Component")))
+			Expect(graphCli.FindMatchedVertex(dag, old)).To(BeNil())
 		})
 
 		Context("rollback behavior", func() {

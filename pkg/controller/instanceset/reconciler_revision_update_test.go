@@ -29,6 +29,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	"github.com/apecloud/kubeblocks/pkg/controller/builder"
@@ -240,5 +241,28 @@ func TestRevisionUpdateInvalidatesMissingLegacyPod(t *testing.T) {
 	assertLegacyUpToDate(t, its, "demo-1", true)
 	if !missing.Ready || !missing.Available {
 		t.Fatalf("revision updater changed runtime observations: %#v", missing)
+	}
+}
+
+func TestRevisionUpdateWaitsForPresentConfigObservation(t *testing.T) {
+	its, tree, _ := newLegacyInstanceStatusFixture(t, []workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("A")}})
+	// The replacement is in the tree, but the last parent status still
+	// describes the terminating Pod. Only the status pass can publish Present.
+	status := its.FindInstanceStatus("demo-0")
+	status.CurrentState = workloads.InstanceCurrentStateTerminating
+	status.UpToDate = false
+	status.Configs = nil
+	its.Generation++
+	if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
+		t.Fatal(err)
+	}
+	if got := its.FindInstanceStatus("demo-0"); got.CurrentState != workloads.InstanceCurrentStateTerminating || len(got.Configs) != 0 {
+		t.Fatalf("replacement hashes exposed on terminating status: %+v", got)
+	}
+	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
+		t.Fatal(err)
+	}
+	if got := its.FindInstanceStatus("demo-0"); got.CurrentState != workloads.InstanceCurrentStatePresent || len(got.Configs) != 1 {
+		t.Fatalf("missing replacement observation: %+v", got)
 	}
 }

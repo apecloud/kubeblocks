@@ -38,6 +38,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/builder"
 	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
+	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
 )
 
 var _ = Describe("instance util test", func() {
@@ -92,12 +93,12 @@ var _ = Describe("instance util test", func() {
 				}}).
 				GetObject()
 			pod := builder.NewPodBuilder(namespace, name+"-0").GetObject()
-			Expect(configsToPod([]workloads.ConfigTemplate{{
+			Expect(instanceconfig.ToPod([]workloads.ConfigTemplate{{
 				Name:       "valkey-replication-config",
 				ConfigHash: ptr.To(""),
 			}}, pod)).Should(Succeed())
 
-			toUpdate, err := configsToUpdate(its.Spec.Configs, pod)
+			toUpdate, err := instanceconfig.ToUpdate(its.Spec.Configs, pod)
 			Expect(err).Should(BeNil())
 			Expect(toUpdate).Should(BeEmpty())
 		})
@@ -110,12 +111,12 @@ var _ = Describe("instance util test", func() {
 				}}).
 				GetObject()
 			pod := builder.NewPodBuilder(namespace, name+"-0").GetObject()
-			Expect(configsToPod([]workloads.ConfigTemplate{{
+			Expect(instanceconfig.ToPod([]workloads.ConfigTemplate{{
 				Name:       "valkey-replication-config",
 				ConfigHash: ptr.To(""),
 			}}, pod)).Should(Succeed())
 
-			toUpdate, err := configsToUpdate(its.Spec.Configs, pod)
+			toUpdate, err := instanceconfig.ToUpdate(its.Spec.Configs, pod)
 			Expect(err).Should(BeNil())
 			Expect(toUpdate).Should(HaveLen(1))
 			Expect(toUpdate[0].Name).Should(Equal("valkey-replication-config"))
@@ -127,7 +128,7 @@ var _ = Describe("instance util test", func() {
 				AddLabels("app", "valkey").
 				SetContainers(template.Spec.Containers).
 				GetObject()
-			Expect(configsToPod([]workloads.ConfigTemplate{{
+			Expect(instanceconfig.ToPod([]workloads.ConfigTemplate{{
 				Name:       "valkey-replication-config",
 				ConfigHash: ptr.To("old-hash"),
 			}}, basePod)).Should(Succeed())
@@ -138,7 +139,7 @@ var _ = Describe("instance util test", func() {
 			}{{
 				name: "config-hash annotation patch",
 				mutate: func(pod *corev1.Pod) {
-					Expect(configsToPod([]workloads.ConfigTemplate{{
+					Expect(instanceconfig.ToPod([]workloads.ConfigTemplate{{
 						Name:       "valkey-replication-config",
 						ConfigHash: ptr.To("new-hash"),
 					}}, pod)).Should(Succeed())

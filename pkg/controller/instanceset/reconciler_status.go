@@ -36,6 +36,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
+	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
 	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instancestatus"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
@@ -507,6 +508,7 @@ func setInstanceStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet
 				}
 				if previous := its.FindInstanceStatus(pod.Name); previous != nil {
 					observation.UpToDate = previous.UpToDate
+					observation.Configs = instanceconfig.WithErrors(template.Configs, observation.Configs, previous.Configs)
 				}
 				pending, observed := hasPendingPVCExpansion(its.Name, pod.Name, template.VolumeClaimTemplates, pvcsByName)
 				if observed {
@@ -569,13 +571,11 @@ func observePodRuntime(its *workloads.InstanceSet, pod *corev1.Pod, roles map[st
 			observation.Role = role.Name
 		}
 	}
-	configs, err := configsFromPod(pod)
+	configs, err := instanceconfig.FromPod(pod)
 	if err != nil && !isStopRequested(its) {
 		return observation, err
 	}
-	for _, config := range configs {
-		observation.Configs = append(observation.Configs, workloads.InstanceConfigStatus{Name: config.Name, ConfigHash: config.ConfigHash})
-	}
+	observation.Configs = configs
 	return observation, nil
 }
 

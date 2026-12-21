@@ -13967,12 +13967,41 @@ spec:
                       items:
                         properties:
                           configHash:
-                            description: Represents a checksum or hash of the config
-                              content.
+                            description: |-
+                              ConfigHash is the applied configuration version. It is absent while a dynamic
+                              reload has invalidated the previous version and has not confirmed a new one.
                             type: string
                           name:
                             description: The name of the config.
                             type: string
+                          reconfigure:
+                            description: |-
+                              Reconfigure reports an unsuccessful synchronous reload of the current target.
+                              It is cleared when the target changes or the configuration is applied.
+                            properties:
+                              configHash:
+                                description: ConfigHash identifies the configuration
+                                  content passed to the action.
+                                type: string
+                              message:
+                                description: Message gives a diagnostic without exposing
+                                  action arguments or output.
+                                type: string
+                              reason:
+                                description: Reason is a machine-readable cause of
+                                  the error.
+                                type: string
+                              result:
+                                description: Result distinguishes an explicit failure
+                                  from an unknown outcome.
+                                enum:
+                                - Failed
+                                - Unknown
+                                type: string
+                            required:
+                            - configHash
+                            - result
+                            type: object
                         required:
                         - name
                         type: object

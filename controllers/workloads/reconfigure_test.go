@@ -1,0 +1,332 @@
+/*
+Copyright (C) 2022-2026 ApeCloud Co., Ltd
+
+This file is part of KubeBlocks project
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+package workloads
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"testing"
+
+	"github.com/golang/mock/gomock"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	kbappsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
+	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
+	"github.com/apecloud/kubeblocks/pkg/constant"
+	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
+	"github.com/apecloud/kubeblocks/pkg/kbagent"
+	kbacli "github.com/apecloud/kubeblocks/pkg/kbagent/client"
+	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
+)
+
+func reloadAgentContainer() corev1.Container {
+	return corev1.Container{Name: kbagent.ContainerName, Image: "agent:v1",
+		Ports: []corev1.ContainerPort{{Name: kbagent.DefaultHTTPPortName, ContainerPort: 3501}}}
+}
+
+func TestReconfigureAppliedHash(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		for _, policy := range []kbappsv1.PodUpdatePolicyType{kbappsv1.PreferInPlacePodUpdatePolicyType, kbappsv1.ReCreatePodUpdatePolicyType} {
+			t.Run(fmt.Sprintf("InstanceAPI=%t/%s", child, policy), func(t *testing.T) {
+				checkReconfigureAppliedHash(t, child, policy)
+			})
+		}
+	}
+}
+
+func setReloadTarget(t *testing.T, cli client.Client, hash string) {
+	t.Helper()
+	mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+		set.Spec.Configs[0].ConfigHash = ptr.To(hash)
+		set.Spec.Configs[0].ReconfigureArgs = [][]string{{"time_zone", hash}, {"sql_mode", hash}}
+	})
+}
+
+func checkReconfigureAppliedHash(t *testing.T, child bool, policy kbappsv1.PodUpdatePolicyType) {
+	t.Helper()
+	cli, reconcile := newReloadFixture(t, child, 1, true)
+	mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+		set.Spec.PodUpdatePolicy = policy
+	})
+	mock := kbacli.NewMockClient(gomock.NewController(t))
+	kbacli.SetMockClient(mock, nil)
+	t.Cleanup(kbacli.UnsetMockClient)
+	var calls []string
+	var outcome error
+	mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+		pods := listSetStopPods(t, cli)
+		var hashes map[string]string
+		if err := json.Unmarshal([]byte(pods[0].Annotations[constant.CMInsConfigurationHashLabelKey]), &hashes); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(hashes, map[string]string{"other": "unchanged"}) {
+			t.Fatalf("stored hashes at invocation %v", hashes)
+		}
+		if len(req.Arguments) != 2 || len(req.Arguments[0]) != 2 {
+			t.Fatalf("unexpected arguments %v", req.Arguments)
+		}
+		calls = append(calls, req.Arguments[0][1])
+		return proto.ActionResponse{Error: proto.Error2Type(outcome), Message: "private output"}, nil
+	}).AnyTimes()
+
+	reconcile(4)
+	markSetStopPodsReady(t, cli)
+	reconcile(4)
+	if len(calls) != 0 {
+		t.Fatalf("startup reloads %v", calls)
+	}
+	outcome = proto.ErrFailed
+	setReloadTarget(t, cli, "B")
+	reconcile(6)
+	status := readSetStop(t, cli).FindInstanceStatus("demo-0")
+	if status == nil || !status.Ready || status.UpToDate || len(status.Configs) != 2 || status.Configs[0].ConfigHash != nil || status.Configs[0].Reconfigure == nil {
+		t.Fatalf("failure not published, calls=%v status=%+v", calls, status)
+	}
+	failure := status.Configs[0].Reconfigure
+	if failure.Result != workloads.ReconfigureFailed || failure.ConfigHash != "B" || failure.Reason != "ActionFailed" || failure.Message == "private output" || len(calls) < 2 {
+		t.Fatalf("unexpected failure %+v or retries %v", failure, calls)
+	}
+	outcome = proto.ErrTimedOut
+	reconcile(3)
+	failure = readSetStop(t, cli).FindInstanceStatus("demo-0").Configs[0].Reconfigure
+	if failure == nil || failure.Result != workloads.ReconfigureUnknown || failure.Reason != "ActionTimedOut" {
+		t.Fatalf("timeout %+v", failure)
+	}
+	setReloadTarget(t, cli, "A")
+	outcome = proto.ErrPreconditionFailed
+	reconcile(1)
+	status = readSetStop(t, cli).FindInstanceStatus("demo-0")
+	for _, config := range status.Configs {
+		if config.Name == "main" {
+			t.Fatalf("published stale result after target changed: %+v", config)
+		}
+	}
+	reconcile(3)
+	for _, config := range readSetStop(t, cli).FindInstanceStatus("demo-0").Configs {
+		if config.Name == "main" {
+			t.Fatalf("precondition wait published a result: %+v", config)
+		}
+	}
+	beforeSuccess := len(calls)
+	outcome = nil
+	reconcile(1)
+	if deleted := len(listSetStopPods(t, cli)) == 0; deleted != (policy == kbappsv1.ReCreatePodUpdatePolicyType) {
+		t.Fatalf("Pod deletion after reload = %t for policy %s", deleted, policy)
+	}
+	reconcile(3)
+	markSetStopPodsReady(t, cli)
+	reconcile(4)
+	status = readSetStop(t, cli).FindInstanceStatus("demo-0")
+	if !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "A" || status.Configs[0].Reconfigure != nil || len(calls) != beforeSuccess+1 || calls[beforeSuccess] != "A" {
+		t.Fatalf("returning to A did not converge, calls=%v status=%+v", calls, status)
+	}
+}
+
+func TestReloadTargetChangeBeforeParentObservesFailure(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lostFailureStatus=%t", lost), func(t *testing.T) {
+			checkTargetChangeBeforeParentObservation(t, lost)
+		})
+	}
+}
+
+func checkTargetChangeBeforeParentObservation(t *testing.T, lost bool) {
+	t.Helper()
+	cli, reconcile := newReloadFixture(t, true, 1, true)
+	reconcile(4)
+	markSetStopPodsReady(t, cli)
+	reconcile(4)
+
+	mock := kbacli.NewMockClient(gomock.NewController(t))
+	kbacli.SetMockClient(mock, nil)
+	t.Cleanup(kbacli.UnsetMockClient)
+	mock.EXPECT().Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{Error: proto.Error2Type(proto.ErrFailed)}, nil).Times(1)
+	setReloadTarget(t, cli, "B")
+	if _, err := reconcileSetStopParent(cli); err != nil {
+		t.Fatal(err)
+	}
+	// Let the Instance invalidate A and fail B without a parent status pass.
+	inst := listSetStopChildren(t, cli)[0]
+	child := &InstanceReconciler{Client: cli, Scheme: cli.Scheme(), Recorder: record.NewFakeRecorder(1000)}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&inst)}
+	if _, err := child.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	observed := listSetStopChildren(t, cli)[0].Status.Configs
+	if len(observed) != 1 || observed[0].Name != "other" {
+		t.Fatalf("child still advertises invalidated A: %+v", observed)
+	}
+	if lost {
+		faulty := &failStopStatusClient{Client: cli, remaining: 1}
+		child.Client = faulty
+		if _, err := child.Reconcile(context.Background(), req); err == nil || faulty.remaining != 0 {
+			t.Fatalf("expected injected failure saving the action result, got %v", err)
+		}
+	} else {
+		if _, err := child.Reconcile(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		observed = listSetStopChildren(t, cli)[0].Status.Configs
+		if len(observed) != 2 || observed[0].Reconfigure == nil || observed[0].Reconfigure.Result != workloads.ReconfigureFailed {
+			t.Fatalf("child did not observe failed B: %+v", observed)
+		}
+	}
+
+	setReloadTarget(t, cli, "A")
+	if _, err := reconcileSetStopParent(cli); err != nil {
+		t.Fatal(err)
+	}
+	set := readSetStop(t, cli)
+	status := set.FindInstanceStatus(inst.Name)
+	if set.Status.ObservedGeneration != set.Generation || status == nil || len(status.Configs) != 1 || status.Configs[0].Name != "other" {
+		t.Fatalf("new target must expose neither old A nor failed B: %+v", status)
+	}
+	mock.EXPECT().Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{}, nil).Times(1)
+	reconcile(5)
+	status = readSetStop(t, cli).FindInstanceStatus(inst.Name)
+	if !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "A" {
+		t.Fatalf("A did not converge after the new action: %+v", status)
+	}
+}
+
+func newReloadFixture(t *testing.T, child bool, replicas int32, agent bool) (client.Client, func(int)) {
+	t.Helper()
+	original := intctrlutil.SupportResizeSubResource
+	intctrlutil.SupportResizeSubResource = func() (bool, error) { return false, nil }
+	t.Cleanup(func() { intctrlutil.SupportResizeSubResource = original })
+	its := setStopFixture()
+	its.Spec.EnableInstanceAPI = ptr.To(child)
+	its.Spec.Replicas = ptr.To(replicas)
+	its.Spec.VolumeClaimTemplates = nil
+	if agent {
+		its.Spec.Template.Spec.Containers = append(its.Spec.Template.Spec.Containers, reloadAgentContainer())
+	}
+	its.Spec.Configs = []workloads.ConfigTemplate{
+		{Name: "main", ConfigHash: ptr.To("A"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reload"}}, TargetPodSelector: kbappsv1.AllReplicas}},
+		{Name: "other", ConfigHash: ptr.To("unchanged")},
+	}
+	cli := newSetStopClient(t, its)
+	reconcile := func(n int) {
+		t.Helper()
+		if child {
+			reconcileSetStop(t, cli, n)
+			return
+		}
+		for range n {
+			r := &InstanceSetReconciler{Client: cli, Scheme: cli.Scheme(), Recorder: record.NewFakeRecorder(1000)}
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(its)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	return cli, reconcile
+}
+
+func TestDirectReloadAllTargetsOnlyAdmittedPod(t *testing.T) {
+	cli, reconcile := newReloadFixture(t, false, 2, true)
+	reconcile(4)
+	markSetStopPodsReady(t, cli)
+	reconcile(4)
+	mock := kbacli.NewMockClient(gomock.NewController(t))
+	kbacli.SetMockClient(mock, nil)
+	t.Cleanup(kbacli.UnsetMockClient)
+	mock.EXPECT().Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{}, nil).Times(1)
+	ret := proto.ActionResponse{Error: proto.Error2Type(proto.ErrFailed)}
+	retries := 0
+	mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, proto.ActionRequest) (proto.ActionResponse, error) {
+		retries++
+		return ret, nil
+	}).AnyTimes()
+	mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+		set.Spec.Configs[0].ConfigHash = ptr.To("B")
+	})
+	reconcile(8)
+	var applied, failed int
+	for _, status := range readSetStop(t, cli).Status.InstanceStatus {
+		for _, config := range status.Configs {
+			if config.Name != "main" {
+				continue
+			}
+			if ptr.Deref(config.ConfigHash, "") == "B" && config.Reconfigure == nil {
+				applied++
+			}
+			if config.ConfigHash == nil && config.Reconfigure != nil && config.Reconfigure.Result == workloads.ReconfigureFailed {
+				failed++
+			}
+		}
+	}
+	if applied != 1 || failed != 1 {
+		t.Fatalf("applied %d, failed %d, want one each", applied, failed)
+	}
+	ret = proto.ActionResponse{}
+	retries = 0
+	reconcile(4)
+	if retries != 1 {
+		t.Fatalf("successful retry should only reload the remaining Pod once, got %d", retries)
+	}
+	for _, status := range readSetStop(t, cli).Status.InstanceStatus {
+		if !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "B" || status.Configs[0].Reconfigure != nil {
+			t.Fatalf("retry did not clear the error and publish B: %+v", status)
+		}
+	}
+}
+
+func TestReloadDoesNotBlockAgentUpgrade(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		t.Run(fmt.Sprintf("InstanceAPI=%t", child), func(t *testing.T) {
+			cli, reconcile := newReloadFixture(t, child, 1, false)
+			reconcile(4)
+			markSetStopPodsReady(t, cli)
+			reconcile(4)
+			mock := kbacli.NewMockClient(gomock.NewController(t))
+			kbacli.SetMockClient(mock, nil)
+			t.Cleanup(kbacli.UnsetMockClient)
+			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+				set.Spec.Configs[0].ConfigHash = ptr.To("B")
+			})
+			reconcile(5)
+			status := readSetStop(t, cli).FindInstanceStatus("demo-0")
+			if status == nil || status.UpToDate || len(status.Configs) != 1 || status.Configs[0].Name != "other" {
+				t.Fatalf("reload without an agent reported completion: %+v", status)
+			}
+			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+				set.Spec.Template.Spec.Containers = append(set.Spec.Template.Spec.Containers, reloadAgentContainer())
+			})
+			reconcile(6)
+			pods := listSetStopPods(t, cli)
+			if len(pods) != 1 || len(pods[0].Spec.Containers) != 2 {
+				t.Fatalf("Pod not replaced to install agent")
+			}
+			markSetStopPodsReady(t, cli)
+			reconcile(4)
+			status = readSetStop(t, cli).FindInstanceStatus("demo-0")
+			if status == nil || !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "B" {
+				t.Fatalf("replacement did not apply configuration: %+v", status)
+			}
+		})
+	}
+}

@@ -598,6 +598,7 @@ var _ = Describe("Instance Controller", func() {
 			defer kbacli.UnsetMockClient()
 
 			createInstObj(instName, func(f *testapps.MockInstanceFactory) {
+				f.AddContainer(reloadAgentContainer())
 				f.AddConfigs(
 					workloads.ConfigTemplate{
 						Name:       "log",

@@ -339,3 +339,26 @@ func TestTemplateConfigRevisionsPreserveUnaffectedITS2Status(t *testing.T) {
 		})
 	}
 }
+
+func TestRevisionUpdateWaitsForPresentConfigObservation(t *testing.T) {
+	its, tree, _ := newITS2InstanceStatusFixture(t, []workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("A")}})
+	// The replacement is in the tree, but the last parent status still
+	// describes the terminating Pod. Only the status pass can publish Present.
+	status := its.FindInstanceStatus("demo-0")
+	status.CurrentState = workloads.InstanceCurrentStateTerminating
+	status.UpToDate = false
+	status.Configs = nil
+	its.Generation++
+	if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
+		t.Fatal(err)
+	}
+	if got := its.FindInstanceStatus("demo-0"); got.CurrentState != workloads.InstanceCurrentStateTerminating || len(got.Configs) != 0 {
+		t.Fatalf("replacement hashes exposed on terminating status: %+v", got)
+	}
+	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
+		t.Fatal(err)
+	}
+	if got := its.FindInstanceStatus("demo-0"); got.CurrentState != workloads.InstanceCurrentStatePresent || len(got.Configs) != 1 {
+		t.Fatalf("missing replacement observation: %+v", got)
+	}
+}

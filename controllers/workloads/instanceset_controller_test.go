@@ -516,6 +516,7 @@ var _ = Describe("InstanceSet Controller", func() {
 			})
 
 			createITSObj(itsName, func(f *testapps.MockInstanceSetFactory) {
+				f.AddContainer(reloadAgentContainer())
 				f.SetInstanceUpdateStrategy(&workloads.InstanceUpdateStrategy{
 					Type: kbappsv1.RollingUpdateStrategyType,
 				}).AddConfigs([]workloads.ConfigTemplate{
@@ -613,6 +614,7 @@ var _ = Describe("InstanceSet Controller", func() {
 			})
 
 			createITSObj(itsName, func(f *testapps.MockInstanceSetFactory) {
+				f.AddContainer(reloadAgentContainer())
 				f.SetInstanceUpdateStrategy(&workloads.InstanceUpdateStrategy{
 					Type: kbappsv1.RollingUpdateStrategyType,
 				}).AddConfigs([]workloads.ConfigTemplate{
@@ -899,6 +901,7 @@ var _ = Describe("InstanceSet Controller", func() {
 			})
 
 			createITSObj(itsName, func(f *testapps.MockInstanceSetFactory) {
+				f.AddContainer(reloadAgentContainer())
 				f.SetInstanceUpdateStrategy(&workloads.InstanceUpdateStrategy{
 					Type: kbappsv1.RollingUpdateStrategyType,
 				}).AddConfigs([]workloads.ConfigTemplate{

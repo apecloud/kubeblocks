@@ -31,6 +31,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
+	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
 	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instancestatus"
 )
 
@@ -144,13 +145,19 @@ func (r *revisionUpdateReconciler) publishInstanceUpdateTargets(its *workloads.I
 		}
 		previousRevision := status.UpdateRevision
 		status.UpdateRevision = newRevision
-		if !status.UpToDate || status.EffectiveCurrentState() != workloads.InstanceCurrentStatePresent {
+		template, pod := desiredTemplates[status.PodName], podsByName[status.PodName]
+		if status.EffectiveCurrentState() != workloads.InstanceCurrentStatePresent ||
+			template == nil || pod == nil || isStopRequested(its) || isTerminating(pod) {
+			status.Configs = nil
+			status.UpToDate = false
 			continue
 		}
-
-		template, pod := desiredTemplates[status.PodName], podsByName[status.PodName]
-		if template == nil || pod == nil || isStopRequested(its) || isTerminating(pod) {
-			status.UpToDate = false
+		applied, err := instanceconfig.FromPod(pod)
+		if err != nil {
+			return err
+		}
+		status.Configs = instanceconfig.WithErrors(template.Configs, applied, status.Configs)
+		if !status.UpToDate {
 			continue
 		}
 		podApplied, err := isDesiredPodApplied(its, pod, template)

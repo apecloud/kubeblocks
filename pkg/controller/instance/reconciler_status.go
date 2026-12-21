@@ -34,6 +34,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
+	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
@@ -120,11 +121,11 @@ func (r *statusReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 	inst.Status.Available = available
 	inst.Status.Role = r.observedRoleOfPod(inst, pod)
 	inst.Status.VolumeExpansion = r.hasRunningVolumeExpansion(tree, inst)
-	configs, err := r.observedConfigsOfPod(pod)
+	configs, err := instanceconfig.FromPod(pod)
 	if err != nil {
 		return kubebuilderx.Continue, err
 	}
-	inst.Status.Configs = configs
+	inst.Status.Configs = instanceconfig.WithErrors(inst.Spec.Configs, configs, inst.Status.Configs)
 
 	if !stopped && inst.Spec.MinReadySeconds > 0 && !available {
 		if ready {
@@ -304,22 +305,4 @@ func (r *statusReconciler) persistentVolumeClaimsByName(tree *kubebuilderx.Objec
 		result[pvc.Name] = pvc
 	}
 	return result
-}
-
-func (r *statusReconciler) observedConfigsOfPod(pod *corev1.Pod) ([]workloads.InstanceConfigStatus, error) {
-	configs, err := configsFromPod(pod)
-	if err != nil {
-		return nil, err
-	}
-	if len(configs) == 0 {
-		return nil, nil
-	}
-	status := make([]workloads.InstanceConfigStatus, 0, len(configs))
-	for _, config := range configs {
-		status = append(status, workloads.InstanceConfigStatus{
-			Name:       config.Name,
-			ConfigHash: config.ConfigHash,
-		})
-	}
-	return status, nil
 }

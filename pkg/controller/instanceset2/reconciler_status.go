@@ -37,6 +37,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
 	"github.com/apecloud/kubeblocks/pkg/controller/revisionmap"
+	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
 	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instancestatus"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
@@ -451,7 +452,7 @@ func setInstanceStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet
 				Ready:           intctrlutil.IsInstanceReady(inst),
 				Available:       available,
 				Failed:          meta.IsStatusConditionTrue(inst.Status.Conditions, string(workloads.InstanceFailure)),
-				Configs:         inst.Status.Configs,
+				Configs:         currentConfigs(desiredInstances[inst.Name], inst),
 				VolumeExpansion: inst.Status.VolumeExpansion,
 			}
 			if inst.Status.Ready {
@@ -502,4 +503,16 @@ func observationNames(observations []instancestatus.Observation) []string {
 		names = append(names, observation.InstanceName)
 	}
 	return names
+}
+
+func currentConfigs(desired, inst *workloads.Instance) []workloads.InstanceConfigStatus {
+	if inst == nil || intctrlutil.IsInstanceTerminating(inst) ||
+		inst.Status.CurrentState != workloads.InstanceCurrentStatePresent || inst.Status.ObservedGeneration != inst.Generation {
+		return nil
+	}
+	var configs []workloads.ConfigTemplate
+	if desired != nil {
+		configs = desired.Spec.Configs
+	}
+	return instanceconfig.ForTarget(configs, inst.Status.Configs)
 }

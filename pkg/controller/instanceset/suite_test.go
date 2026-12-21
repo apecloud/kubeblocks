@@ -48,6 +48,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
+	"github.com/apecloud/kubeblocks/pkg/kbagent"
 	testutil "github.com/apecloud/kubeblocks/pkg/testutil/k8s"
 	"github.com/apecloud/kubeblocks/pkg/testutil/k8s/mocks"
 )
@@ -278,6 +279,7 @@ func newDirectConfigFixture(t *testing.T, layout string) (*workloads.InstanceSet
 	intctrlutil.SupportResizeSubResource = func() (bool, error) { return false, nil }
 	t.Cleanup(func() { intctrlutil.SupportResizeSubResource = originalResizeSupport })
 	its := legacyInstanceStatusSet(2)
+	addConfigAgent(its)
 	its.Spec.FlatInstanceOrdinal = layout == "compressed flat"
 	its.Spec.PodManagementPolicy = apps.ParallelPodManagement
 	its.Spec.PodUpdatePolicy = kbappsv1.PreferInPlacePodUpdatePolicyType
@@ -377,4 +379,10 @@ func mutateDirectTemplate(t *testing.T, its *workloads.InstanceSet, tree *kubebu
 	}
 	mutate(&templates[0])
 	setDirectCompressedTemplate(t, its, tree, templates[0])
+}
+
+func addConfigAgent(its *workloads.InstanceSet) {
+	its.Spec.Template.Spec.Containers = append(its.Spec.Template.Spec.Containers, corev1.Container{
+		Name: kbagent.ContainerName, Image: "agent:v1", Ports: []corev1.ContainerPort{{Name: kbagent.DefaultHTTPPortName, ContainerPort: 3501}},
+	})
 }

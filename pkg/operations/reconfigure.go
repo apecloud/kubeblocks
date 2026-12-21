@@ -182,25 +182,10 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 	if err != nil {
 		return "", "", err
 	}
-	names := slices.Sorted(maps.Keys(tracked))
 	if !canRollback {
 		// A cached Running request may already have a terminal status.
 		if err := checkReconfigureVersion(reqCtx.Ctx, cli, resource.OpsRequest); err != nil {
 			return "", "", err
-		}
-		if _, err := opsTimeRemaining(resource.OpsRequest); err != nil {
-			// Let OpsManager finish the timeout even if a component failed validation.
-			return opsv1alpha1.OpsRunningPhase, "", nil
-		}
-		// After dequeue, other targets may already be applying a later request.
-		var failures []string
-		for _, name := range names {
-			if result := resource.OpsRequest.Status.Components[name]; result.Reason == parameterValidationFailed {
-				failures = append(failures, fmt.Sprintf("%s: %s", name, result.Message))
-			}
-		}
-		if len(failures) > 0 {
-			return opsv1alpha1.OpsFailedPhase, strings.Join(failures, "; "), nil
 		}
 	}
 
@@ -215,7 +200,7 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 		}
 	}
 	waiting := false
-	for _, name := range names {
+	for _, name := range slices.Sorted(maps.Keys(tracked)) {
 		state := targetAborted
 		message := fmt.Sprintf("component %s is no longer targeted", name)
 		if target, found := targets[name]; found {

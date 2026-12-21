@@ -1500,80 +1500,50 @@ func TestReconfigureSubmission(t *testing.T) {
 			},
 		})
 	}
-	failTerminalPatch := func(base client.WithWatch, phase opsv1alpha1.OpsPhase) client.Client {
-		return interceptor.NewClient(base, interceptor.Funcs{
-			SubResourcePatch: func(ctx context.Context, cli client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-				if ops, ok := obj.(*opsv1alpha1.OpsRequest); ok && ops.Status.Phase == phase {
-					return apierrors.NewServiceUnavailable("failed to persist the terminal phase")
-				}
-				return cli.SubResource(subresource).Patch(ctx, obj, patch, opts...)
-			},
-		})
-	}
-	for _, tc := range []struct {
-		name      string
-		failPatch bool
-	}{
-		{name: "timeout after dequeue retries an interrupted Aborted write", failPatch: true},
-		{name: "timeout after dequeue survives a stale Running event"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				g := NewWithT(t)
-				ctx := t.Context()
-				db, peer := parameter("db", 1), parameter("peer", 1)
-				r, cluster, ops := start(t, db, peer)
-				base := r.Client.(client.WithWatch)
-				key := client.ObjectKeyFromObject(ops)
-				req := reconcile.Request{NamespacedName: key}
-				reconcileOwnerTest(t, r, ops)
-				// Advance both generations as the API server would on submission.
-				for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
-					g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
-					g.Expect(cp.Spec.Desired).NotTo(BeNil())
-					cp.Generation++
-					g.Expect(base.Update(ctx, cp)).To(Succeed())
-				}
-				rejectMaxConnections(t, base, db)
-				reconcileOwnerTest(t, r, ops)
-				g.Expect(base.Get(ctx, key, ops)).To(Succeed())
-				g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-				g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterValidationFailed"))
-				g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
-				g.Expect(db.Spec.Desired).To(BeNil())
-				g.Expect(peer.Status.ObservedGeneration).NotTo(Equal(peer.Generation))
 
-				time.Sleep(2 * time.Second)
-				if tc.failPatch {
-					r.Client = failTerminalPatch(base, opsv1alpha1.OpsAbortedPhase)
-					_, err := r.Reconcile(ctx, req)
-					g.Expect(apierrors.IsServiceUnavailable(err)).To(BeTrue(), "got %v", err)
-					r.Client = base
-					g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
-					g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
-					g.Expect(base.Get(ctx, key, ops)).To(Succeed())
-					g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-					// The peer finishes after the timeout, before the status retry.
-					peer.Status.ObservedGeneration = peer.Generation
-					g.Expect(base.Status().Update(ctx, peer)).To(Succeed())
-					reconcileOwnerTest(t, r, ops)
-				} else {
-					cached := ops.DeepCopy()
-					reconcileOwnerTest(t, r, ops)
-					checkAborted(t, r, cluster, ops)
-					aborted := ops.DeepCopy()
-					r.Client = withCachedRequest(base, cached)
-					time.Sleep(time.Second)
-					_, err := r.Reconcile(ctx, req)
-					g.Expect(err == nil || apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
-					r.Client = base
-					g.Expect(base.Get(ctx, key, ops)).To(Succeed())
-					g.Expect(ops.Status).To(Equal(aborted.Status))
-				}
-				checkAborted(t, r, cluster, ops)
-			})
+	t.Run("a stale Running event cannot overwrite a saved timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			db, peer := parameter("db", 1), parameter("peer", 1)
+			r, cluster, ops := start(t, db, peer)
+			base := r.Client.(client.WithWatch)
+			key := client.ObjectKeyFromObject(ops)
+			req := reconcile.Request{NamespacedName: key}
+			reconcileOwnerTest(t, r, ops)
+			// Advance both generations as the API server would on submission.
+			for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
+				g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+				g.Expect(cp.Spec.Desired).NotTo(BeNil())
+				cp.Generation++
+				g.Expect(base.Update(ctx, cp)).To(Succeed())
+			}
+			rejectMaxConnections(t, base, db)
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterValidationFailed"))
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+			g.Expect(db.Spec.Desired).To(BeNil())
+			g.Expect(peer.Status.ObservedGeneration).NotTo(Equal(peer.Generation))
+
+			time.Sleep(2 * time.Second)
+			cached := ops.DeepCopy()
+			reconcileOwnerTest(t, r, ops)
+			checkAborted(t, r, cluster, ops)
+			aborted := ops.DeepCopy()
+
+			// The peer finishes before the stale Running event is processed.
+			peer.Status.ObservedGeneration = peer.Generation
+			g.Expect(base.Status().Update(ctx, peer)).To(Succeed())
+			r.Client = withCachedRequest(base, cached)
+			time.Sleep(time.Second)
+			_, err := r.Reconcile(ctx, req)
+			g.Expect(err == nil || apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+			g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+			g.Expect(ops.Status).To(Equal(aborted.Status))
 		})
-	}
+	})
 
 	t.Run("a dequeued request cannot roll back a later submission", func(t *testing.T) {
 		g := NewWithT(t)
@@ -1594,7 +1564,14 @@ func TestReconfigureSubmission(t *testing.T) {
 		}
 
 		submitAndReject(first)
-		r.Client = failTerminalPatch(base, opsv1alpha1.OpsFailedPhase)
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, cli client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if ops, ok := obj.(*opsv1alpha1.OpsRequest); ok && ops.Status.Phase == opsv1alpha1.OpsFailedPhase {
+					return apierrors.NewServiceUnavailable("failed to persist the terminal phase")
+				}
+				return cli.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+			},
+		})
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(first)})
 		g.Expect(apierrors.IsServiceUnavailable(err)).To(BeTrue(), "got %v", err)
 		r.Client = base
@@ -1628,16 +1605,16 @@ func TestReconfigureSubmission(t *testing.T) {
 		g.Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", ptr.To("1")))
 		submitted := cp.Spec.Desired.DeepCopy()
 
-		// The first request must not wait for the second request's update on the peer.
+		// Retry the dequeued request while the second submission is still being applied.
 		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
 		g.Expect(peer.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", ptr.To("0")))
 		peer.Generation++
 		g.Expect(base.Update(ctx, peer)).To(Succeed())
 		reconcileOwnerTest(t, r, first)
-		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(first), first)).To(Succeed())
-		g.Expect(first.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
 		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
 		g.Expect(cp.Spec.Desired).To(Equal(submitted))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
+		g.Expect(peer.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", ptr.To("0")))
 
 		peer.Status.ObservedGeneration = peer.Generation
 		g.Expect(base.Status().Update(ctx, peer)).To(Succeed())

@@ -36,6 +36,7 @@ import (
 
 	kbappsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
+	appsutil "github.com/apecloud/kubeblocks/controllers/apps/util"
 	"github.com/apecloud/kubeblocks/pkg/common"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/builder"
@@ -216,13 +217,40 @@ func (t *componentRBACTransformer) handleRBACNewRule(transCtx *componentTransfor
 	return nil
 }
 
+func reconcileRoleBinding(transCtx *componentTransformContext, rb *rbacv1.RoleBinding, graphCli model.GraphClient, dag *graph.DAG) error {
+	if err := intctrlutil.SetOwnership(transCtx.Component, rb, model.GetScheme(), ""); err != nil {
+		return err
+	}
+	old := &rbacv1.RoleBinding{}
+	if err := graphCli.Get(transCtx.Context, client.ObjectKeyFromObject(rb), old); err != nil {
+		if errors.IsNotFound(err) {
+			graphCli.Create(dag, rb)
+			return nil
+		}
+		return err
+	}
+
+	if model.IsObjectDeleting(old) {
+		return intctrlutil.NewRequeueError(appsutil.RequeueDuration, fmt.Sprintf("waiting for RoleBinding %s to be deleted", rb.Name))
+	}
+	if old.RoleRef != rb.RoleRef {
+		// roleRef is immutable. Only replace a binding owned by this Component.
+		if !metav1.IsControlledBy(old, transCtx.Component) {
+			return fmt.Errorf("cannot replace RoleBinding %s: not owned by Component %s", rb.Name, transCtx.Component.Name)
+		}
+		preconditions := client.Preconditions{UID: &old.UID, ResourceVersion: &old.ResourceVersion}
+		graphCli.Delete(dag, old, model.WithClientOption(preconditions))
+		return intctrlutil.NewRequeueError(appsutil.RequeueDuration, fmt.Sprintf("replacing RoleBinding %s", rb.Name))
+	}
+
+	if !labelAndAnnotationEqual(old, rb) || !equality.Semantic.DeepEqual(old.Subjects, rb.Subjects) || metav1.GetControllerOf(old) == nil {
+		graphCli.Update(dag, old, rb)
+	}
+	return nil
+}
+
 func createOrUpdateRoleBindingNew(transCtx *componentTransformContext,
 	cmpd *kbappsv1.ComponentDefinition, serviceAccountName string, graphCli model.GraphClient, dag *graph.DAG) ([]*rbacv1.RoleBinding, error) {
-	cmpRoleBinding := func(old, new *rbacv1.RoleBinding) bool {
-		return labelAndAnnotationEqual(old, new) &&
-			equality.Semantic.DeepEqual(old.Subjects, new.Subjects) &&
-			equality.Semantic.DeepEqual(old.RoleRef, new.RoleRef)
-	}
 	res := make([]*rbacv1.RoleBinding, 0)
 
 	if len(cmpd.Spec.PolicyRules) != 0 {
@@ -232,14 +260,10 @@ func createOrUpdateRoleBindingNew(transCtx *componentTransformContext,
 			Kind:     "ClusterRole",
 			Name:     constant.GenerateDefaultRoleName(cmpd.Name),
 		}, serviceAccountName)
-		if err := intctrlutil.SetOwnership(transCtx.Component, cmpdRoleBinding, model.GetScheme(), ""); err != nil {
+		if err := reconcileRoleBinding(transCtx, cmpdRoleBinding, graphCli, dag); err != nil {
 			return nil, err
 		}
-		rb, err := createOrUpdate(transCtx, cmpdRoleBinding, graphCli, dag, cmpRoleBinding)
-		if err != nil {
-			return nil, err
-		}
-		res = append(res, rb)
+		res = append(res, cmpdRoleBinding)
 	}
 
 	if isLifecycleActionsEnabled(transCtx.CompDef) {
@@ -253,14 +277,10 @@ func createOrUpdateRoleBindingNew(transCtx *componentTransformContext,
 			},
 			serviceAccountName,
 		)
-		if err := intctrlutil.SetOwnership(transCtx.Component, clusterPodRoleBinding, model.GetScheme(), ""); err != nil {
+		if err := reconcileRoleBinding(transCtx, clusterPodRoleBinding, graphCli, dag); err != nil {
 			return nil, err
 		}
-		rb, err := createOrUpdate(transCtx, clusterPodRoleBinding, graphCli, dag, cmpRoleBinding)
-		if err != nil {
-			return nil, err
-		}
-		res = append(res, rb)
+		res = append(res, clusterPodRoleBinding)
 	}
 
 	return res, nil
@@ -368,11 +388,6 @@ func createOrUpdateRole(transCtx *componentTransformContext, graphCli model.Grap
 
 func createOrUpdateRoleBinding(transCtx *componentTransformContext,
 	cmpdRole *rbacv1.Role, serviceAccountName string, graphCli model.GraphClient, dag *graph.DAG) ([]*rbacv1.RoleBinding, error) {
-	cmpRoleBinding := func(old, new *rbacv1.RoleBinding) bool {
-		return labelAndAnnotationEqual(old, new) &&
-			equality.Semantic.DeepEqual(old.Subjects, new.Subjects) &&
-			equality.Semantic.DeepEqual(old.RoleRef, new.RoleRef)
-	}
 	res := make([]*rbacv1.RoleBinding, 0)
 
 	if cmpdRole != nil {
@@ -381,14 +396,10 @@ func createOrUpdateRoleBinding(transCtx *componentTransformContext,
 			Kind:     "Role",
 			Name:     cmpdRole.Name,
 		}, serviceAccountName)
-		if err := intctrlutil.SetOwnership(transCtx.Component, cmpdRoleBinding, model.GetScheme(), ""); err != nil {
+		if err := reconcileRoleBinding(transCtx, cmpdRoleBinding, graphCli, dag); err != nil {
 			return nil, err
 		}
-		rb, err := createOrUpdate(transCtx, cmpdRoleBinding, graphCli, dag, cmpRoleBinding)
-		if err != nil {
-			return nil, err
-		}
-		res = append(res, rb)
+		res = append(res, cmpdRoleBinding)
 	}
 
 	if isLifecycleActionsEnabled(transCtx.CompDef) {
@@ -402,14 +413,10 @@ func createOrUpdateRoleBinding(transCtx *componentTransformContext,
 			},
 			serviceAccountName,
 		)
-		if err := intctrlutil.SetOwnership(transCtx.Component, clusterPodRoleBinding, model.GetScheme(), ""); err != nil {
+		if err := reconcileRoleBinding(transCtx, clusterPodRoleBinding, graphCli, dag); err != nil {
 			return nil, err
 		}
-		rb, err := createOrUpdate(transCtx, clusterPodRoleBinding, graphCli, dag, cmpRoleBinding)
-		if err != nil {
-			return nil, err
-		}
-		res = append(res, rb)
+		res = append(res, clusterPodRoleBinding)
 	}
 
 	return res, nil
@@ -443,7 +450,9 @@ func buildRole(synthesizedComp *component.SynthesizedComponent, cmpd *kbappsv1.C
 	if len(rules) == 0 {
 		return nil
 	}
-	return builder.NewRoleBuilder(synthesizedComp.Namespace, constant.GenerateDefaultRoleName(cmpd.Name)).
+	// Legacy Components share a Role named after their ServiceAccount. When the
+	// rules are unchanged, keep both names until the workload migrates.
+	return builder.NewRoleBuilder(synthesizedComp.Namespace, synthesizedComp.PodSpec.ServiceAccountName).
 		AddLabelsInMap(synthesizedComp.StaticLabels).
 		AddLabelsInMap(constant.GetCompLabels(synthesizedComp.ClusterName, synthesizedComp.Name)).
 		AddAnnotationsInMap(synthesizedComp.StaticAnnotations).

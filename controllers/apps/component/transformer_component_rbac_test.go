@@ -28,6 +28,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
@@ -40,6 +41,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	"github.com/apecloud/kubeblocks/pkg/controller/graph"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
+	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	"github.com/apecloud/kubeblocks/pkg/generics"
 	testapps "github.com/apecloud/kubeblocks/pkg/testutil/apps"
 )
@@ -272,6 +274,32 @@ var _ = Describe("object rbac transformer test.", func() {
 			rb := actualRoleBinding[0].(*rbacv1.RoleBinding)
 			Expect(reflect.DeepEqual(rb.Subjects, cmpdRoleBinding.Subjects)).To(BeTrue())
 			Expect(reflect.DeepEqual(rb.RoleRef, cmpdRoleBinding.RoleRef)).To(BeTrue())
+		})
+
+		It("does not delete a RoleBinding that changed owners after planning", func() {
+			init(false, true)
+			compObj.UID = uuid.NewUUID()
+			old := buildRoleBinding(synthesizedComp, serviceAccountName, &rbacv1.RoleRef{
+				APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "kb-previous",
+			}, serviceAccountName)
+			Expect(intctrlutil.SetOwnership(compObj, old, model.GetScheme(), "")).To(Succeed())
+			Expect(k8sClient.Create(ctx, old)).To(Succeed())
+
+			Expect(intctrlutil.IsRequeueError(transformer.Transform(transCtx, dag))).To(BeTrue())
+			vertex := graphCli.FindMatchedVertex(dag, old).(*model.ObjectVertex)
+			Expect(*vertex.Action).To(Equal(model.DELETE))
+
+			By("transferring the binding before the delete executes")
+			old.OwnerReferences[0].UID = uuid.NewUUID()
+			old.OwnerReferences[0].Name = "another-component"
+			Expect(k8sClient.Update(ctx, old)).To(Succeed())
+			plan := &componentPlanBuilder{cli: k8sClient}
+			Expect(apierrors.IsConflict(plan.reconcileDeleteObject(ctx, vertex))).To(BeTrue())
+
+			By("reconciling again with the other owner")
+			dag = mockDAG(graphCli, compObj)
+			Expect(transformer.Transform(transCtx, dag)).To(MatchError(ContainSubstring("not owned by Component")))
+			Expect(graphCli.FindMatchedVertex(dag, old)).To(BeNil())
 		})
 
 		Context("rollback behavior", func() {

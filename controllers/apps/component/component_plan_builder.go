@@ -223,6 +223,9 @@ func (c *componentPlanBuilder) reconcileDeleteObject(ctx context.Context, vertex
 
 	if !model.IsObjectDeleting(vertex.Obj) {
 		var opts []client.DeleteOption
+		if opt, ok := vertex.ClientOpt.(client.DeleteOption); ok {
+			opts = append(opts, opt)
+		}
 		if len(vertex.PropagationPolicy) > 0 {
 			opts = append(opts, vertex.PropagationPolicy)
 		}

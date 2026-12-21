@@ -148,6 +148,37 @@ func (t *componentRBACTransformer) Transform(ctx graph.TransformContext, dag *gr
 	return nil
 }
 
+func reconcileRoleBinding(transCtx *componentTransformContext, rb *rbacv1.RoleBinding, graphCli model.GraphClient, dag *graph.DAG) error {
+	if err := intctrlutil.SetOwnership(transCtx.Component, rb, model.GetScheme(), ""); err != nil {
+		return err
+	}
+	old := &rbacv1.RoleBinding{}
+	if err := graphCli.Get(transCtx.Context, client.ObjectKeyFromObject(rb), old); err != nil {
+		if errors.IsNotFound(err) {
+			graphCli.Create(dag, rb, appsutil.InDataContext4G())
+			return nil
+		}
+		return err
+	}
+
+	if model.IsObjectDeleting(old) {
+		return intctrlutil.NewRequeueError(appsutil.RequeueDuration, fmt.Sprintf("waiting for RoleBinding %s to be deleted", rb.Name))
+	}
+	if old.RoleRef != rb.RoleRef {
+		// roleRef is immutable. Only replace a binding owned by this Component.
+		if !metav1.IsControlledBy(old, transCtx.Component) {
+			return fmt.Errorf("cannot replace RoleBinding %s: not owned by Component %s", rb.Name, transCtx.Component.Name)
+		}
+		graphCli.Delete(dag, old)
+		return intctrlutil.NewRequeueError(appsutil.RequeueDuration, fmt.Sprintf("replacing RoleBinding %s", rb.Name))
+	}
+
+	if !labelAndAnnotationEqual(old, rb) || !equality.Semantic.DeepEqual(old.Subjects, rb.Subjects) || metav1.GetControllerOf(old) == nil {
+		graphCli.Update(dag, old, rb, appsutil.InDataContext4G())
+	}
+	return nil
+}
+
 func computeServiceAccountRuleHash(transCtx *componentTransformContext) (string, error) {
 	hash := fnv.New32a()
 	data, err := json.Marshal(transCtx.SynthesizeComponent.PolicyRules)
@@ -233,6 +264,10 @@ func createOrUpdateRole(transCtx *componentTransformContext, graphCli model.Grap
 	if role == nil {
 		return nil, nil
 	}
+	if transCtx.Component.Spec.ServiceAccountName == "" {
+		// Keep the shared Role when unchanged rules let us retain the default ServiceAccount.
+		role.Name = transCtx.SynthesizeComponent.PodSpec.ServiceAccountName
+	}
 	if err := intctrlutil.SetOwnership(transCtx.Component, role, model.GetScheme(), ""); err != nil {
 		return nil, err
 	}
@@ -244,11 +279,6 @@ func createOrUpdateRole(transCtx *componentTransformContext, graphCli model.Grap
 
 func createOrUpdateRoleBinding(transCtx *componentTransformContext,
 	cmpdRole *rbacv1.Role, serviceAccountName string, graphCli model.GraphClient, dag *graph.DAG) ([]*rbacv1.RoleBinding, error) {
-	cmpRoleBinding := func(old, new *rbacv1.RoleBinding) bool {
-		return labelAndAnnotationEqual(old, new) &&
-			equality.Semantic.DeepEqual(old.Subjects, new.Subjects) &&
-			equality.Semantic.DeepEqual(old.RoleRef, new.RoleRef)
-	}
 	res := make([]*rbacv1.RoleBinding, 0)
 
 	if cmpdRole != nil {
@@ -257,14 +287,10 @@ func createOrUpdateRoleBinding(transCtx *componentTransformContext,
 			Kind:     "Role",
 			Name:     cmpdRole.Name,
 		}, serviceAccountName)
-		if err := intctrlutil.SetOwnership(transCtx.Component, cmpdRoleBinding, model.GetScheme(), ""); err != nil {
+		if err := reconcileRoleBinding(transCtx, cmpdRoleBinding, graphCli, dag); err != nil {
 			return nil, err
 		}
-		rb, err := createOrUpdate(transCtx, cmpdRoleBinding, graphCli, dag, cmpRoleBinding)
-		if err != nil {
-			return nil, err
-		}
-		res = append(res, rb)
+		res = append(res, cmpdRoleBinding)
 	}
 
 	if isLifecycleActionsEnabled(transCtx.CompDef) {
@@ -278,14 +304,10 @@ func createOrUpdateRoleBinding(transCtx *componentTransformContext,
 			},
 			serviceAccountName,
 		)
-		if err := intctrlutil.SetOwnership(transCtx.Component, clusterPodRoleBinding, model.GetScheme(), ""); err != nil {
+		if err := reconcileRoleBinding(transCtx, clusterPodRoleBinding, graphCli, dag); err != nil {
 			return nil, err
 		}
-		rb, err := createOrUpdate(transCtx, clusterPodRoleBinding, graphCli, dag, cmpRoleBinding)
-		if err != nil {
-			return nil, err
-		}
-		res = append(res, rb)
+		res = append(res, clusterPodRoleBinding)
 	}
 
 	return res, nil

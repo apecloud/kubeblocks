@@ -971,13 +971,12 @@ func shardUpdateComplete(comp *appsv1.Component) bool {
 }
 
 // serialShardUpdates keeps metadata changes and selects at most one spec change.
-// Prefer a revised target for a shard still in transition, then other unfinished
-// shards, before starting a healthy shard. Break ties by name.
+// Prioritize outstanding writes, then transitions, then other unfinished
+// shards before healthy ones. Break ties by name.
 func serialShardUpdates(running, desired map[string]*appsv1.Component, updateSet sets.Set[string]) map[string]*appsv1.Component {
 	updates := make(map[string]*appsv1.Component)
-	var transitioning, repair, pending *appsv1.Component
-	var unfinished int
-	var wait, unobserved bool
+	var unobserved, transitioning, repair, pending *appsv1.Component
+	var wait bool
 	for _, name := range sets.List(updateSet) {
 		comp := running[name]
 		obj := copyAndMergeComponent(comp, desired[name])
@@ -995,9 +994,12 @@ func serialShardUpdates(running, desired map[string]*appsv1.Component, updateSet
 			pending = cmp.Or(pending, obj)
 			continue
 		}
-		unfinished++
+		// A rejected spec may never reach the workload. Allow a new target on
+		// that same shard, but wait if more than one write is unobserved.
 		if comp.Status.ObservedGeneration > 0 && comp.Status.ObservedGeneration != comp.Generation {
-			unobserved = true
+			wait = wait || unobserved != nil
+			unobserved = obj
+			continue
 		}
 		switch comp.Status.Phase {
 		case appsv1.UpdatingComponentPhase, appsv1.StartingComponentPhase, appsv1.StoppingComponentPhase:
@@ -1006,12 +1008,10 @@ func serialShardUpdates(running, desired map[string]*appsv1.Component, updateSet
 			repair = cmp.Or(repair, obj)
 		}
 	}
-	// With multiple unfinished shards, wait for earlier writes to be observed
-	// before choosing a repair. New shards may never have been observed.
-	if wait || (unfinished > 1 && unobserved) {
+	if wait {
 		return updates
 	}
-	if next := cmp.Or(transitioning, repair, pending); next != nil {
+	if next := cmp.Or(unobserved, transitioning, repair, pending); next != nil {
 		updates[next.Name] = next
 	}
 	return updates

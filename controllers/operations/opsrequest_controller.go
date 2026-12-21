@@ -139,29 +139,38 @@ func (r *OpsRequestReconciler) fetchOpsRequest(reqCtx intctrlutil.RequestCtx, op
 
 // handleDeletion handles the delete event of the OpsRequest.
 func (r *OpsRequestReconciler) handleDeletion(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
-	cluster := opsRes.Cluster
+	ops, cluster := opsRes.OpsRequest, opsRes.Cluster
 	if cluster != nil {
-		if opsRes.OpsRequest.Status.Phase == opsv1alpha1.OpsRunningPhase && !cluster.IsDeleting() {
+		if ops.Status.Phase == opsv1alpha1.OpsRunningPhase && !cluster.IsDeleting() {
 			return nil, nil
 		}
-		if cluster.IsDeleting() && opsRes.OpsRequest.DeletionTimestamp.IsZero() {
+		if cluster.IsDeleting() && ops.DeletionTimestamp.IsZero() {
 			// Temporary pods created by the request may prevent the Cluster's PVCs from being deleted.
-			if err := r.Client.Delete(reqCtx.Ctx, opsRes.OpsRequest); err != nil {
+			if err := r.Client.Delete(reqCtx.Ctx, ops); err != nil {
 				return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
 			}
 			return intctrlutil.ResultToP(intctrlutil.Reconciled())
 		}
 	}
-	return intctrlutil.HandleCRDeletion(reqCtx, r, opsRes.OpsRequest, constant.OpsRequestFinalizerName, func() (*ctrl.Result, error) {
-		if opsRes.OpsRequest.Spec.Type == opsv1alpha1.CustomType {
-			if err := customops.DeleteManagerNamespacePods(reqCtx.Ctx, r.Client, opsRes.OpsRequest); err != nil {
+	return intctrlutil.HandleCRDeletion(reqCtx, r, ops, constant.OpsRequestFinalizerName, func() (*ctrl.Result, error) {
+		if ops.Spec.Type == opsv1alpha1.CustomType {
+			if err := customops.DeleteManagerNamespacePods(reqCtx.Ctx, r.Client, ops); err != nil {
 				return nil, err
 			}
 		}
-		if cluster != nil {
-			return nil, operations.DequeueOpsRequestInClusterAnnotation(reqCtx.Ctx, r.Client, opsRes)
+		if cluster == nil {
+			return nil, nil
 		}
-		return nil, nil
+		if !cluster.IsDeleting() && ops.Spec.Type == opsv1alpha1.ReconfiguringType && ops.Status.Phase == opsv1alpha1.OpsCreatingPhase {
+			waiting, err := operations.RecoverReconfigureSubmissions(reqCtx.Ctx, r.Client, opsRes)
+			if err != nil {
+				return nil, err
+			}
+			if waiting {
+				return intctrlutil.ResultToP(intctrlutil.RequeueAfter(time.Second, reqCtx.Log, "waiting for submitted parameter validation"))
+			}
+		}
+		return nil, operations.DequeueOpsRequestInClusterAnnotation(reqCtx.Ctx, r.Client, opsRes)
 	})
 }
 

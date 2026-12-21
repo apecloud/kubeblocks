@@ -40,6 +40,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	"github.com/apecloud/kubeblocks/pkg/controller/sharding"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
+	opsutil "github.com/apecloud/kubeblocks/pkg/operations/util"
 	"github.com/apecloud/kubeblocks/pkg/parameters"
 	parameterscore "github.com/apecloud/kubeblocks/pkg/parameters/core"
 )
@@ -282,6 +283,43 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 	return saveParameterResult(ctx, cli, ops, name, parametersSubmitted, "")
 }
 
+// RecoverReconfigureSubmissions restores rejected changes when deletion interrupts submission.
+// It reports whether a confirmed change still needs validation.
+func RecoverReconfigureSubmissions(ctx context.Context, cli client.Client, resource *OpsResource) (bool, error) {
+	ops, cluster := resource.OpsRequest, resource.Cluster
+	// Finalizer removal can retry after the next request has started.
+	queue, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+	if err != nil {
+		return false, err
+	}
+	if index, _ := GetOpsRecorderFromSlice(queue, ops.Name); index < 0 || len(ops.Status.Components) == 0 {
+		return false, nil
+	}
+
+	r := &reconfigureAction{}
+	targets, _, err := r.resolveTargets(ctx, cli, resource)
+	if err != nil {
+		return false, err
+	}
+	waiting := false
+	for name, result := range ops.Status.Components {
+		if result.Reason != parametersSubmitted && result.Reason != parameterValidationFailed {
+			continue
+		}
+		target := targets[name]
+		if len(target.assignments) == 0 || ops.Status.LastConfiguration.Components[name].Parameters == nil {
+			continue
+		}
+		state, _, err := r.reconcileTarget(ctx, cli, resource, name, target)
+		if err != nil {
+			return false, err
+		}
+		waiting = waiting || state == targetWaiting
+	}
+	_, err = opsTimeRemaining(ops)
+	return waiting && err == nil, nil
+}
+
 func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Client, resource *OpsResource,
 	name string, target reconfigureTarget) (reconfigureTargetState, string, error) {
 	ops := resource.OpsRequest
@@ -310,11 +348,19 @@ func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Clie
 		}
 		return targetAborted, fmt.Sprintf("parameter values submitted for component %s were overwritten before recovery", name), nil
 	}
+	// Deletion during submission only needs validation of changes we can still restore.
+	deleting := ops.Status.Phase == opsv1alpha1.OpsCreatingPhase && !ops.DeletionTimestamp.IsZero()
+	if deleting && len(owned) == 0 {
+		return targetAborted, "", nil
+	}
 	if cp.Generation != cp.Status.ObservedGeneration {
 		return targetWaiting, "", nil
 	}
 	if failures := target.submittedParameterErrors(cp, owned); len(failures) > 0 {
 		return rollbackRejectedParameters(ctx, cli, ops, name, cp, owned, failures)
+	}
+	if deleting {
+		return targetAborted, "", nil
 	}
 	if !reflect.DeepEqual(current, expected) {
 		return targetAborted, fmt.Sprintf("parameter values submitted for component %s were overwritten", name), nil

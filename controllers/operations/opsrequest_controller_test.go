@@ -40,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
@@ -1393,7 +1394,7 @@ func TestOpsRequestRunningDeletionStillWaitsForCompletion(t *testing.T) {
 	}
 }
 
-func TestReconfigureSubmissionTimeout(t *testing.T) {
+func TestReconfigureSubmission(t *testing.T) {
 	parameter := func(name string, generation int64) *parametersv1alpha1.ComponentParameter {
 		return &parametersv1alpha1.ComponentParameter{
 			ObjectMeta: metav1.ObjectMeta{Name: "demo-" + name, Namespace: "default", Generation: generation},
@@ -1469,6 +1470,88 @@ func TestReconfigureSubmissionTimeout(t *testing.T) {
 			})
 		})
 	}
+
+	t.Run("deletion recovers confirmed submissions without submitting the remaining targets", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			db, other := parameter("db", 1), parameter("other", 1)
+			db.Spec.Desired = &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{"max_connections": ptr.To("500")}}
+			r, cluster, ops := start(t, db, other)
+			base := r.Client.(client.WithWatch)
+			request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+			conflictOn := func(name string) client.Client {
+				return interceptor.NewClient(base, interceptor.Funcs{
+					Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if obj.GetName() == name {
+							return apierrors.NewConflict(schema.GroupResource{}, name, errors.New("concurrent update"))
+						}
+						return cli.Patch(ctx, obj, patch, opts...)
+					},
+				})
+			}
+			r.Client = conflictOn(other.Name)
+			_, err := r.Reconcile(ctx, request)
+			g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+			g.Expect(base.Get(ctx, request.NamespacedName, ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParametersSubmitted"))
+			g.Expect(ops.Status.LastConfiguration.Components["other"].Parameters).NotTo(BeNil())
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+			g.Expect(db.Spec.Desired.Assignments["max_connections"]).To(HaveValue(Equal("0")))
+			g.Expect(base.Delete(ctx, ops)).To(Succeed())
+
+			// Simulate the generation increment that the fake client omits on a spec patch.
+			db.Generation++
+			g.Expect(base.Update(ctx, db)).To(Succeed())
+			r.Client = base
+			result, err := r.Reconcile(ctx, request)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+			db.Status.ObservedGeneration = db.Generation
+			db.Status.Phase = parametersv1alpha1.CMergeFailedPhase
+			db.Status.Validation = &parametersv1alpha1.ParameterValidationStatus{
+				ObservedGeneration: db.Generation,
+				Errors: []parametersv1alpha1.ParameterValidationError{{
+					Parameter: "max_connections",
+					Reason:    parametersv1alpha1.ParameterValidationReasonInvalidValue,
+					Message:   "invalid max_connections",
+				}},
+			}
+			g.Expect(base.Status().Update(ctx, db)).To(Succeed())
+			r.Client = conflictOn(db.Name)
+			_, err = r.Reconcile(ctx, request)
+			g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+			g.Expect(base.Get(ctx, request.NamespacedName, ops)).To(Succeed())
+			g.Expect(ops.Finalizers).To(ContainElement(constant.OpsRequestFinalizerName))
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			g.Expect(cluster.Annotations).To(HaveKey(constant.OpsRequestAnnotationKey))
+
+			// Finalizer removal can conflict after the operation has released its queue entry.
+			r.Client = conflictOn(ops.Name)
+			_, err = r.Reconcile(ctx, request)
+			g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+			g.Expect(db.Spec.Desired.Assignments["max_connections"]).To(HaveValue(Equal("500")))
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(other), other)).To(Succeed())
+			g.Expect(other.Spec.Desired).To(BeNil())
+
+			// A later writer can now submit the same value. Retrying deletion must leave it alone.
+			db.Spec.Desired.Assignments["max_connections"] = ptr.To("0")
+			db.Generation++
+			g.Expect(base.Update(ctx, db)).To(Succeed())
+			db.Status.ObservedGeneration = db.Generation
+			db.Status.Validation.ObservedGeneration = db.Generation
+			g.Expect(base.Status().Update(ctx, db)).To(Succeed())
+			r.Client = base
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(apierrors.IsNotFound(base.Get(ctx, request.NamespacedName, ops))).To(BeTrue())
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+			g.Expect(db.Spec.Desired.Assignments["max_connections"]).To(HaveValue(Equal("0")))
+		})
+	})
 
 	t.Run("a stale Creating event cannot abort a running request", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {

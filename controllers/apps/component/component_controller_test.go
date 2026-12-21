@@ -1956,6 +1956,94 @@ var _ = Describe("Component Controller", func() {
 			testCompTLSConfig(defaultCompName, compDefObj.Name)
 		})
 
+		createPolicyDef := func(verbs ...string) string {
+			return testapps.NewComponentDefinitionFactory("rbac").WithRandomName().SetDefaultSpec().
+				SetPolicyRules([]rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: verbs}}).
+				Create(&testCtx).GetObject().Name
+		}
+
+		DescribeTable("replaces the policy RoleBinding when switching component definitions", func(verbs []string) {
+			oldDef := createPolicyDef("get")
+			const saName = "custom-sa"
+			testapps.CheckedCreateK8sResource(&testCtx, builder.NewServiceAccountBuilder(testCtx.DefaultNamespace, saName).GetObject())
+			testCompRBAC(defaultCompName, oldDef, saName)
+			key := types.NamespacedName{Namespace: compKey.Namespace, Name: saName}
+			sa := &corev1.ServiceAccount{}
+			old := &rbacv1.RoleBinding{}
+			Expect(k8sClient.Get(ctx, key, sa)).To(Succeed())
+			Expect(k8sClient.Get(ctx, key, old)).To(Succeed())
+			Expect(old.RoleRef.Name).To(Equal(constant.GenerateDefaultRoleName(oldDef)))
+
+			newDef := createPolicyDef(verbs...)
+			Eventually(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+				comp.Spec.CompDef = newDef
+			})).Should(Succeed())
+
+			Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, rb *rbacv1.RoleBinding) {
+				g.Expect(rb.RoleRef).To(Equal(rbacv1.RoleRef{
+					APIGroup: rbacv1.GroupName, Kind: "Role", Name: constant.GenerateDefaultRoleName(newDef),
+				}))
+				g.Expect(rb.UID).NotTo(Equal(old.UID))
+				g.Expect(rb.Subjects).To(Equal(old.Subjects))
+				g.Expect(metav1.IsControlledBy(rb, compObj)).To(BeTrue())
+			})).Should(Succeed())
+			Eventually(testapps.ComponentReconciled(&testCtx, compKey)).Should(BeTrue())
+			current := &corev1.ServiceAccount{}
+			Expect(k8sClient.Get(ctx, key, current)).To(Succeed())
+			Expect(current.UID).To(Equal(sa.UID))
+		},
+			Entry("with a custom service account and unchanged rules", []string{"get"}),
+			Entry("with a custom service account and changed rules", []string{"get", "list"}),
+		)
+
+		It("selects a new default service account and RoleBinding when policy rules change", func() {
+			testCompRBAC(defaultCompName, createPolicyDef("get"), "")
+			newDef := createPolicyDef("get", "list")
+			Eventually(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+				comp.Spec.CompDef = newDef
+			})).Should(Succeed())
+
+			saName := constant.GenerateDefaultServiceAccountName(newDef)
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
+				g.Expect(its.Spec.Template.Spec.ServiceAccountName).To(Equal(saName))
+			})).Should(Succeed())
+			key := types.NamespacedName{Namespace: compKey.Namespace, Name: saName}
+			Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, rb *rbacv1.RoleBinding) {
+				g.Expect(rb.RoleRef).To(Equal(rbacv1.RoleRef{
+					APIGroup: rbacv1.GroupName, Kind: "Role", Name: constant.GenerateDefaultRoleName(newDef),
+				}))
+				g.Expect(rb.Subjects).To(Equal([]rbacv1.Subject{{Kind: "ServiceAccount", Namespace: key.Namespace, Name: saName}}))
+			})).Should(Succeed())
+			Eventually(testapps.ComponentReconciled(&testCtx, compKey)).Should(BeTrue())
+		})
+
+		It("preserves a shared RoleBinding when only its owner switches definitions with identical rules", func() {
+			oldDef := createPolicyDef("get")
+			testCompRBAC("owner", oldDef, "")
+			ownerKey := compKey
+			key := types.NamespacedName{Namespace: compKey.Namespace, Name: constant.GenerateDefaultServiceAccountName(oldDef)}
+			old := &rbacv1.RoleBinding{}
+			Expect(k8sClient.Get(ctx, key, old)).To(Succeed())
+			Expect(metav1.IsControlledBy(old, compObj)).To(BeTrue())
+			testCompRBAC("peer", oldDef, "")
+
+			newDef := createPolicyDef("get")
+			Eventually(testapps.GetAndChangeObj(&testCtx, ownerKey, func(comp *kbappsv1.Component) {
+				comp.Spec.CompDef = newDef
+			})).Should(Succeed())
+			Eventually(testapps.ComponentReconciled(&testCtx, ownerKey)).Should(BeTrue())
+			current := &rbacv1.RoleBinding{}
+			Expect(k8sClient.Get(ctx, key, current)).To(Succeed())
+			Expect(current.UID).To(Equal(old.UID))
+			Expect(current.RoleRef).To(Equal(old.RoleRef))
+
+			By("reconciling the peer that still uses the original definition")
+			Eventually(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+				comp.Spec.Replicas = 2
+			})).Should(Succeed())
+			Eventually(testapps.ComponentReconciled(&testCtx, compKey)).Should(BeTrue())
+		})
+
 		It("creates component RBAC resources", func() {
 			testCompWithRBAC(defaultCompName, compDefObj.Name)
 		})

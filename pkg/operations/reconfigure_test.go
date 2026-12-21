@@ -422,6 +422,7 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 			},
 		},
 	}
+	opsutil.SetOpsRequestToCluster(cluster, []opsv1alpha1.OpsRecorder{{Name: ops.Name}})
 	cp := &parametersv1alpha1.ComponentParameter{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      parameterscore.GenerateComponentConfigurationName(cluster.Name, "mysql"),
@@ -686,7 +687,8 @@ func testReconfigureStopsNewSubmissionsAfterTargetRemoval(t *testing.T, removeSh
 	cluster := &appsv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: "default", Generation: 1}}
 	ops := testops.NewOpsRequestObj("reconfigure", cluster.Namespace, cluster.Name, opsv1alpha1.ReconfiguringType)
 	ops.Status.Phase = opsv1alpha1.OpsCreatingPhase
-	objects := []client.Object{ops}
+	opsutil.SetOpsRequestToCluster(cluster, []opsv1alpha1.OpsRecorder{{Name: ops.Name}})
+	objects := []client.Object{ops, cluster}
 	componentNames := []string{"applied", "interrupted", "untouched"}
 	targetNames := append([]string(nil), componentNames...)
 	requestedNames := append([]string(nil), componentNames...)

@@ -1415,13 +1415,17 @@ func TestReconfigureSubmission(t *testing.T) {
 		r := ownerTestReconciler(t)
 		g.Expect(parametersv1alpha1.AddToScheme(r.Scheme)).To(Succeed())
 		builder := fake.NewClientBuilder().WithScheme(r.Scheme).WithStatusSubresource(cluster, ops, &parametersv1alpha1.ComponentParameter{})
-		for _, cp := range parameters {
+		for i, cp := range parameters {
 			builder.WithObjects(cp)
 			name := cp.Spec.ComponentName
 			cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: name, ComponentDef: "database", Replicas: 1})
+			pair := opsv1alpha1.ParameterPair{Key: "max_connections", Value: ptr.To("0")}
+			if i > 0 {
+				pair = opsv1alpha1.ParameterPair{Key: "general_log", Value: ptr.To("1")}
+			}
 			ops.Spec.Reconfigures = append(ops.Spec.Reconfigures, opsv1alpha1.Reconfigure{
 				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: name},
-				Parameters:   []opsv1alpha1.ParameterPair{{Key: "max_connections", Value: ptr.To("0")}},
+				Parameters:   []opsv1alpha1.ParameterPair{pair},
 			})
 		}
 		r.Client = builder.WithObjects(cluster, ops).Build()
@@ -1432,6 +1436,20 @@ func TestReconfigureSubmission(t *testing.T) {
 		g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
 		g.Expect(cluster.Annotations).To(HaveKey(constant.OpsRequestAnnotationKey))
 		return r, cluster, ops
+	}
+	rejectMaxConnections := func(t *testing.T, cli client.Client, cp *parametersv1alpha1.ComponentParameter) {
+		t.Helper()
+		cp.Status.ObservedGeneration = cp.Generation
+		cp.Status.Phase = parametersv1alpha1.CMergeFailedPhase
+		cp.Status.Validation = &parametersv1alpha1.ParameterValidationStatus{
+			ObservedGeneration: cp.Generation,
+			Errors: []parametersv1alpha1.ParameterValidationError{{
+				Parameter: "max_connections",
+				Reason:    parametersv1alpha1.ParameterValidationReasonInvalidValue,
+				Message:   "invalid max_connections",
+			}},
+		}
+		NewWithT(t).Expect(cli.Status().Update(t.Context(), cp)).To(Succeed())
 	}
 	checkAborted := func(t *testing.T, r *OpsRequestReconciler, cluster *appsv1.Cluster, ops *opsv1alpha1.OpsRequest) {
 		t.Helper()
@@ -1471,6 +1489,86 @@ func TestReconfigureSubmission(t *testing.T) {
 		})
 	}
 
+	t.Run("a dequeued request cannot roll back a later submission", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		cp, peer := parameter("db", 1), parameter("peer", 1)
+		r, cluster, first := start(t, cp, peer)
+		base := r.Client.(client.WithWatch)
+		submitAndReject := func(ops *opsv1alpha1.OpsRequest) {
+			t.Helper()
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+			g.Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
+			cp.Generation++
+			g.Expect(base.Update(ctx, cp)).To(Succeed())
+			rejectMaxConnections(t, base, cp)
+		}
+
+		submitAndReject(first)
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, cli client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if ops, ok := obj.(*opsv1alpha1.OpsRequest); ok && ops.Status.Phase == opsv1alpha1.OpsFailedPhase {
+					return apierrors.NewServiceUnavailable("failed to persist the terminal phase")
+				}
+				return cli.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+			},
+		})
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(first)})
+		g.Expect(apierrors.IsServiceUnavailable(err)).To(BeTrue(), "got %v", err)
+		r.Client = base
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(first), first)).To(Succeed())
+		g.Expect(first.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		g.Expect(first.Status.Components["db"].Reason).To(Equal("ParameterValidationFailed"))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+		g.Expect(cp.Spec.Desired).To(BeNil())
+		cp.Generation++
+		g.Expect(base.Update(ctx, cp)).To(Succeed())
+		cp.Status = parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: cp.Generation, Phase: parametersv1alpha1.CFinishedPhase}
+		g.Expect(base.Status().Update(ctx, cp)).To(Succeed())
+
+		second := &opsv1alpha1.OpsRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "next", Namespace: first.Namespace},
+			Spec:       *first.Spec.DeepCopy(),
+		}
+		target := &second.Spec.Reconfigures[0]
+		target.Parameters = append(target.Parameters, opsv1alpha1.ParameterPair{Key: "general_log", Value: ptr.To("1")})
+		second.Spec.Reconfigures[1].Parameters[0].Value = ptr.To("0")
+		g.Expect(base.Create(ctx, second)).To(Succeed())
+		g.Eventually(func(g Gomega) {
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(second)})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(second), second)).To(Succeed())
+			g.Expect(second.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+		}).Should(Succeed())
+		submitAndReject(second)
+		g.Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", ptr.To("1")))
+		submitted := cp.Spec.Desired.DeepCopy()
+
+		// The first request must not wait for the second request's update on the peer.
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
+		g.Expect(peer.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", ptr.To("0")))
+		peer.Generation++
+		g.Expect(base.Update(ctx, peer)).To(Succeed())
+		reconcileOwnerTest(t, r, first)
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(first), first)).To(Succeed())
+		g.Expect(first.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+		g.Expect(cp.Spec.Desired).To(Equal(submitted))
+
+		peer.Status.ObservedGeneration = peer.Generation
+		g.Expect(base.Status().Update(ctx, peer)).To(Succeed())
+		reconcileOwnerTest(t, r, second)
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(second), second)).To(Succeed())
+		g.Expect(second.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+		g.Expect(cp.Spec.Desired).To(BeNil())
+	})
+
 	t.Run("deletion recovers confirmed submissions without submitting the remaining targets", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			g := NewWithT(t)
@@ -1508,17 +1606,7 @@ func TestReconfigureSubmission(t *testing.T) {
 			result, err := r.Reconcile(ctx, request)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
-			db.Status.ObservedGeneration = db.Generation
-			db.Status.Phase = parametersv1alpha1.CMergeFailedPhase
-			db.Status.Validation = &parametersv1alpha1.ParameterValidationStatus{
-				ObservedGeneration: db.Generation,
-				Errors: []parametersv1alpha1.ParameterValidationError{{
-					Parameter: "max_connections",
-					Reason:    parametersv1alpha1.ParameterValidationReasonInvalidValue,
-					Message:   "invalid max_connections",
-				}},
-			}
-			g.Expect(base.Status().Update(ctx, db)).To(Succeed())
+			rejectMaxConnections(t, base, db)
 			r.Client = conflictOn(db.Name)
 			_, err = r.Reconcile(ctx, request)
 			g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
@@ -1605,16 +1693,7 @@ func TestReconfigureSubmission(t *testing.T) {
 					g.Expect(cli.Patch(ctx, obj, patch, opts...)).To(Succeed())
 					g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
 					g.Expect(db.Spec.Desired.Assignments["max_connections"]).To(HaveValue(Equal("0")))
-					db.Status.Phase = parametersv1alpha1.CMergeFailedPhase
-					db.Status.Validation = &parametersv1alpha1.ParameterValidationStatus{
-						ObservedGeneration: db.Generation,
-						Errors: []parametersv1alpha1.ParameterValidationError{{
-							Parameter: "max_connections",
-							Reason:    parametersv1alpha1.ParameterValidationReasonInvalidValue,
-							Message:   "invalid max_connections",
-						}},
-					}
-					g.Expect(cli.Status().Update(ctx, db)).To(Succeed())
+					rejectMaxConnections(t, cli, db)
 					time.Sleep(2 * time.Second)
 					return nil
 				},

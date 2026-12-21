@@ -180,6 +180,24 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 		return r.aggregatePhase(reqCtx, cli, resource)
 	}
 
+	canRollback, err := hasReconfigureQueueEntry(resource)
+	if err != nil {
+		return "", "", err
+	}
+	names := slices.Sorted(maps.Keys(tracked))
+	if !canRollback {
+		// After dequeue, other targets may already be applying a later request.
+		var failures []string
+		for _, name := range names {
+			if result := resource.OpsRequest.Status.Components[name]; result.Reason == parameterValidationFailed {
+				failures = append(failures, fmt.Sprintf("%s: %s", name, result.Message))
+			}
+		}
+		if len(failures) > 0 {
+			return opsv1alpha1.OpsFailedPhase, strings.Join(failures, "; "), nil
+		}
+	}
+
 	targets, missing, err := r.resolveTargets(reqCtx.Ctx, cli, resource)
 	if err != nil {
 		return "", "", err
@@ -191,11 +209,11 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 		}
 	}
 	waiting := false
-	for _, name := range slices.Sorted(maps.Keys(tracked)) {
+	for _, name := range names {
 		state := targetAborted
 		message := fmt.Sprintf("component %s is no longer targeted", name)
 		if target, found := targets[name]; found {
-			state, message, err = r.reconcileTarget(reqCtx.Ctx, cli, resource, name, target)
+			state, message, err = r.reconcileTarget(reqCtx.Ctx, cli, resource, name, target, canRollback)
 			if err != nil {
 				return "", "", err
 			}
@@ -283,17 +301,23 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 	return saveParameterResult(ctx, cli, ops, name, parametersSubmitted, "")
 }
 
-// RecoverReconfigureSubmissions restores rejected changes when deletion interrupts submission.
-// It reports whether a confirmed change still needs validation.
-func RecoverReconfigureSubmissions(ctx context.Context, cli client.Client, resource *OpsResource) (bool, error) {
-	ops, cluster := resource.OpsRequest, resource.Cluster
-	// Finalizer removal can retry after the next request has started.
-	queue, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+// A terminal status or finalizer write can retry after the next request has started.
+func hasReconfigureQueueEntry(resource *OpsResource) (bool, error) {
+	queue, err := opsutil.GetOpsRequestSliceFromCluster(resource.Cluster)
 	if err != nil {
 		return false, err
 	}
-	if index, _ := GetOpsRecorderFromSlice(queue, ops.Name); index < 0 || len(ops.Status.Components) == 0 {
-		return false, nil
+	index, _ := GetOpsRecorderFromSlice(queue, resource.OpsRequest.Name)
+	return index >= 0, nil
+}
+
+// RecoverReconfigureSubmissions restores rejected changes when deletion interrupts submission.
+// It reports whether a confirmed change still needs validation.
+func RecoverReconfigureSubmissions(ctx context.Context, cli client.Client, resource *OpsResource) (bool, error) {
+	ops := resource.OpsRequest
+	canRollback, err := hasReconfigureQueueEntry(resource)
+	if err != nil || !canRollback || len(ops.Status.Components) == 0 {
+		return false, err
 	}
 
 	r := &reconfigureAction{}
@@ -310,7 +334,7 @@ func RecoverReconfigureSubmissions(ctx context.Context, cli client.Client, resou
 		if len(target.assignments) == 0 || ops.Status.LastConfiguration.Components[name].Parameters == nil {
 			continue
 		}
-		state, _, err := r.reconcileTarget(ctx, cli, resource, name, target)
+		state, _, err := r.reconcileTarget(ctx, cli, resource, name, target, canRollback)
 		if err != nil {
 			return false, err
 		}
@@ -321,7 +345,7 @@ func RecoverReconfigureSubmissions(ctx context.Context, cli client.Client, resou
 }
 
 func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Client, resource *OpsResource,
-	name string, target reconfigureTarget) (reconfigureTargetState, string, error) {
+	name string, target reconfigureTarget, canRollback bool) (reconfigureTargetState, string, error) {
 	ops := resource.OpsRequest
 	result := ops.Status.Components[name]
 	if result.Reason == parameterConflict || result.Reason == parameterSubmissionUnconfirmed {
@@ -356,7 +380,7 @@ func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Clie
 	if cp.Generation != cp.Status.ObservedGeneration {
 		return targetWaiting, "", nil
 	}
-	if failures := target.submittedParameterErrors(cp, owned); len(failures) > 0 {
+	if failures := target.submittedParameterErrors(cp, owned); canRollback && len(failures) > 0 {
 		return rollbackRejectedParameters(ctx, cli, ops, name, cp, owned, failures)
 	}
 	if deleting {

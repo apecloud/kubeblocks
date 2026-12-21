@@ -238,8 +238,7 @@ func reconcileRoleBinding(transCtx *componentTransformContext, rb *rbacv1.RoleBi
 		if !metav1.IsControlledBy(old, transCtx.Component) {
 			return fmt.Errorf("cannot replace RoleBinding %s: not owned by Component %s", rb.Name, transCtx.Component.Name)
 		}
-		preconditions := client.Preconditions{UID: &old.UID, ResourceVersion: &old.ResourceVersion}
-		graphCli.Delete(dag, old, model.WithClientOption(preconditions))
+		graphCli.Delete(dag, old)
 		return intctrlutil.NewRequeueError(appsutil.RequeueDuration, fmt.Sprintf("replacing RoleBinding %s", rb.Name))
 	}
 

@@ -116,9 +116,7 @@ func (r *reconfigureAction) submitTargets(ctx context.Context, cli client.Client
 	ops := resource.OpsRequest
 	if _, err := opsTimeRemaining(ops); err != nil {
 		// A cached Creating request may predate a confirmed submission or the move to Running.
-		// Check its resource version before deciding what to recover and releasing the queue.
-		patch := client.MergeFromWithOptions(ops, client.MergeFromWithOptimisticLock{})
-		if patchErr := cli.Status().Patch(ctx, ops.DeepCopy(), patch); patchErr != nil {
+		if patchErr := checkReconfigureVersion(ctx, cli, ops); patchErr != nil {
 			return patchErr
 		}
 		return err
@@ -186,6 +184,14 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 	}
 	names := slices.Sorted(maps.Keys(tracked))
 	if !canRollback {
+		// A cached Running request may already have a terminal status.
+		if err := checkReconfigureVersion(reqCtx.Ctx, cli, resource.OpsRequest); err != nil {
+			return "", "", err
+		}
+		if _, err := opsTimeRemaining(resource.OpsRequest); err != nil {
+			// Let OpsManager finish the timeout even if a component failed validation.
+			return opsv1alpha1.OpsRunningPhase, "", nil
+		}
 		// After dequeue, other targets may already be applying a later request.
 		var failures []string
 		for _, name := range names {
@@ -299,6 +305,12 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 		return err
 	}
 	return saveParameterResult(ctx, cli, ops, name, parametersSubmitted, "")
+}
+
+// Check the cached request against the API server without changing its status.
+func checkReconfigureVersion(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest) error {
+	patch := client.MergeFromWithOptions(ops, client.MergeFromWithOptimisticLock{})
+	return cli.Status().Patch(ctx, ops.DeepCopy(), patch)
 }
 
 // A terminal status or finalizer write can retry after the next request has started.

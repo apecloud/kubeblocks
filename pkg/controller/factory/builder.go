@@ -186,7 +186,9 @@ func BuildRole(synthesizedComp *component.SynthesizedComponent, cmpd *kbappsv1.C
 	if len(rules) == 0 {
 		return nil
 	}
-	return builder.NewRoleBuilder(synthesizedComp.Namespace, constant.GenerateDefaultRoleName(cmpd.Name)).
+	// Legacy Components share a Role named after their ServiceAccount. When the
+	// rules are unchanged, keep both names until the workload migrates.
+	return builder.NewRoleBuilder(synthesizedComp.Namespace, synthesizedComp.PodSpec.ServiceAccountName).
 		AddLabelsInMap(synthesizedComp.StaticLabels).
 		AddLabelsInMap(constant.GetCompLabels(synthesizedComp.ClusterName, synthesizedComp.Name)).
 		AddAnnotationsInMap(synthesizedComp.StaticAnnotations).

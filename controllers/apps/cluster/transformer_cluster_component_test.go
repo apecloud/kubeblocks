@@ -2895,9 +2895,15 @@ var _ = Describe("cluster component transformer test", func() {
 				Expect(updates).To(HaveLen(1))
 				Expect(updates[0].GetName()).To(Equal(b.Name))
 
-				By("waiting when multiple earlier writes are still in progress")
-				a.Status.Phase = appsv1.RunningComponentPhase
+				By("revising only B while its previous write is unobserved, even when A is updating")
+				a.Status.Phase = appsv1.UpdatingComponentPhase
 				b.Status.Phase = appsv1.FailedComponentPhase
+				b.Generation++
+				updates = plan()
+				Expect(updates).To(HaveLen(1))
+				Expect(updates[0].GetName()).To(Equal(b.Name))
+
+				By("waiting when multiple earlier writes are still unobserved")
 				a.Generation++
 				Expect(plan()).To(BeEmpty())
 				By("synchronizing metadata without starting a workload update")

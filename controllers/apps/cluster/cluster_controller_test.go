@@ -918,12 +918,24 @@ var _ = Describe("Cluster Controller", func() {
 			})).Should(Succeed())
 
 			stop := recovery == appsv1.StoppedComponentPhase
+			if !stop {
+				By("correcting a rejected replica count before the workload can observe it")
+				Eventually(testapps.GetAndChangeObj(&testCtx, clusterKey, func(cluster *appsv1.Cluster) {
+					cluster.Spec.Shardings[0].Template.Replicas = 0
+				})).Should(Succeed())
+				Eventually(func(g Gomega) {
+					shards = list(g)
+					g.Expect(shards[1].Spec.Replicas).To(BeZero())
+					g.Expect(shards[1].Status.ObservedGeneration).To(BeNumerically("<", shards[1].Generation))
+					g.Expect(shards[2].Spec.Replicas).To(Equal(int32(1)))
+				}).Should(Succeed())
+			}
 			Eventually(testapps.GetAndChangeObj(&testCtx, clusterKey, func(cluster *appsv1.Cluster) {
 				template := &cluster.Spec.Shardings[0].Template
 				if stop {
 					template.Stop = &stop
 				} else {
-					template.SchedulingPolicy = &appsv1.SchedulingPolicy{NodeSelector: map[string]string{"pool": "fixed"}}
+					template.Replicas = 2
 				}
 			})).Should(Succeed())
 
@@ -936,8 +948,7 @@ var _ = Describe("Cluster Controller", func() {
 						comp := shards[index]
 						updated := comp.Spec.Stop != nil && *comp.Spec.Stop
 						if !stop {
-							policy := comp.Spec.SchedulingPolicy
-							updated = policy != nil && policy.NodeSelector["pool"] == "fixed"
+							updated = comp.Spec.Replicas == 2
 						}
 						g.Expect(updated).To(Equal(i < count), comp.Name)
 					}

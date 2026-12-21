@@ -84,6 +84,56 @@ var _ = Describe("cluster component status transformer", func() {
 		dag = newDag(transCtx.Client.(model.GraphClient))
 	})
 
+	It("collects current reload diagnostics for components and every affected shard", func() {
+		cluster := transCtx.Cluster
+		cluster.Generation = 5
+		cluster.UID = "cluster"
+		newComp := func(name, shard, reason string) *appsv1.Component {
+			labels := constant.GetClusterLabels(cluster.Name)
+			if shard != "" {
+				labels[constant.KBAppShardingNameLabelKey] = shard
+			}
+			return &appsv1.Component{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: cluster.Name + "-" + name, Namespace: cluster.Namespace, Generation: 2,
+					Labels: labels, Annotations: map[string]string{constant.KubeBlocksGenerationKey: "5"},
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(cluster, appsv1.GroupVersion.WithKind("Cluster"))},
+				},
+				Status: appsv1.ComponentStatus{
+					Phase: appsv1.UpdatingComponentPhase, ObservedGeneration: 2,
+					Conditions: []metav1.Condition{{
+						Type: appsv1.ComponentConditionProgressing, Status: metav1.ConditionTrue,
+						Reason: reason, Message: "reload " + name, ObservedGeneration: 2,
+					}},
+				},
+			}
+		}
+		ordinary := newComp("comp1", "", "ReloadFailed")
+		first := newComp("sharding1-0", "sharding1", "ReloadResultUnknown")
+		second := newComp("sharding1-1", "sharding1", "ReloadFailed")
+		ordinary.Status.Message = map[string]string{"existing": "keep"}
+		first.Status.Conditions = append(first.Status.Conditions, metav1.Condition{
+			Type: appsv1.ComponentConditionProvisioningStarted, Status: metav1.ConditionFalse,
+			ObservedGeneration: 2, Message: "missing image",
+		})
+		transCtx.Client = model.NewGraphClient(&appsutil.MockReader{Objects: []client.Object{ordinary, first, second}})
+		transformer := &clusterComponentStatusTransformer{}
+		Expect(transformer.Transform(transCtx, dag)).To(Succeed())
+		Expect(cluster.Status.Components["comp1"].Message).To(HaveKeyWithValue("Component/"+ordinary.Name, "reload comp1"))
+		Expect(ordinary.Status.Message).To(Equal(map[string]string{"existing": "keep"}))
+		messages := cluster.Status.Shardings["sharding1"].Message
+		Expect(messages["Component/"+first.Name]).To(ContainSubstring("missing image"))
+		Expect(messages["Component/"+first.Name]).To(ContainSubstring("reload sharding1-0"))
+		Expect(messages["Component/"+second.Name]).To(Equal("reload sharding1-1"))
+
+		ordinary.Annotations[constant.KubeBlocksGenerationKey] = "4"
+		first.Status.Conditions[0].Reason = "WorkloadNotUpdated"
+		second.Generation++
+		Expect(transformer.Transform(transCtx, dag)).To(Succeed())
+		Expect(cluster.Status.Components["comp1"].Message).To(Equal(ordinary.Status.Message))
+		Expect(cluster.Status.Shardings["sharding1"].Message).To(Equal(map[string]string{"Component/" + first.Name: "missing image"}))
+	})
+
 	Context("component", func() {
 		It("detects pending non-blocking actions", func() {
 			comp := &appsv1.Component{

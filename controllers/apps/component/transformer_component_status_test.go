@@ -43,6 +43,7 @@ import (
 	appsutil "github.com/apecloud/kubeblocks/controllers/apps/util"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
+	"github.com/apecloud/kubeblocks/pkg/controller/graph"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
 )
 
@@ -447,6 +448,68 @@ var _ = Describe("component status transformer conditions", func() {
 	})
 
 	Context("reconcileProgressingCondition", func() {
+		It("reports current reload errors and clears them as the target changes or converges", func() {
+			comp.UID = uuid.NewUUID()
+			comp.Spec.Configs = []appsv1.ClusterComponentConfig{{
+				Name: ptr.To("mysql-config"), ConfigHash: ptr.To("B"), Reconfigure: ptr.To(true),
+			}}
+			runningITS.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(comp, appsv1.GroupVersion.WithKind("Component"))}
+			runningITS.Spec.Configs = []workloads.ConfigTemplate{{
+				Name: "mysql-config", ConfigHash: ptr.To("B"), Reconfigure: &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}},
+			}}
+			runningITS.Status.UpdatedReplicas = 1
+			runningITS.Status.InstanceStatus = []workloads.InstanceStatus{
+				{PodName: "pod-0", Configs: []workloads.InstanceConfigStatus{{Name: "mysql-config"}}},
+				{PodName: "pod-1", Configs: []workloads.InstanceConfigStatus{{Name: "mysql-config"}}},
+				{PodName: "pod-2", Configs: []workloads.InstanceConfigStatus{{Name: "mysql-config", ConfigHash: ptr.To("B")}}},
+			}
+			check := func(status metav1.ConditionStatus, reason, message string) {
+				dag := graph.NewDAG()
+				transCtx.Client.(model.GraphClient).Root(dag, comp.DeepCopy(), comp, model.ActionStatusPtr())
+				transCtx.ProtoWorkload = runningITS.DeepCopy()
+				Expect(transformer.Transform(transCtx, dag)).To(Succeed())
+				cond := meta.FindStatusCondition(comp.Status.Conditions, appsv1.ComponentConditionProgressing)
+				Expect(cond).NotTo(BeNil())
+				Expect(cond.ObservedGeneration).To(Equal(comp.Generation))
+				Expect(cond.Status).To(Equal(status))
+				Expect(cond.Reason).To(Equal(reason))
+				if message != "" {
+					Expect(cond.Message).To(ContainSubstring(message))
+				} else {
+					Expect(cond.Message).NotTo(ContainSubstring("mysql-config"))
+				}
+			}
+			check(metav1.ConditionTrue, "WorkloadNotUpdated", "")
+			runningITS.Status.InstanceStatus[0].Configs[0].Reconfigure = &workloads.ReconfigureStatus{
+				ConfigHash: "B", Result: workloads.ReconfigureUnknown,
+			}
+			check(metav1.ConditionTrue, "ReloadResultUnknown", "mysql-config")
+			runningITS.Status.InstanceStatus[1].Configs[0].Reconfigure = &workloads.ReconfigureStatus{
+				ConfigHash: "B", Result: workloads.ReconfigureFailed,
+			}
+			check(metav1.ConditionTrue, "ReloadFailed", "mysql-config")
+			Expect(comp.Status.Phase).To(Equal(appsv1.UpdatingComponentPhase))
+
+			transCtx.RunningWorkload = nil
+			check(metav1.ConditionTrue, "WorkloadNotUpdated", "")
+			transCtx.RunningWorkload = runningITS
+			check(metav1.ConditionTrue, "ReloadFailed", "mysql-config")
+
+			comp.Generation++
+			comp.Spec.Configs[0].ConfigHash = ptr.To("C")
+			check(metav1.ConditionTrue, "WorkloadNotUpdated", "")
+			runningITS.Annotations[constant.KubeBlocksGenerationKey] = "2"
+			runningITS.Generation++
+			runningITS.Spec.Configs[0].ConfigHash = ptr.To("C")
+			check(metav1.ConditionTrue, "WorkloadNotUpdated", "")
+			runningITS.Status.ObservedGeneration = runningITS.Generation
+			for i := range runningITS.Status.InstanceStatus {
+				runningITS.Status.InstanceStatus[i].Configs[0] = workloads.InstanceConfigStatus{Name: "mysql-config", ConfigHash: ptr.To("C")}
+			}
+			runningITS.Status.UpdatedReplicas = 3
+			check(metav1.ConditionFalse, "Completed", "")
+		})
+
 		It("should not be progressing when nothing is in progress", func() {
 			err := transformer.reconcileProgressingCondition(transCtx)
 			Expect(err).Should(BeNil())

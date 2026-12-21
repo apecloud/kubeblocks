@@ -771,11 +771,13 @@ func (h *clusterComponentHandler) delete(transCtx *clusterTransformContext, dag 
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
-	if apierrors.IsNotFound(err) || model.IsObjectDeleting(comp) {
+	if apierrors.IsNotFound(err) {
 		return nil
 	}
 
-	transCtx.Logger.Info(fmt.Sprintf("deleting component %s", comp.Name))
+	if !model.IsObjectDeleting(comp) {
+		transCtx.Logger.Info(fmt.Sprintf("deleting component %s", comp.Name))
+	}
 	graphCli, _ := transCtx.Client.(model.GraphClient)
 	graphCli.Delete(dag, comp)
 
@@ -874,18 +876,20 @@ func (h *clusterShardingHandler) delete(transCtx *clusterTransformContext, dag *
 
 func (h *clusterShardingHandler) deleteComp(transCtx *clusterTransformContext,
 	graphCli model.GraphClient, dag *graph.DAG, comp *appsv1.Component, scaleIn *bool) {
-	if !model.IsObjectDeleting(comp) {
-		transCtx.Logger.Info(fmt.Sprintf("deleting sharding component %s", comp.Name))
+	// Always add the DELETE vertex so the executor can remove the Cluster finalizer even if GC started deletion first.
+	vertex := graphCli.Do(dag, nil, comp, model.ActionDeletePtr(), nil)
+	if model.IsObjectDeleting(comp) {
+		return
+	}
 
-		vertex := graphCli.Do(dag, nil, comp, model.ActionDeletePtr(), nil)
-		if scaleIn != nil && *scaleIn {
-			compCopy := comp.DeepCopy()
-			if comp.Annotations == nil {
-				comp.Annotations = make(map[string]string)
-			}
-			comp.Annotations[constant.ComponentScaleInAnnotationKey] = "true"
-			graphCli.Do(dag, compCopy, comp, model.ActionUpdatePtr(), vertex)
+	transCtx.Logger.Info(fmt.Sprintf("deleting sharding component %s", comp.Name))
+	if ptr.Deref(scaleIn, false) {
+		compCopy := comp.DeepCopy()
+		if comp.Annotations == nil {
+			comp.Annotations = make(map[string]string)
 		}
+		comp.Annotations[constant.ComponentScaleInAnnotationKey] = "true"
+		graphCli.Do(dag, compCopy, comp, model.ActionUpdatePtr(), vertex)
 	}
 }
 

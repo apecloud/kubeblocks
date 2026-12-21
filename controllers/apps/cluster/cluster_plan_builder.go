@@ -349,19 +349,9 @@ func (c *clusterPlanBuilder) reconcileDeleteObject(ctx context.Context, node *mo
 			return err
 		}
 	}
-	backgroundDeleteObject := func() error {
-		deletePropagation := metav1.DeletePropagationBackground
-		deleteOptions := &client.DeleteOptions{
-			PropagationPolicy: &deletePropagation,
-		}
-		if err := c.cli.Delete(ctx, node.Obj, deleteOptions, clientOption(node)); err != nil {
-			return client.IgnoreNotFound(err)
-		}
-		return nil
-	}
-	// delete secondary objects
-	if _, ok := node.Obj.(*appsv1.Cluster); !ok {
-		err := backgroundDeleteObject()
+
+	if !model.IsObjectDeleting(node.Obj) {
+		err := c.cli.Delete(ctx, node.Obj, client.PropagationPolicy(metav1.DeletePropagationBackground), clientOption(node))
 		if err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}

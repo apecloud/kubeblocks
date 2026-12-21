@@ -28,6 +28,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -133,6 +134,71 @@ func TestClusterReconcilePreservesConcurrentScaling(t *testing.T) {
 				g.Expect(components.Items).To(HaveLen(1))
 				g.Expect(components.Items[0].Spec.Replicas).To(Equal(int32(3)))
 			}
+		})
+	}
+}
+
+func TestClusterForegroundDeletion(t *testing.T) {
+	for _, kind := range []string{"component", "shard"} {
+		t.Run(kind, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := context.Background()
+			def := testapps.NewComponentDefinitionFactory("mysql-v1").SetServiceVersion("1.0").GetObject()
+			def.Status.Phase = appsv1.AvailablePhase
+			factory := testapps.NewClusterFactory("default", "db", "")
+			if kind == "shard" {
+				factory.AddSharding("mysql", "", def.Name)
+			} else {
+				factory.AddComponent("mysql", def.Name).SetReplicas(1)
+			}
+			cluster := factory.GetObject()
+			cluster.UID = "cluster-uid"
+			cluster.Generation = 1
+			cli := fake.NewClientBuilder().WithScheme(model.GetScheme()).
+				WithStatusSubresource(cluster, &appsv1.Component{}).WithObjects(cluster, def).Build()
+			r := &ClusterReconciler{Client: cli, Scheme: cli.Scheme(), Recorder: record.NewFakeRecorder(10)}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}
+			reconcile := func() {
+				t.Helper()
+				_, err := r.Reconcile(ctx, req)
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+			reconcile()
+			comps := &appsv1.ComponentList{}
+			g.Expect(cli.List(ctx, comps)).To(Succeed())
+			g.Expect(comps.Items).To(HaveLen(1))
+			comp := &comps.Items[0]
+			g.Expect(metav1.IsControlledBy(comp, cluster)).To(BeTrue())
+			g.Expect(comp.Finalizers).To(ContainElement(constant.DBClusterFinalizerName))
+			comp.Finalizers = append(comp.Finalizers, constant.DBComponentFinalizerName)
+			g.Expect(cli.Update(ctx, comp)).To(Succeed())
+
+			// Simulate foreground GC starting Component deletion before the Cluster reconciles.
+			g.Expect(cli.Get(ctx, req.NamespacedName, cluster)).To(Succeed())
+			cluster.Finalizers = append(cluster.Finalizers, metav1.FinalizerDeleteDependents)
+			g.Expect(cli.Update(ctx, cluster)).To(Succeed())
+			g.Expect(cli.Delete(ctx, cluster)).To(Succeed())
+			g.Expect(cli.Delete(ctx, comp)).To(Succeed())
+			r.Client = interceptor.NewClient(cli, interceptor.Funcs{
+				Delete: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.DeleteOption) error {
+					t.Fatalf("unexpected second delete of %T %s", obj, obj.GetName())
+					return nil
+				},
+			})
+			reconcile()
+			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(comp), comp)).To(Succeed())
+			g.Expect(comp.Finalizers).To(ConsistOf(constant.DBComponentFinalizerName))
+			// Reconcile again while the Component is still cleaning up.
+			reconcile()
+			g.Expect(cli.Get(ctx, req.NamespacedName, cluster)).To(Succeed())
+			g.Expect(cluster.Finalizers).To(ContainElement(constant.DBClusterFinalizerName))
+
+			// The Component controller completes its own cleanup.
+			comp.Finalizers = nil
+			g.Expect(cli.Update(ctx, comp)).To(Succeed())
+			reconcile()
+			g.Expect(cli.Get(ctx, req.NamespacedName, cluster)).To(Succeed())
+			g.Expect(cluster.Finalizers).To(ConsistOf(metav1.FinalizerDeleteDependents))
 		})
 	}
 }

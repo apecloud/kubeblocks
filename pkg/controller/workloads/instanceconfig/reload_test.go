@@ -44,7 +44,7 @@ func TestReconfigureOptions(t *testing.T) {
 		{"arguments only", "", "", args, &lifecycle.Options{Arguments: args}},
 		{"all", kbappsv1.AllReplicas, "", args, &lifecycle.Options{TargetPodName: "demo-0", Arguments: args}},
 		{"legacy all", "", kbappsv1.AllReplicas, nil, &lifecycle.Options{TargetPodName: "demo-0"}},
-		{"role takes precedence", kbappsv1.RoleSelector, kbappsv1.AllReplicas, args, &lifecycle.Options{Arguments: args}},
+		{"role takes precedence", kbappsv1.RoleSelector, kbappsv1.AllReplicas, args, &lifecycle.Options{TargetPodName: "demo-0", Arguments: args}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			action := &kbappsv1.Action{TargetPodSelector: tc.selector, Exec: &kbappsv1.ExecAction{TargetPodSelector: tc.legacy}}

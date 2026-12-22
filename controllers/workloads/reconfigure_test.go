@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -52,9 +53,12 @@ func TestReconfigureAppliedHash(t *testing.T) {
 	for _, child := range []bool{false, true} {
 		for _, policy := range []kbappsv1.PodUpdatePolicyType{kbappsv1.PreferInPlacePodUpdatePolicyType, kbappsv1.ReCreatePodUpdatePolicyType} {
 			t.Run(fmt.Sprintf("InstanceAPI=%t/%s", child, policy), func(t *testing.T) {
-				checkReconfigureAppliedHash(t, child, policy)
+				checkReconfigureAppliedHash(t, child, policy, false)
 			})
 		}
+		t.Run(fmt.Sprintf("InstanceAPI=%t/reloadBeforeRestart", child), func(t *testing.T) {
+			checkReconfigureAppliedHash(t, child, kbappsv1.PreferInPlacePodUpdatePolicyType, true)
+		})
 	}
 }
 
@@ -66,11 +70,12 @@ func setReloadTarget(t *testing.T, cli client.Client, hash string) {
 	})
 }
 
-func checkReconfigureAppliedHash(t *testing.T, child bool, policy kbappsv1.PodUpdatePolicyType) {
+func checkReconfigureAppliedHash(t *testing.T, child bool, policy kbappsv1.PodUpdatePolicyType, restart bool) {
 	t.Helper()
 	cli, reconcile := newReloadFixture(t, child, 1, true)
 	mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
 		set.Spec.PodUpdatePolicy = policy
+		set.Spec.Configs[0].Restart = ptr.To(restart)
 	})
 	mock := kbacli.NewMockClient(gomock.NewController(t))
 	kbacli.SetMockClient(mock, nil)
@@ -134,7 +139,7 @@ func checkReconfigureAppliedHash(t *testing.T, child bool, policy kbappsv1.PodUp
 	beforeSuccess := len(calls)
 	outcome = nil
 	reconcile(1)
-	if deleted := len(listSetStopPods(t, cli)) == 0; deleted != (policy == kbappsv1.ReCreatePodUpdatePolicyType) {
+	if deleted := len(listSetStopPods(t, cli)) == 0; deleted != (restart || policy == kbappsv1.ReCreatePodUpdatePolicyType) {
 		t.Fatalf("Pod deletion after reload = %t for policy %s", deleted, policy)
 	}
 	reconcile(3)
@@ -143,6 +148,142 @@ func checkReconfigureAppliedHash(t *testing.T, child bool, policy kbappsv1.PodUp
 	status = readSetStop(t, cli).FindInstanceStatus("demo-0")
 	if !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "A" || status.Configs[0].Reconfigure != nil || len(calls) != beforeSuccess+1 || calls[beforeSuccess] != "A" {
 		t.Fatalf("returning to A did not converge, calls=%v status=%+v", calls, status)
+	}
+}
+
+func TestReloadSelectedPod(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		for _, selector := range []kbappsv1.TargetPodSelector{kbappsv1.RoleSelector, kbappsv1.OrdinalSelector} {
+			t.Run(fmt.Sprintf("InstanceAPI=%t/%s", child, selector), func(t *testing.T) {
+				checkSelectedReload(t, child, selector, false)
+			})
+		}
+		t.Run(fmt.Sprintf("InstanceAPI=%t/roleElection", child), func(t *testing.T) {
+			checkSelectedReload(t, child, kbappsv1.RoleSelector, true)
+		})
+	}
+}
+
+func TestReloadAmbiguousOrdinal(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		t.Run(fmt.Sprintf("InstanceAPI=%t", child), func(t *testing.T) {
+			cli, reconcile := newReloadFixture(t, child, 2, true)
+			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+				set.Spec.Instances = []workloads.InstanceTemplate{{Name: "a", Replicas: ptr.To[int32](1)}}
+			})
+			reconcile(4)
+			markSetStopPodsReady(t, cli)
+			reconcile(5)
+			mock := kbacli.NewMockClient(gomock.NewController(t))
+			kbacli.SetMockClient(mock, nil)
+			t.Cleanup(kbacli.UnsetMockClient)
+			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+				cfg := &set.Spec.Configs[0]
+				cfg.ConfigHash = ptr.To("B")
+				cfg.Reconfigure.TargetPodSelector = kbappsv1.OrdinalSelector
+				cfg.Reconfigure.MatchingKey = "0"
+			})
+			var err error
+			if child {
+				_, err = reconcileSetStopParent(cli)
+			} else {
+				r := &InstanceSetReconciler{Client: cli, Scheme: cli.Scheme(), Recorder: record.NewFakeRecorder(1000)}
+				_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(readSetStop(t, cli))})
+			}
+			if err == nil || !strings.Contains(err.Error(), "ambiguous ordinal") {
+				t.Fatalf("expected selector error for demo-0 and demo-a-0, got %v", err)
+			}
+			for _, inst := range listSetStopChildren(t, cli) {
+				if ptr.Deref(inst.Spec.Configs[0].ConfigHash, "") != "A" {
+					t.Fatalf("handed off ambiguous target to %s", inst.Name)
+				}
+			}
+		})
+	}
+}
+
+func checkSelectedReload(t *testing.T, child bool, selector kbappsv1.TargetPodSelector, elect bool) {
+	t.Helper()
+	cli, reconcile := newReloadFixture(t, child, 2, true)
+	if elect {
+		mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+			set.Spec.Roles = []workloads.ReplicaRole{{Name: "primary", UpdatePriority: 2}, {Name: "secondary", UpdatePriority: 1}}
+			set.Spec.MemberUpdateStrategy = ptr.To(workloads.SerialUpdateStrategy)
+		})
+	}
+	reconcile(4)
+	markSetStopPodsReady(t, cli)
+	for _, pod := range listSetStopPods(t, cli) {
+		pod.Labels[constant.RoleLabelKey] = "secondary"
+		if !elect && pod.Name == "demo-0" {
+			pod.Labels[constant.RoleLabelKey] = "primary"
+		}
+		if err := cli.Update(t.Context(), &pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile(5)
+
+	mock := kbacli.NewMockClient(gomock.NewController(t))
+	kbacli.SetMockClient(mock, nil)
+	t.Cleanup(kbacli.UnsetMockClient)
+	args := [][]string{{"time_zone"}, {"sql_mode", ""}}
+	calls := 0
+	outcome := proto.ErrFailed
+	mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+		if !reflect.DeepEqual(req.Arguments, args) {
+			t.Fatalf("got arguments %#v, want %#v", req.Arguments, args)
+		}
+		calls++
+		return proto.ActionResponse{Error: proto.Error2Type(outcome)}, nil
+	}).AnyTimes()
+	mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+		cfg := &set.Spec.Configs[0]
+		cfg.ConfigHash = ptr.To("B")
+		cfg.ReconfigureArgs = args
+		cfg.ReconfigureActionName = "reconfigure-user-main"
+		cfg.Reconfigure.TargetPodSelector = ""
+		cfg.Reconfigure.Exec.TargetPodSelector = kbappsv1.RoleSelector
+		cfg.Reconfigure.Exec.MatchingKey = "primary"
+		if selector == kbappsv1.OrdinalSelector {
+			cfg.Reconfigure.TargetPodSelector = selector
+			cfg.Reconfigure.MatchingKey = "0"
+			cfg.Reconfigure.Exec.MatchingKey = "secondary"
+		}
+	})
+	if elect {
+		reconcile(8)
+		for _, status := range readSetStop(t, cli).Status.InstanceStatus {
+			if calls != 0 || len(status.Configs) != 2 || status.Configs[0].Reconfigure != nil || ptr.Deref(status.Configs[0].ConfigHash, "") != "A" {
+				t.Fatalf("updated without a primary, calls=%d status=%+v", calls, status)
+			}
+		}
+		for _, pod := range listSetStopPods(t, cli) {
+			if pod.Name == "demo-0" {
+				pod.Labels[constant.RoleLabelKey] = "primary"
+				if err := cli.Update(t.Context(), &pod); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	reconcile(12)
+	set := readSetStop(t, cli)
+	selected := set.FindInstanceStatus("demo-0")
+	other := set.FindInstanceStatus("demo-1")
+	if calls < 2 || len(selected.Configs) != 2 || selected.Configs[0].ConfigHash != nil || selected.Configs[0].Reconfigure == nil ||
+		selected.Configs[0].Reconfigure.Result != workloads.ReconfigureFailed || selected.Configs[0].Reconfigure.ConfigHash != "B" {
+		t.Fatalf("expected retries and failure on selected Pod, calls=%d, selected=%+v, other=%+v", calls, selected, other)
+	}
+	if len(other.Configs) != 2 || other.Configs[0].Reconfigure != nil || ptr.Deref(other.Configs[0].ConfigHash, "") != "B" {
+		t.Fatalf("unselected Pod should only receive the configuration: %+v", other)
+	}
+	before := calls
+	outcome = nil
+	reconcile(8)
+	set = readSetStop(t, cli)
+	if calls != before+1 || set.Status.UpdatedReplicas != 2 {
+		t.Fatalf("expected a single successful retry, calls=%d, status=%+v", calls-before, set.Status)
 	}
 }
 

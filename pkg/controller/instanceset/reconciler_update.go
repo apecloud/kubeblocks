@@ -182,6 +182,9 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 			return kubebuilderx.Continue, err
 		}
 		if len(pending) > 0 {
+			if res, err := instanceconfig.CheckReloadTargets(pending, oldPodList); err != nil || res != kubebuilderx.Continue {
+				return res, err
+			}
 			res, err := r.reconfigure(tree, its, pod, pending, updatePolicy == recreatePolicy)
 			if err != nil || res != kubebuilderx.Continue {
 				return res, err

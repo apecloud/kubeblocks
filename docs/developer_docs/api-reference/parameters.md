@@ -1592,7 +1592,9 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Represents the updated revision of the configuration item. This field is optional.</p>
+<p>UpdateRevision records the ComponentParameter generation as a decimal string
+when the controller publishes this template. Templates that the controller
+does not republish can retain an earlier revision.</p>
 </td>
 </tr>
 <tr>
@@ -3651,7 +3653,13 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Represents the outcome of the most recent execution.</p>
+<p>ExecResult reports the execution outcome for this revision. For synchronous
+reloads, <code>ActionFailed</code> indicates an explicit failure and <code>OutcomeUnknown</code>
+indicates an unconfirmed outcome, even if another instance reported failure.
+Attribute either result to the current ComponentParameter generation only
+when <code>status.observedGeneration</code> matches <code>metadata.generation</code>, both the
+ComponentParameter and the configuration item are in <code>FailedAndPause</code>, and
+both <code>updateRevision</code> and <code>currentRevision</code> match that generation in decimal.</p>
 </td>
 </tr>
 <tr>
@@ -3663,7 +3671,8 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Represents the current revision of the configuration item.</p>
+<p>CurrentRevision identifies the template revision that produced this result.
+Compare it with the configuration item&rsquo;s <code>updateRevision</code> before using the result.</p>
 </td>
 </tr>
 <tr>

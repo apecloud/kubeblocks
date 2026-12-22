@@ -421,6 +421,7 @@ func (r *RestoreManager) buildSchedulingSpec(comp *component.SynthesizedComponen
 	}
 }
 
+// GetRestoreObjectMeta returns the original name so upgrades can find existing Restores.
 func (r *RestoreManager) GetRestoreObjectMeta(comp *component.SynthesizedComponent, stage dpv1alpha1.RestoreStage, templateName string) metav1.ObjectMeta {
 	name := fmt.Sprintf("%s-%s-%s-%s", r.Cluster.Name, comp.Name, r.Cluster.UID[:8], strings.ToLower(string(stage)))
 	if templateName != "" {
@@ -440,6 +441,34 @@ func (r *RestoreManager) GetRestoreObjectMeta(comp *component.SynthesizedCompone
 		Namespace: r.Cluster.Namespace,
 		Labels:    r.restoreLabels,
 	}
+}
+
+// RestoreNameForCreate keeps scale-out names compatible with newer controllers.
+// Only scale-out prefixes Restore names with the OpsRequest UID. Component
+// restores still need the Cluster UID segment for release-1.0 Restore Ops.
+func (r *RestoreManager) RestoreNameForCreate(name string) string {
+	if r.RestoreNamePrefix != "" {
+		return constant.ShortenKubeName(name, constant.KubeNameMaxLength)
+	}
+	return constant.ShortenRestoreName(name, string(r.Cluster.UID))
+}
+
+// GetRestore checks the original name first so an upgrade cannot replay a
+// completed stage or replace a running or failed Restore with a new one.
+func (r *RestoreManager) GetRestore(owner client.Object, name string) (*dpv1alpha1.Restore, error) {
+	key := client.ObjectKey{Namespace: r.Cluster.Namespace, Name: name}
+	restore := &dpv1alpha1.Restore{}
+	err := r.Client.Get(r.Ctx, key, restore)
+	if len(name) > constant.KubeNameMaxLength {
+		if apierrors.IsNotFound(err) {
+			key.Name = r.RestoreNameForCreate(name)
+			err = r.Client.Get(r.Ctx, key, restore)
+		}
+		if err == nil && !metav1.IsControlledBy(restore, owner) {
+			return nil, fmt.Errorf("restore %s is not controlled by %s", key, owner.GetName())
+		}
+	}
+	return restore, err
 }
 
 func (r *RestoreManager) initFromAnnotation(comp *component.SynthesizedComponent, compObj *appsv1.Component) (*dpv1alpha1.Backup, error) {
@@ -496,13 +525,17 @@ func (r *RestoreManager) createRestoreAndWait(compObj *appsv1.Component, restore
 		if r.Scheme != nil {
 			_ = controllerutil.SetControllerReference(compObj, restore, r.Scheme)
 		}
-		if err := r.Client.Get(r.Ctx, client.ObjectKeyFromObject(restore), restore); err != nil {
+		existing, err := r.GetRestore(compObj, restore.Name)
+		if err != nil {
 			if !apierrors.IsNotFound(err) {
 				return err
 			}
+			restore.Name = r.RestoreNameForCreate(restore.Name)
 			if err = r.Client.Create(r.Ctx, restore); err != nil && !apierrors.IsAlreadyExists(err) {
 				return err
 			}
+		} else {
+			restore = existing
 		}
 
 		switch restore.Status.Phase {

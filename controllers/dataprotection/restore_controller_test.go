@@ -472,6 +472,8 @@ var _ = Describe("Restore Controller test", func() {
 				}
 				restore := initResourcesAndWaitRestore(true, false, "", dpv1alpha1.RestorePhaseRunning,
 					func(f *testdp.MockRestoreFactory) {
+						const longName = "obce-dp-63dc82c491df461c98fb-restore-oceanbase-9ca0ae69-postready"
+						f.SetName(constant.ShortenRestoreName(longName, "9ca0ae69"))
 						f.SetConnectCredential(testdp.ClusterName).SetJobActionConfig(matchLabels).SetExecActionConfig(matchLabels)
 					}, nil)
 

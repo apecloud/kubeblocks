@@ -127,3 +127,13 @@ func shortHash(raw string) string {
 	_, _ = hasher.Write([]byte(raw))
 	return fmt.Sprintf("%08x", hasher.Sum32())
 }
+
+// ShortenRestoreName keeps the Cluster UID segment used by Restore Ops to
+// distinguish restores of successive clusters with the same name.
+func ShortenRestoreName(raw, clusterUID string) string {
+	if len(raw) <= KubeNameMaxLength {
+		return raw
+	}
+	suffix := "-" + clusterUID[:min(8, len(clusterUID))] + "-" + shortHash(raw)
+	return strings.TrimRight(raw[:KubeNameMaxLength-len(suffix)], "-") + suffix
+}

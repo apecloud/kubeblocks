@@ -396,10 +396,10 @@ func syncReconfigureStatus(ctx Context, target *appsv1.ClusterComponentConfig) S
 		if len(failed) > 0 {
 			reason += fmt.Sprintf(", failed on %v", failed)
 		}
-		return makeStatus(StatusOutcomeUnknown, withReason(reason), withExpected(replicas), withSucceed(updated))
+		return makeStatus(parametersv1alpha1.ExecResultOutcomeUnknown, withReason(reason), withExpected(replicas), withSucceed(updated))
 	}
 	if len(failed) > 0 {
-		return makeStatus(StatusActionFailed, withReason(fmt.Sprintf("reload failed on %v", failed)), withExpected(replicas), withSucceed(updated))
+		return makeStatus(parametersv1alpha1.ExecResultActionFailed, withReason(fmt.Sprintf("reload failed on %v", failed)), withExpected(replicas), withSucceed(updated))
 	}
 	if updated == replicas {
 		return makeStatus(StatusNone, withReason("reconfigure completed"), withExpected(replicas), withSucceed(updated))

@@ -344,8 +344,8 @@ var _ = Describe("Reconfigure Controller", func() {
 				g.Expect(item.ReconcileDetail.ExecResult).To(Equal(want))
 			})).Should(Succeed())
 		}
-		report(workloads.ReconfigureFailed, "ActionFailed")
-		report(workloads.ReconfigureUnknown, "OutcomeUnknown")
+		report(workloads.ReconfigureFailed, parametersv1alpha1.ExecResultActionFailed)
+		report(workloads.ReconfigureUnknown, parametersv1alpha1.ExecResultOutcomeUnknown)
 
 		By("clearing the override and applying the concrete template value")
 		Eventually(testapps.GetAndChangeObj(&testCtx, key, func(cp *parametersv1alpha1.ComponentParameter) {

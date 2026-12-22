@@ -717,7 +717,7 @@ func (r *ReconfigureReconciler) status(rctx *reconcileContext, policy string, st
 		return updatePhase(parametersv1alpha1.CFailedPhase, withFailed(err, true))
 	case reconfigure.StatusRetry:
 		return updatePhase(parametersv1alpha1.CUpgradingPhase)
-	case reconfigure.StatusActionFailed, reconfigure.StatusOutcomeUnknown:
+	case parametersv1alpha1.ExecResultActionFailed, parametersv1alpha1.ExecResultOutcomeUnknown:
 		return updatePhase(parametersv1alpha1.CFailedAndPausePhase, func(result *parameters.Result) {
 			result.Failed, result.Retry = true, false
 		})
@@ -892,7 +892,7 @@ func updateConfigPhaseWithResult(cli client.Client, ctx intctrlutil.RequestCtx, 
 		config.ObjectMeta.Annotations = map[string]string{}
 	}
 
-	if result.Failed && !result.Retry && result.ExecResult != reconfigure.StatusActionFailed && result.ExecResult != reconfigure.StatusOutcomeUnknown {
+	if result.Failed && !result.Retry && result.ExecResult != parametersv1alpha1.ExecResultActionFailed && result.ExecResult != parametersv1alpha1.ExecResultOutcomeUnknown {
 		ctx.Log.Info(fmt.Sprintf("failed to reconcile and disable retry for configmap[%+v]", client.ObjectKeyFromObject(config)))
 		config.ObjectMeta.Annotations[constant.DisableUpgradeInsConfigurationAnnotationKey] = strconv.FormatBool(true)
 	}

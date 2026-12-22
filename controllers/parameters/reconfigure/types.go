@@ -33,8 +33,6 @@ import (
 )
 
 const (
-	StatusActionFailed          = "ActionFailed"
-	StatusOutcomeUnknown        = "OutcomeUnknown"
 	StatusNone           string = "None"           // finished and quit
 	StatusRetry          string = "Retry"          // running
 	StatusFailed         string = "Failed"         // failed and exited

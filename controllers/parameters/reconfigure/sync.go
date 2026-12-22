@@ -59,10 +59,14 @@ func isSyncExec(action *appsv1.Action) bool {
 	return action != nil && action.Exec != nil && !action.NonBlocking
 }
 
-// FileParameters returns the arguments selected by this file's reload policy.
-func (c Context) FileParameters() parametersv1alpha1.ComponentParameters {
+// FileParameters returns the reload arguments and reports static removals
+// skipped by the policy walker, including those that require only a restart.
+func (c Context) FileParameters() (parametersv1alpha1.ComponentParameters, bool) {
 	pd := c.ParametersDef
-	dynamicOnly := parameters.NeedDynamicReloadAction(pd) && !parameters.ReloadStaticParameters(pd)
+	reloadStatic := parameters.ReloadStaticParameters(pd)
+	dynamicOnly := parameters.NeedDynamicReloadAction(pd) && !reloadStatic
+	templateExec := pd.ReloadAction == nil && isSyncExec(c.ConfigTemplate.Reconfigure)
+	removedStatic := false
 	params := make(parametersv1alpha1.ComponentParameters)
 	for _, file := range core.GenerateVisualizedParamsList(c.Patch, []parametersv1alpha1.ComponentConfigDescription{*c.ConfigDescription}) {
 		if file.UpdateType != core.UpdatedType {
@@ -70,22 +74,25 @@ func (c Context) FileParameters() parametersv1alpha1.ComponentParameters {
 		}
 		for _, p := range file.Parameters {
 			dynamic := core.IsDynamicParameter(p.Key, pd)
+			if !dynamic && p.Value == nil {
+				removedStatic = true
+			}
 			if dynamicOnly && !dynamic {
 				continue
 			}
-			if p.Value != nil || (pd.ReloadAction == nil && isSyncExec(c.ConfigTemplate.Reconfigure) && dynamic) {
+			if p.Value != nil || (templateExec && (dynamic || reloadStatic)) {
 				params[p.Key] = p.Value
 			}
 		}
 	}
-	return params
+	return params, removedStatic
 }
 
 func createSyncPolicy(restart bool) func(Context) (Status, error) {
 	return func(ctx Context) (Status, error) {
 		params := ctx.ReloadParameters
 		if params == nil {
-			params = ctx.FileParameters()
+			params, _ = ctx.FileParameters()
 		}
 		if len(params) == 0 {
 			// Legacy reload generation in release-1.1 only happened when there were

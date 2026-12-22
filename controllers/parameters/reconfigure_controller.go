@@ -541,10 +541,10 @@ func (r *ReconfigureReconciler) templateReload(rctx *reconcileContext, tasks []r
 		if task.Policy == reconfigure.RestartPolicy || task.Policy == reconfigure.DynamicReloadAndRestartPolicy {
 			restart = true
 		}
-		// The policy walker skips nulls. Include dynamic removals from
-		// mixed updates even if only a static assignment was detected.
 		if desc := task.Ctx.ConfigDescription; desc != nil {
-			files[desc.Name] = task.Ctx.FileParameters()
+			values, removedStatic := task.Ctx.FileParameters()
+			files[desc.Name] = values
+			restart = restart || removedStatic
 		}
 	}
 	task := r.buildTargetTask(reconfigure.NonePolicy, tpl, rctx)
@@ -602,6 +602,7 @@ func includeCurrentReload(rctx *reconcileContext, ctx reconfigure.Context, files
 	}
 	tpl := &ctx.ConfigTemplate
 	restoreStatic := false
+	missingStatic := make(map[string][]string)
 	for _, desc := range parameters.GetComponentConfigDescriptions(rctx.configDescs, tpl.Name) {
 		pd := rctx.parametersDefs[desc.Name]
 		content, ok := rctx.configMap.Data[desc.Name]
@@ -640,8 +641,23 @@ func includeCurrentReload(rctx *reconcileContext, ctx reconfigure.Context, files
 				restoreStatic = restoreStatic || !dynamic
 			} else if dynamic {
 				files[desc.Name][key] = nil
+			} else {
+				missingStatic[key] = append(missingStatic[key], desc.Name)
 			}
 		}
+	}
+	// A file without a schema can classify every unlisted key as static.
+	// Only infer a removal when no file already accounts for the argument.
+	for _, values := range files {
+		for key := range values {
+			delete(missingStatic, key)
+		}
+	}
+	for key, names := range missingStatic {
+		for _, name := range names {
+			files[name][key] = nil
+		}
+		restoreStatic = true
 	}
 	return restoreStatic, nil
 }

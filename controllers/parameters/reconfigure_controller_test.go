@@ -267,6 +267,28 @@ var _ = Describe("Reconfigure Controller", func() {
 					Expect(target.ReconfigureArgs).To(Equal([][]string{{"max_connections"}}))
 				}
 			}
+
+			By("restarting for a static deletion and forwarding it only when requested")
+			patch.UpdateConfig[testparameters.MysqlConfigFile] = []byte(`{"mysqld":{"static_option":null}}`)
+			pd := &rctx.parametersDefs[testparameters.MysqlConfigFile].Spec
+			pd.MergeReloadAndRestart = nil
+			for _, reloadStatic := range []bool{true, false} {
+				pd.ReloadStaticParamsBeforeRestart = ptr.To(reloadStatic)
+				tasks, err := reconciler.buildReconfigureTasks(templateSpec, rctx, patch, false)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(tasks).To(HaveLen(1))
+				tasks[0].Ctx.ClusterComponent = &appsv1.ClusterComponentSpec{Replicas: 1}
+				_, err = tasks[0].Reconfigure()
+				Expect(err).ToNot(HaveOccurred())
+				target := tasks[0].Ctx.ClusterComponent.Configs[0]
+				Expect(target.Restart).To(HaveValue(BeTrue()))
+				Expect(target.Reconfigure).To(HaveValue(Equal(reloadStatic)))
+				if reloadStatic {
+					Expect(target.ReconfigureArgs).To(Equal([][]string{{"static_option"}}))
+				} else {
+					Expect(target.ReconfigureArgs).To(BeEmpty())
+				}
+			}
 		})
 
 		It("applies failed result options", func() {
@@ -1973,6 +1995,7 @@ type reloadFeedbackCase struct {
 	editBoth, editOther   bool
 	restoreObservation    string
 	restart, reloadStatic bool
+	absentStatic          bool
 }
 
 func TestTemplateReloadFeedback(t *testing.T) {
@@ -1985,6 +2008,8 @@ func TestTemplateReloadFeedback(t *testing.T) {
 		{name: "restore alongside another file", editOther: true},
 		{name: "reload before restart", restart: true},
 		{name: "restore static value before restart", restart: true, reloadStatic: true},
+		{name: "remove static value before restart", restart: true, reloadStatic: true, absentStatic: true},
+		{name: "remove static value alongside another file", restart: true, reloadStatic: true, absentStatic: true, editOther: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.check(t)
@@ -2023,7 +2048,9 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 		initial[extra] = "[mysqld]\nmax_connections=20\n"
 	}
 	if tc.restart {
-		initial[file] += "static_option=OFF\n"
+		if !tc.absentStatic {
+			initial[file] += "static_option=OFF\n"
+		}
 		pd.Spec.MergeReloadAndRestart = ptr.To(false)
 		pd.Spec.ReloadStaticParamsBeforeRestart = ptr.To(tc.reloadStatic)
 	}
@@ -2084,11 +2111,14 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 			sums = checksum(extra) + "," + sums
 		}
 		if tc.reloadStatic {
-			value := "ON"
+			arg := []string{"static_option", "ON"}
 			if cm.Annotations[constant.ConfigurationRevision] == "3" {
-				value = "OFF"
+				arg[1] = "OFF"
+				if tc.absentStatic {
+					arg = arg[:1]
+				}
 			}
-			args = append(args, []string{"static_option", value})
+			args = append(args, arg)
 		}
 		g.Expect(target().ReconfigureArgs).To(Equal(args))
 		g.Expect(target().Variables["KB_CONFIG_FILES_UPDATED"]).To(Equal(sums))

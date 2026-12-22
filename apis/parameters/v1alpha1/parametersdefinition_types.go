@@ -135,6 +135,10 @@ type ParametersDefinitionSpec struct {
 	//   The "all" option is for certain engines that require static parameters to be set
 	//   via SQL statements before they can take effect on restart.
 	//
+	// When true, a synchronous template reconfigure ExecAction receives `[key]` to remove
+	// a static parameter that is no longer in the rendered file. The action runs before
+	// restart, even when this removal is the only change.
+	//
 	// +optional
 	ReloadStaticParamsBeforeRestart *bool `json:"reloadStaticParamsBeforeRestart,omitempty"`
 

@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -53,6 +54,10 @@ var (
 	syncNRestartPolicy = createSyncPolicy(true)
 )
 
+func isSyncExec(action *appsv1.Action) bool {
+	return action != nil && action.Exec != nil && !action.NonBlocking
+}
+
 func createSyncPolicy(restart bool) func(Context) (Status, error) {
 	return func(ctx Context) (Status, error) {
 		var (
@@ -62,7 +67,10 @@ func createSyncPolicy(restart bool) func(Context) (Status, error) {
 			visualizedParams       = core.GenerateVisualizedParamsList(ctx.Patch,
 				[]parametersv1alpha1.ComponentConfigDescription{*ctx.ConfigDescription})
 		)
-		params := make(map[string]string)
+		params := ctx.ReloadParameters
+		if params == nil {
+			params = make(parametersv1alpha1.ComponentParameters)
+		}
 		for _, key := range visualizedParams {
 			if key.UpdateType != core.UpdatedType {
 				continue
@@ -71,8 +79,9 @@ func createSyncPolicy(restart bool) func(Context) (Status, error) {
 				if dynamicAction && !needReloadStaticParams && !core.IsDynamicParameter(p.Key, paramDef) {
 					continue
 				}
-				if p.Value != nil {
-					params[p.Key] = *p.Value
+				// Only the synchronous template Exec contract accepts a name without a value.
+				if p.Value != nil || (paramDef.ReloadAction == nil && isSyncExec(ctx.ConfigTemplate.Reconfigure) && core.IsDynamicParameter(p.Key, paramDef)) {
+					params[p.Key] = p.Value
 				}
 			}
 		}
@@ -99,7 +108,7 @@ func createSyncPolicy(restart bool) func(Context) (Status, error) {
 	}
 }
 
-func submit(ctx Context, parameters map[string]string, restart bool) (Status, error) {
+func submit(ctx Context, parameters parametersv1alpha1.ComponentParameters, restart bool) (Status, error) {
 	var sources [][]appsv1.ClusterComponentConfig
 	if ctx.ClusterComponent != nil {
 		sources = append(sources, ctx.ClusterComponent.Configs)
@@ -142,10 +151,16 @@ func submit(ctx Context, parameters map[string]string, restart bool) (Status, er
 	if !ptr.Equal(config.ConfigHash, ctx.getTargetConfigHash()) {
 		return applyChanges(ctx, config, parameters, restart), nil
 	}
-	return syncReconfigureStatus(ctx), nil
+	// A submitted target may include keys restored from an earlier partial reload.
+	// Keep its complete argument list when the file diff alone is smaller.
+	if !restart && shouldUseTemplateReconfigureAction(ctx, parameters, restart) && isSyncExec(ctx.ConfigTemplate.Reconfigure) &&
+		(!ptr.Deref(config.Reconfigure, false) || len(config.ReconfigureArgs) == 0) {
+		return applyChanges(ctx, config, parameters, restart), nil
+	}
+	return syncReconfigureStatus(ctx, config), nil
 }
 
-func applyChanges(ctx Context, config *appsv1.ClusterComponentConfig, params map[string]string, restart bool) Status {
+func applyChanges(ctx Context, config *appsv1.ClusterComponentConfig, params parametersv1alpha1.ComponentParameters, restart bool) Status {
 	if !shouldBuildLegacyReconfigureAction(ctx, params, restart) && shouldRejectTemplateReconfigureAction(ctx, params, restart) {
 		return makeStatus(StatusFailed, withReason("parameter update reconfigure currently supports only exec actions"))
 	}
@@ -174,7 +189,7 @@ func applyChanges(ctx Context, config *appsv1.ClusterComponentConfig, params map
 	return makeStatus(StatusRetry, withReason("apply configuration changes"), withExpected(int32(ctx.getTargetReplicas())), withSucceed(0))
 }
 
-func buildReconfigureArgs(params map[string]string) [][]string {
+func buildReconfigureArgs(params parametersv1alpha1.ComponentParameters) [][]string {
 	if len(params) == 0 {
 		return nil
 	}
@@ -185,7 +200,11 @@ func buildReconfigureArgs(params map[string]string) [][]string {
 	sort.Strings(keys)
 	args := make([][]string, 0, len(keys))
 	for _, key := range keys {
-		args = append(args, []string{key, params[key]})
+		arg := []string{key}
+		if value := params[key]; value != nil {
+			arg = append(arg, *value)
+		}
+		args = append(args, arg)
 	}
 	return args
 }
@@ -248,7 +267,7 @@ func resolveMountedConfigFilePath(ctx Context, file string) string {
 // shouldBuildLegacyReconfigureAction returns true only when this change should be translated
 // into a config-manager gRPC proxy call. This excludes auto-triggered legacy reloads and the
 // merged-restart case where release-1.1 would restart without issuing a separate sync reload.
-func shouldBuildLegacyReconfigureAction(ctx Context, params map[string]string, restart bool) bool {
+func shouldBuildLegacyReconfigureAction(ctx Context, params parametersv1alpha1.ComponentParameters, restart bool) bool {
 	if len(params) == 0 {
 		// This compatibility path intentionally follows the legacy task-generation
 		// rule from release-1.1: without reloadable params, no standalone reload task
@@ -271,15 +290,15 @@ func shouldBuildLegacyReconfigureAction(ctx Context, params map[string]string, r
 	return true
 }
 
-func shouldUseTemplateReconfigureAction(ctx Context, params map[string]string, restart bool) bool {
+func shouldUseTemplateReconfigureAction(ctx Context, params parametersv1alpha1.ComponentParameters, restart bool) bool {
 	return shouldInvokeTemplateReconfigureAction(ctx, params, restart) && ctx.ConfigTemplate.Reconfigure.Exec != nil
 }
 
-func shouldRejectTemplateReconfigureAction(ctx Context, params map[string]string, restart bool) bool {
+func shouldRejectTemplateReconfigureAction(ctx Context, params parametersv1alpha1.ComponentParameters, restart bool) bool {
 	return shouldInvokeTemplateReconfigureAction(ctx, params, restart) && ctx.ConfigTemplate.Reconfigure.Exec == nil
 }
 
-func shouldInvokeTemplateReconfigureAction(ctx Context, params map[string]string, restart bool) bool {
+func shouldInvokeTemplateReconfigureAction(ctx Context, params parametersv1alpha1.ComponentParameters, restart bool) bool {
 	if len(params) == 0 || ctx.ConfigTemplate.Reconfigure == nil {
 		return false
 	}
@@ -292,7 +311,7 @@ func shouldInvokeTemplateReconfigureAction(ctx Context, params map[string]string
 	return parameters.ReloadStaticParameters(ctx.ParametersDef) || parameters.NeedDynamicReloadAction(ctx.ParametersDef)
 }
 
-func reloadActionToReconfigureAction(ctx Context, params map[string]string) *appsv1.Action {
+func reloadActionToReconfigureAction(ctx Context, params parametersv1alpha1.ComponentParameters) *appsv1.Action {
 	pd := ctx.ParametersDef
 	if pd == nil || pd.ReloadAction == nil || pd.ReloadAction.ShellTrigger == nil {
 		return nil
@@ -315,7 +334,7 @@ func reloadActionToReconfigureAction(ctx Context, params map[string]string) *app
 	}
 }
 
-func legacyConfigManagerRequestParams(ctx Context, params map[string]string) (appsv1.GRPCRequest, error) {
+func legacyConfigManagerRequestParams(ctx Context, params parametersv1alpha1.ComponentParameters) (appsv1.GRPCRequest, error) {
 	paramsData, err := json.Marshal(params)
 	if err != nil {
 		return nil, err
@@ -334,21 +353,52 @@ func resolveConfigFile(desc *parametersv1alpha1.ComponentConfigDescription) stri
 	return desc.Name
 }
 
-func syncReconfigureStatus(ctx Context) Status {
+func syncReconfigureStatus(ctx Context, target *appsv1.ClusterComponentConfig) Status {
 	var (
 		replicas   = int32(ctx.getTargetReplicas())
 		configHash = ctx.getTargetConfigHash()
 	)
+	syncExec := isSyncExec(ctx.ConfigTemplate.Reconfigure) && ptr.Deref(target.Reconfigure, false) && !ptr.Deref(target.Restart, false) &&
+		target.ReconfigureAction == nil && len(target.ReconfigureArgs) != 0
+	if syncExec && (ctx.ITS == nil || ctx.ITS.Status.ObservedGeneration != ctx.ITS.Generation ||
+		!slices.ContainsFunc(ctx.ITS.Spec.Configs, func(cfg workloads.ConfigTemplate) bool {
+			return cfg.Name == ctx.ConfigTemplate.Name && ptr.Equal(cfg.ConfigHash, configHash) &&
+				!ptr.Deref(cfg.Restart, false) && isSyncExec(cfg.Reconfigure) && reflect.DeepEqual(cfg.ReconfigureArgs, target.ReconfigureArgs)
+		})) {
+		return makeStatus(StatusRetry, withReason("waiting for reconfigure target propagation"), withExpected(replicas), withSucceed(0))
+	}
+	var failed, unknown []string
 	updated := int32(0)
 	if ctx.ITS != nil {
 		for _, inst := range ctx.ITS.ActivePresentInstanceStatuses() {
 			idx := slices.IndexFunc(inst.Configs, func(cfg workloads.InstanceConfigStatus) bool {
 				return cfg.Name == ctx.ConfigTemplate.Name
 			})
-			if idx >= 0 && ptr.Equal(inst.Configs[idx].ConfigHash, configHash) {
+			if idx < 0 {
+				continue
+			}
+			cfg := inst.Configs[idx]
+			if failure := cfg.Reconfigure; syncExec && failure != nil && failure.ConfigHash == ptr.Deref(configHash, "") {
+				switch failure.Result {
+				case workloads.ReconfigureFailed:
+					failed = append(failed, inst.PodName)
+				case workloads.ReconfigureUnknown:
+					unknown = append(unknown, inst.PodName)
+				}
+			} else if ptr.Equal(cfg.ConfigHash, configHash) {
 				updated++
 			}
 		}
+	}
+	if len(unknown) > 0 {
+		reason := fmt.Sprintf("reload outcome unknown on %v", unknown)
+		if len(failed) > 0 {
+			reason += fmt.Sprintf(", failed on %v", failed)
+		}
+		return makeStatus(StatusOutcomeUnknown, withReason(reason), withExpected(replicas), withSucceed(updated))
+	}
+	if len(failed) > 0 {
+		return makeStatus(StatusActionFailed, withReason(fmt.Sprintf("reload failed on %v", failed)), withExpected(replicas), withSucceed(updated))
 	}
 	if updated == replicas {
 		return makeStatus(StatusNone, withReason("reconfigure completed"), withExpected(replicas), withSucceed(updated))

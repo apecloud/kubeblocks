@@ -837,9 +837,12 @@ Modifications to any of these parameters require a restart of the process to tak
 <em>(Optional)</em>
 <p>List dynamic parameters.
 Modifications to these parameters trigger a configuration reload without requiring a process restart.
-When parameter updates are applied through a ComponentDefinition config template reconfigure ExecAction,
-the controller invokes the action once for each updated
-parameter and appends the parameter name and value as the last arguments.
+For a synchronous reconfigure ExecAction on a ComponentDefinition config template,
+the controller appends one argument group per changed dynamic parameter.
+<code>[key, value]</code> sets the rendered value, including a value restored from the template
+after clearing an override. <code>[key, &quot;&quot;]</code> sets an empty string.
+<code>[key]</code> removes a parameter that is absent from the rendered file.
+An empty argument list does not request removal.
 If the config volume mount path can be resolved from the workload pod template,
 KubeBlocks also guards the action with the target rendered file checksum.
 When the mount path cannot be resolved, the action is invoked without the checksum guard.
@@ -3368,9 +3371,12 @@ Modifications to any of these parameters require a restart of the process to tak
 <em>(Optional)</em>
 <p>List dynamic parameters.
 Modifications to these parameters trigger a configuration reload without requiring a process restart.
-When parameter updates are applied through a ComponentDefinition config template reconfigure ExecAction,
-the controller invokes the action once for each updated
-parameter and appends the parameter name and value as the last arguments.
+For a synchronous reconfigure ExecAction on a ComponentDefinition config template,
+the controller appends one argument group per changed dynamic parameter.
+<code>[key, value]</code> sets the rendered value, including a value restored from the template
+after clearing an override. <code>[key, &quot;&quot;]</code> sets an empty string.
+<code>[key]</code> removes a parameter that is absent from the rendered file.
+An empty argument list does not request removal.
 If the config volume mount path can be resolved from the workload pod template,
 KubeBlocks also guards the action with the target rendered file checksum.
 When the mount path cannot be resolved, the action is invoked without the checksum guard.

@@ -114,6 +114,16 @@ var _ = ginkgo.Describe("syncPolicy test", func() {
 			}
 		})
 
+		ginkgo.It("distinguishes a removal from setting an empty string in a synchronous template Exec", func() {
+			rctx.ConfigTemplate.Reconfigure = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}}
+			rctx.ParametersDef.DynamicParameters = []string{"a", "b"}
+			rctx.Patch.UpdateConfig[cfgName] = []byte(`{"a":null,"b":""}`)
+			status, err := syncPolicy(rctx)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(status.Status).To(Equal(StatusRetry))
+			Expect(rctx.ClusterComponent.Configs[0].ReconfigureArgs).To(Equal([][]string{{"a"}, {"b", ""}}))
+		})
+
 		ginkgo.It("update cluster spec", func() {
 			ginkgo.By("update cluster spec")
 			status, err := syncPolicy(rctx)
@@ -280,6 +290,8 @@ var _ = ginkgo.Describe("syncPolicy test", func() {
 		})
 
 		ginkgo.It("set reconfigure when sync reload with shell trigger", func() {
+			rctx.ParametersDef.DynamicParameters = []string{"a", "b"}
+			rctx.Patch.UpdateConfig[cfgName] = []byte(`{"a":"c b e f","b":null}`)
 			_, err := syncPolicy(rctx)
 			Expect(err).Should(Succeed())
 			config := rctx.ClusterComponent.Configs[0]
@@ -296,6 +308,7 @@ var _ = ginkgo.Describe("syncPolicy test", func() {
 			params := map[string]string{}
 			Expect(json.Unmarshal([]byte(config.ReconfigureAction.GRPC.Request["params"]), &params)).Should(Succeed())
 			Expect(params).Should(HaveKeyWithValue("a", "c b e f"))
+			Expect(params).ShouldNot(HaveKey("b"))
 			Expect(config.ReconfigureAction.GRPC.Response.Status).Should(Equal("errMessage"))
 			Expect(config.Restart).ShouldNot(BeNil())
 			Expect(*config.Restart).Should(BeFalse())
@@ -424,7 +437,7 @@ func TestShouldBuildLegacyReconfigureAction(t *testing.T) {
 	tests := []struct {
 		name    string
 		ctx     Context
-		params  map[string]string
+		params  parametersv1alpha1.ComponentParameters
 		restart bool
 		want    bool
 	}{
@@ -437,7 +450,7 @@ func TestShouldBuildLegacyReconfigureAction(t *testing.T) {
 				ctx.ParametersDef.ReloadAction.ShellTrigger = nil
 				return ctx
 			}(),
-			params: map[string]string{"a": "b"},
+			params: parametersv1alpha1.ComponentParameters{"a": ptr.To("b")},
 			want:   false,
 		},
 		{
@@ -447,14 +460,14 @@ func TestShouldBuildLegacyReconfigureAction(t *testing.T) {
 				ctx.ParametersDef.ReloadAction.ShellTrigger = nil
 				return ctx
 			}(),
-			params: map[string]string{"a": "b"},
+			params: parametersv1alpha1.ComponentParameters{"a": ptr.To("b")},
 			want:   false,
 		},
 		{
 			name: "sync shell trigger builds grpc action",
 			ctx:  newContext(),
-			params: map[string]string{
-				"a": "b",
+			params: parametersv1alpha1.ComponentParameters{
+				"a": ptr.To("b"),
 			},
 			want: true,
 		},
@@ -465,15 +478,15 @@ func TestShouldBuildLegacyReconfigureAction(t *testing.T) {
 				ctx.ParametersDef.MergeReloadAndRestart = ptr.To(true)
 				return ctx
 			}(),
-			params:  map[string]string{"a": "b"},
+			params:  parametersv1alpha1.ComponentParameters{"a": ptr.To("b")},
 			restart: true,
 			want:    false,
 		},
 		{
 			name: "reload before restart keeps grpc action",
 			ctx:  newContext(),
-			params: map[string]string{
-				"a": "b",
+			params: parametersv1alpha1.ComponentParameters{
+				"a": ptr.To("b"),
 			},
 			restart: true,
 			want:    true,
@@ -529,7 +542,7 @@ func TestApplyChangesToClusterLegacyReconfigure(t *testing.T) {
 			}},
 		}}
 		config := &appsv1.ClusterComponentConfig{Name: ptr.To("my.cnf")}
-		applyChanges(ctx, config, map[string]string{"a": "b"}, false)
+		applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"a": ptr.To("b")}, false)
 		if config.Reconfigure == nil || !*config.Reconfigure {
 			t.Fatalf("expected reconfigure intent to be true")
 		}
@@ -552,7 +565,7 @@ func TestApplyChangesToClusterLegacyReconfigure(t *testing.T) {
 		ctx := newContext()
 		ctx.ParametersDef.MergeReloadAndRestart = ptr.To(true)
 		config := &appsv1.ClusterComponentConfig{Name: ptr.To("my.cnf")}
-		applyChanges(ctx, config, map[string]string{"a": "b"}, true)
+		applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"a": ptr.To("b")}, true)
 		if config.Reconfigure == nil || *config.Reconfigure {
 			t.Fatalf("expected reconfigure intent to be false")
 		}
@@ -659,7 +672,7 @@ func TestApplyChangesToClusterClearsHistoricalRestartFlag(t *testing.T) {
 		Restart: ptr.To(true),
 	}
 
-	applyChanges(ctx, config, map[string]string{"binlog_expire_logs_seconds": "259200"}, false)
+	applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"binlog_expire_logs_seconds": ptr.To("259200")}, false)
 
 	if config.Restart == nil || *config.Restart {
 		t.Fatalf("expected restart to be cleared to false, got %v", config.Restart)
@@ -715,9 +728,9 @@ func TestApplyChangesToClusterTemplateReconfigureArgs(t *testing.T) {
 		},
 	}
 
-	applyChanges(ctx, config, map[string]string{
-		"timeout":   "30",
-		"maxmemory": "1gb",
+	applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{
+		"timeout":   ptr.To("30"),
+		"maxmemory": ptr.To("1gb"),
 	}, false)
 
 	if config.Reconfigure == nil || !*config.Reconfigure {
@@ -788,7 +801,7 @@ func TestApplyChangesToClusterTemplateReconfigureWithRestartSemantics(t *testing
 		}
 		config := &ctx.ClusterComponent.Configs[0]
 
-		applyChanges(ctx, config, map[string]string{"performance_schema": "ON"}, true)
+		applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"performance_schema": ptr.To("ON")}, true)
 
 		if config.Reconfigure == nil || !*config.Reconfigure {
 			t.Fatalf("expected reconfigure intent to be true for reload-before-restart")
@@ -812,7 +825,7 @@ func TestApplyChangesToClusterTemplateReconfigureWithRestartSemantics(t *testing
 		}
 		config := &ctx.ClusterComponent.Configs[0]
 
-		applyChanges(ctx, config, map[string]string{"binlog_expire_logs_seconds": "432000"}, true)
+		applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"binlog_expire_logs_seconds": ptr.To("432000")}, true)
 
 		if config.Reconfigure == nil || !*config.Reconfigure {
 			t.Fatalf("expected reconfigure intent to be true for split mixed update")
@@ -836,7 +849,7 @@ func TestApplyChangesToClusterTemplateReconfigureWithRestartSemantics(t *testing
 		}
 		config := &ctx.ClusterComponent.Configs[0]
 
-		applyChanges(ctx, config, map[string]string{"binlog_expire_logs_seconds": "432000"}, true)
+		applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"binlog_expire_logs_seconds": ptr.To("432000")}, true)
 
 		if config.Reconfigure == nil || *config.Reconfigure {
 			t.Fatalf("expected reconfigure intent to be false when restart absorbs mixed update")
@@ -875,7 +888,7 @@ func TestApplyChangesToClusterTemplateReconfigureWithNonExecAction(t *testing.T)
 			ConfigHash: ptr.To(originalHash),
 		}
 
-		status := applyChanges(ctx, config, map[string]string{"maxmemory": "1gb"}, false)
+		status := applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"maxmemory": ptr.To("1gb")}, false)
 
 		if status.Status != StatusFailed {
 			t.Fatalf("expected status %q, got %q", StatusFailed, status.Status)
@@ -902,7 +915,7 @@ func TestApplyChangesToClusterTemplateReconfigureWithNonExecAction(t *testing.T)
 		ctx.ParametersDef.ReloadStaticParamsBeforeRestart = ptr.To(true)
 		config := &appsv1.ClusterComponentConfig{Name: ptr.To("my.cnf")}
 
-		status := applyChanges(ctx, config, map[string]string{"maxmemory": "1gb"}, true)
+		status := applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"maxmemory": ptr.To("1gb")}, true)
 
 		if status.Status != StatusFailed {
 			t.Fatalf("expected status %q, got %q", StatusFailed, status.Status)
@@ -920,7 +933,7 @@ func TestApplyChangesToClusterTemplateReconfigureWithNonExecAction(t *testing.T)
 		ctx.ParametersDef.MergeReloadAndRestart = ptr.To(true)
 		config := &appsv1.ClusterComponentConfig{Name: ptr.To("my.cnf")}
 
-		status := applyChanges(ctx, config, map[string]string{"maxmemory": "1gb"}, true)
+		status := applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"maxmemory": ptr.To("1gb")}, true)
 
 		if status.Status != StatusRetry {
 			t.Fatalf("expected status %q, got %q", StatusRetry, status.Status)

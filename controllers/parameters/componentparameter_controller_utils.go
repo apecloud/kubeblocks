@@ -533,10 +533,15 @@ func syncImpl(taskCtx *taskContext,
 		return failStatus(err)
 	}
 
+	markMerged(status, revision)
+	return nil
+}
+
+func markMerged(status *parametersv1alpha1.ConfigTemplateItemDetailStatus, revision string) {
 	status.Message = nil
+	status.ReconcileDetail = nil
 	status.Phase = parametersv1alpha1.CMergedPhase
 	status.UpdateRevision = revision
-	return nil
 }
 
 func mergeAndApplyConfig(resourceCtx *render.ResourceCtx, expected, running *corev1.ConfigMap, owner client.Object,
@@ -623,7 +628,10 @@ func updateConfigLabels(obj *corev1.ConfigMap,
 
 func syncStatus(configMap *corev1.ConfigMap, status *parametersv1alpha1.ConfigTemplateItemDetailStatus) (err error) {
 	annotations := configMap.GetAnnotations()
-	// status.CurrentRevision = GetCurrentRevision(annotations)
+	// The ConfigMap may have been published before a failed status write.
+	if revision := annotations[constant.ConfigurationRevision]; revision != "" && revision != status.UpdateRevision {
+		markMerged(status, revision)
+	}
 	revisions := retrieveRevision(annotations)
 	if len(revisions) == 0 {
 		return

@@ -33,6 +33,8 @@ import (
 )
 
 const (
+	StatusActionFailed          = "ActionFailed"
+	StatusOutcomeUnknown        = "OutcomeUnknown"
 	StatusNone           string = "None"           // finished and quit
 	StatusRetry          string = "Retry"          // running
 	StatusFailed         string = "Failed"         // failed and exited
@@ -93,6 +95,7 @@ type Context struct {
 	ConfigDescription *parametersv1alpha1.ComponentConfigDescription
 	ParametersDef     *parametersv1alpha1.ParametersDefinitionSpec
 	Patch             *core.ConfigPatchInfo
+	ReloadParameters  parametersv1alpha1.ComponentParameters
 }
 
 func (c *Context) getTargetConfigHash() *string {

@@ -66,3 +66,17 @@ func TestShortenKubeNameIsDeterministic(t *testing.T) {
 		t.Fatalf("shortened name generation is not deterministic: %s != %s", name1, name2)
 	}
 }
+
+func TestShortenRestoreNameBoundary(t *testing.T) {
+	for _, size := range []int{62, 63, 64} {
+		const suffix = "-9ca0ae69-postready"
+		raw := strings.Repeat("a", size-len(suffix)) + suffix
+		got := ShortenRestoreName(raw, "9ca0ae69-1111-2222-3333-444444444444")
+		if len(got) > KubeNameMaxLength || !strings.Contains(got, "-9ca0ae69-") {
+			t.Fatalf("invalid restore name %q", got)
+		}
+		if size <= KubeNameMaxLength && got != raw {
+			t.Fatalf("got %q, want unchanged name %q", got, raw)
+		}
+	}
+}

@@ -1020,10 +1020,10 @@ func TestHorizontalScalingCreateRestorePreservesPerPodStartingIndex(t *testing.T
 	}
 
 	cluster := &appsv1.Cluster{
-		ObjectMeta: metav1.ObjectMeta{Name: "redis", Namespace: "default", UID: types.UID("cluster1")},
+		ObjectMeta: metav1.ObjectMeta{Name: "redis-cluster-from-backup-12345", Namespace: "default", UID: types.UID("12345678")},
 	}
 	opsRequest := &opsv1alpha1.OpsRequest{
-		ObjectMeta: metav1.ObjectMeta{Name: "scale-out-from-backup", Namespace: "default", UID: types.UID("opsreq1")},
+		ObjectMeta: metav1.ObjectMeta{Name: "scale-out-from-backup", Namespace: "default", UID: types.UID("abcdef01")},
 	}
 	backup := &dpv1alpha1.Backup{
 		ObjectMeta: metav1.ObjectMeta{Name: "redis-backup", Namespace: "default"},
@@ -1063,11 +1063,24 @@ func TestHorizontalScalingCreateRestorePreservesPerPodStartingIndex(t *testing.T
 		restoreMGR := plan.NewRestoreManager(ctx, cli, cluster, scheme, map[string]string{
 			constant.OpsRequestNameLabelKey: opsRequest.Name,
 		}, 1, ordinal)
+		restoreMGR.RestoreNamePrefix = string(opsRequest.UID[:8])
 		err := horizontalScalingOpsHandler{}.createRestore(
 			intctrlutil.RequestCtx{Ctx: ctx, Recorder: record.NewFakeRecorder(1)},
 			cli, opsRes, synthesizedComponent, restoreMGR, componentSpec, backup, "az-a")
 		if err != nil {
 			t.Fatalf("create restore for ordinal %d: %v", ordinal, err)
+		}
+		meta := restoreMGR.GetRestoreObjectMeta(synthesizedComponent, dpv1alpha1.PrepareData, "az-a")
+		restore, err := restoreMGR.GetRestore(opsRequest, meta.Name)
+		if err != nil {
+			t.Fatalf("look up restore for ordinal %d: %v", ordinal, err)
+		}
+		raw := fmt.Sprintf("abcdef01-redis-cluster-from-backup-12345-redis-12345678-preparedata-az-a-%d", ordinal)
+		if want := constant.ShortenKubeName(raw, constant.KubeNameMaxLength); restore.Name != want {
+			t.Fatalf("scale-out restore name = %q, want %q", restore.Name, want)
+		}
+		if restore.Spec.PrepareDataConfig.RestoreVolumeClaimsTemplate.StartingIndex != ordinal {
+			t.Fatalf("unexpected restore %q for ordinal %d", restore.Name, ordinal)
 		}
 	}
 

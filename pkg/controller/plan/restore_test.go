@@ -32,6 +32,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -78,7 +79,7 @@ var _ = Describe("Restore", func() {
 
 	var (
 		randomStr   = testCtx.GetRandomStr()
-		clusterName = "cluster-" + randomStr
+		clusterName string
 
 		now       = metav1.Now()
 		startTime = metav1.Time{Time: now.Add(-time.Hour * 2)}
@@ -116,7 +117,10 @@ var _ = Describe("Restore", func() {
 		testapps.ClearResources(&testCtx, generics.BackupPolicyTemplateSignature, ml)
 	}
 
-	BeforeEach(cleanEnv)
+	BeforeEach(func() {
+		cleanEnv()
+		clusterName = "cluster-" + randomStr
+	})
 
 	AfterEach(cleanEnv)
 
@@ -140,7 +144,7 @@ var _ = Describe("Restore", func() {
 			fullBackupActionSetName string
 		)
 
-		BeforeEach(func() {
+		JustBeforeEach(func() {
 			By("By creating backup policyTemplate ")
 			compDef = testapps.NewComponentDefinitionFactory(compDefName).
 				SetDefaultSpec().
@@ -233,7 +237,7 @@ var _ = Describe("Restore", func() {
 			patchBackupStatus(backup.Status, client.ObjectKeyFromObject(backup))
 		})
 
-		It("Test restore", func() {
+		setRestoreAnnotation := func() {
 			By("restore from backup")
 			restoreFromBackup := fmt.Sprintf(`{"%s": {"name":"%s"}}`, defaultCompName, backup.Name)
 			Expect(testapps.ChangeObj(&testCtx, cluster, func(tmpCluster *appsv1.Cluster) {
@@ -242,6 +246,10 @@ var _ = Describe("Restore", func() {
 				}
 			})).Should(Succeed())
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).Should(Succeed())
+		}
+
+		It("Test restore", func() {
+			setRestoreAnnotation()
 			restoreMGR := NewRestoreManager(ctx, k8sClient, cluster, scheme.Scheme, nil, 3, 0)
 			err := restoreMGR.DoRestore(synthesizedComponent, compObj, true)
 			Expect(intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeNeedWaiting)).Should(BeTrue())
@@ -285,6 +293,97 @@ var _ = Describe("Restore", func() {
 			Eventually(testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(cluster), func(g Gomega, tmpCluster *appsv1.Cluster) {
 				g.Expect(tmpCluster.Annotations[constant.RestoreFromBackupAnnotationKey]).Should(BeEmpty())
 			})).Should(Succeed())
+		})
+
+		When("the original Restore names exceed the label length limit", func() {
+			var prepare, post, shortPrepare, shortPost string
+
+			BeforeEach(func() {
+				clusterName = "restore-" + strings.Repeat("a", 26) + testCtx.GetRandomStr()
+			})
+
+			JustBeforeEach(func() {
+				setRestoreAnnotation()
+				Expect(testapps.ChangeObjStatus(&testCtx, compObj, func() {
+					compObj.Status.Phase = appsv1.RunningComponentPhase
+				})).Should(Succeed())
+				prefix := fmt.Sprintf("%s-%s-%s-", cluster.Name, defaultCompName, cluster.UID[:8])
+				prepare, post = prefix+"preparedata", prefix+"postready"
+				shortPrepare = constant.ShortenRestoreName(prepare, string(cluster.UID))
+				shortPost = constant.ShortenRestoreName(post, string(cluster.UID))
+				DeferCleanup(func() {
+					testapps.ClearResources(&testCtx, generics.RestoreSignature, client.InNamespace(cluster.Namespace),
+						client.MatchingLabels{constant.AppInstanceLabelKey: cluster.Name})
+				})
+			})
+
+			createLegacy := func(name string, phase dpv1alpha1.RestorePhase) {
+				restore := testdp.NewRestoreFactory(cluster.Namespace, name).
+					SetBackup(backup.Name, backup.Namespace).
+					SetOwnerReferences(appsv1.GroupVersion.String(), "Component", compObj).
+					AddLabelsInMap(constant.GetCompLabels(cluster.Name, defaultCompName)).
+					Create(&testCtx).GetObject()
+				Expect(testapps.ChangeObjStatus(&testCtx, restore, func() {
+					restore.Status.Phase = phase
+				})).Should(Succeed())
+			}
+
+			reconcile := func() error {
+				mgr := NewRestoreManager(ctx, k8sClient, cluster, scheme.Scheme, nil, 3, 0)
+				return mgr.DoRestore(synthesizedComponent, compObj, true)
+			}
+
+			checkRetries := func(wantErr intctrlutil.ErrorType, wantNames ...string) {
+				for range 2 {
+					err := reconcile()
+					Expect(intctrlutil.IsTargetError(err, wantErr)).Should(BeTrue(), "unexpected result: %v", err)
+				}
+				list := &dpv1alpha1.RestoreList{}
+				Expect(k8sClient.List(ctx, list, client.InNamespace(cluster.Namespace),
+					client.MatchingLabels{constant.AppInstanceLabelKey: cluster.Name})).Should(Succeed())
+				var names []string
+				for _, r := range list.Items {
+					names = append(names, r.Name)
+					if r.Name == shortPost {
+						Expect(r.Spec.ReadyConfig).NotTo(BeNil())
+					}
+				}
+				Expect(names).To(ConsistOf(wantNames))
+			}
+
+			It("creates distinct short names for both new stages", func() {
+				Expect(intctrlutil.IsTargetError(reconcile(), intctrlutil.ErrorTypeNeedWaiting)).Should(BeTrue())
+				for _, name := range []string{shortPrepare, shortPost} {
+					Expect(validation.IsValidLabelValue(name)).To(BeEmpty())
+					Expect(name).To(ContainSubstring("-" + string(cluster.UID[:8]) + "-"))
+				}
+				Expect(shortPrepare).NotTo(Equal(shortPost))
+				key := client.ObjectKey{Namespace: cluster.Namespace, Name: shortPrepare}
+				Eventually(testapps.GetAndChangeObjStatus(&testCtx, key, func(r *dpv1alpha1.Restore) {
+					Expect(r.Spec.PrepareDataConfig).NotTo(BeNil())
+					r.Status.Phase = dpv1alpha1.RestorePhaseCompleted
+				})).Should(Succeed())
+				checkRetries(intctrlutil.ErrorTypeNeedWaiting, shortPrepare, shortPost)
+			})
+
+			It("only shortens a new postReady after a completed prepareData", func() {
+				createLegacy(prepare, dpv1alpha1.RestorePhaseCompleted)
+				checkRetries(intctrlutil.ErrorTypeNeedWaiting, prepare, shortPost)
+			})
+
+			DescribeTable("preserves an existing prepareData", func(phase dpv1alpha1.RestorePhase, wantErr intctrlutil.ErrorType) {
+				createLegacy(prepare, phase)
+				checkRetries(wantErr, prepare)
+			},
+				Entry("while running", dpv1alpha1.RestorePhaseRunning, intctrlutil.ErrorTypeNeedWaiting),
+				Entry("after failure", dpv1alpha1.RestorePhaseFailed, intctrlutil.ErrorTypeRestoreFailed),
+			)
+
+			It("keeps waiting for an existing postReady", func() {
+				createLegacy(prepare, dpv1alpha1.RestorePhaseCompleted)
+				createLegacy(post, dpv1alpha1.RestorePhaseRunning)
+				checkRetries(intctrlutil.ErrorTypeNeedWaiting, prepare, post)
+			})
 		})
 
 		It("creates prepareData from the base backup when annotation restore references a continuous backup", func() {

@@ -289,6 +289,18 @@ var _ = Describe("Reconfigure Controller", func() {
 					Expect(target.ReconfigureArgs).To(BeEmpty())
 				}
 			}
+
+			By("rejecting conflicting changes explicitly supplied by two files")
+			other := rctx.configDescs[0]
+			other.Name = "extra.cnf"
+			rctx.configDescs = append(rctx.configDescs, other)
+			rctx.parametersDefs[other.Name] = rctx.parametersDefs[testparameters.MysqlConfigFile].DeepCopy()
+			patch.UpdateConfig[testparameters.MysqlConfigFile] = []byte(`{"mysqld":{"max_connections":"100"}}`)
+			for _, value := range []string{`"200"`, "null"} {
+				patch.UpdateConfig[other.Name] = []byte(fmt.Sprintf(`{"mysqld":{"max_connections":%s}}`, value))
+				_, err := reconciler.buildReconfigureTasks(templateSpec, rctx, patch, false)
+				Expect(err).To(MatchError(ContainSubstring(`conflicting reload values for parameter "max_connections"`)))
+			}
 		})
 
 		It("applies failed result options", func() {
@@ -1996,11 +2008,15 @@ type reloadFeedbackCase struct {
 	restoreObservation    string
 	restart, reloadStatic bool
 	absentStatic          bool
+	mandatoryRestart      bool
+	staticListOnly        bool
 }
 
 func TestTemplateReloadFeedback(t *testing.T) {
 	for _, tc := range []reloadFeedbackCase{
 		{name: "single file"},
+		{name: "template requires restart", mandatoryRestart: true},
+		{name: "unrelated static exclusion list", staticListOnly: true, restoreObservation: "pending"},
 		{name: "both files", editBoth: true, restoreObservation: "failed"},
 		{name: "restore pending instance results", restoreObservation: "pending"},
 		{name: "restore pending spec propagation", restoreObservation: "lagging"},
@@ -2023,6 +2039,9 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 	const clusterName, componentName, name, file = "db", "mysql", "config", "my.cnf"
 	template := appsv1.ComponentFileTemplate{Name: name, Template: "template", VolumeName: "config", ExternalManaged: ptr.To(true),
 		Reconfigure: &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}}}
+	if tc.mandatoryRestart {
+		template.RestartOnFileChange = ptr.To(true)
+	}
 	def := &appsv1.ComponentDefinition{ObjectMeta: metav1.ObjectMeta{Name: "mysql"},
 		Spec:   appsv1.ComponentDefinitionSpec{Configs: []appsv1.ComponentFileTemplate{template}},
 		Status: appsv1.ComponentDefinitionStatus{Phase: appsv1.AvailablePhase}}
@@ -2072,6 +2091,10 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 		other.Name = "extra"
 		other.Spec.FileName = extra
 		other.Spec.DynamicParameters = []string{"max_connections"}
+		if tc.staticListOnly {
+			other.Spec.DynamicParameters = nil
+			other.Spec.StaticParameters = []string{"port"}
+		}
 		builder.WithObjects(other)
 		cm.Data[extra] = initial[extra]
 		if tc.editBoth {
@@ -2095,6 +2118,10 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 	target := func() appsv1.ClusterComponentConfig { return cluster.Spec.ComponentSpecs[0].Configs[0] }
 	propagate := func() {
 		cfg := target()
+		if tc.mandatoryRestart {
+			// Apps preserves the template's mandatory restart.
+			cfg.Restart = ptr.To(true)
+		}
 		its.Spec.Configs = []workloads.ConfigTemplate{{Name: name, ConfigHash: cfg.ConfigHash, Restart: cfg.Restart, Parameters: cfg.Variables, ReconfigureArgs: cfg.ReconfigureArgs, Reconfigure: template.Reconfigure}}
 		its.Status.ObservedGeneration = its.Generation
 		g.Expect(cli.Update(ctx, its)).To(Succeed())
@@ -2135,7 +2162,7 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 		{PodName: "db-mysql-1", Configs: []workloads.InstanceConfigStatus{{Name: name, Reconfigure: &workloads.ReconfigureStatus{ConfigHash: *failedHash, Result: workloads.ReconfigureFailed}}}},
 	}
 	propagate()
-	if tc.restart {
+	if tc.restart || tc.mandatoryRestart {
 		its.Spec.Configs[0].Restart = ptr.To(false)
 		g.Expect(cli.Update(ctx, its)).To(Succeed())
 		g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
@@ -2233,7 +2260,7 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 	// Old instance hashes cannot complete the new target before its arguments arrive.
 	g.Expect(cli.Update(ctx, its)).To(Succeed())
 	g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
-	if tc.restart {
+	if tc.restart || tc.mandatoryRestart {
 		// Only the replacement publishes the matching hash for a restart target.
 		its.Status.InstanceStatus[1].Configs[0].ConfigHash = nil
 		propagate()

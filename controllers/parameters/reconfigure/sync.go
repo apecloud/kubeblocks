@@ -368,10 +368,12 @@ func ObserveTarget(ctx Context, target *appsv1.ClusterComponentConfig) Status {
 	)
 	syncExec := isSyncExec(ctx.ConfigTemplate.Reconfigure) && ptr.Deref(target.Reconfigure, false) &&
 		target.ReconfigureAction == nil && len(target.ReconfigureArgs) != 0
+	// Apps preserves a mandatory template restart even for a reload-only request.
+	restart := ptr.Deref(ctx.ConfigTemplate.RestartOnFileChange, false) || ptr.Deref(target.Restart, false)
 	if syncExec && (ctx.ITS == nil || ctx.ITS.Status.ObservedGeneration != ctx.ITS.Generation ||
 		!slices.ContainsFunc(ctx.ITS.Spec.Configs, func(cfg workloads.ConfigTemplate) bool {
 			return cfg.Name == ctx.ConfigTemplate.Name && ptr.Equal(cfg.ConfigHash, configHash) &&
-				ptr.Deref(cfg.Restart, false) == ptr.Deref(target.Restart, false) && isSyncExec(cfg.Reconfigure) &&
+				ptr.Deref(cfg.Restart, false) == restart && isSyncExec(cfg.Reconfigure) &&
 				reflect.DeepEqual(cfg.ReconfigureArgs, target.ReconfigureArgs) &&
 				cfg.Parameters[configFilesUpdated] == target.Variables[configFilesUpdated]
 		})) {

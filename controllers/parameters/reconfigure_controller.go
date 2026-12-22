@@ -23,7 +23,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strconv"
 	"time"
 
@@ -602,7 +604,8 @@ func includeCurrentReload(rctx *reconcileContext, ctx reconfigure.Context, files
 	}
 	tpl := &ctx.ConfigTemplate
 	restoreStatic := false
-	missingStatic := make(map[string][]string)
+	missing := make(map[string][]string)
+	declared := make(map[string][]string)
 	for _, desc := range parameters.GetComponentConfigDescriptions(rctx.configDescs, tpl.Name) {
 		pd := rctx.parametersDefs[desc.Name]
 		content, ok := rctx.configMap.Data[desc.Name]
@@ -639,25 +642,26 @@ func includeCurrentReload(rctx *reconcileContext, ctx reconfigure.Context, files
 			if value, present := values[key]; present {
 				files[desc.Name][key] = ptr.To(value)
 				restoreStatic = restoreStatic || !dynamic
-			} else if dynamic {
-				files[desc.Name][key] = nil
+			} else if len(schema) > 0 || slices.Contains(pd.Spec.DynamicParameters, key) || slices.Contains(pd.Spec.StaticParameters, key) {
+				declared[key] = append(declared[key], desc.Name)
 			} else {
-				missingStatic[key] = append(missingStatic[key], desc.Name)
+				missing[key] = append(missing[key], desc.Name)
 			}
 		}
 	}
-	// A file without a schema can classify every unlisted key as static.
-	// Only infer a removal when no file already accounts for the argument.
+	// Infer removal only for keys absent across the template. Prefer declared
+	// owners over files whose policy merely accepts unlisted keys.
+	maps.Copy(missing, declared)
 	for _, values := range files {
 		for key := range values {
-			delete(missingStatic, key)
+			delete(missing, key)
 		}
 	}
-	for key, names := range missingStatic {
+	for key, names := range missing {
 		for _, name := range names {
 			files[name][key] = nil
+			restoreStatic = restoreStatic || !core.IsDynamicParameter(key, &rctx.parametersDefs[name].Spec)
 		}
-		restoreStatic = true
 	}
 	return restoreStatic, nil
 }

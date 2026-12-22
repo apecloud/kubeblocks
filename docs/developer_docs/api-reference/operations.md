@@ -2411,6 +2411,20 @@ PreCheckResult
 </tr>
 <tr>
 <td>
+<code>parameterFailureGeneration</code><br/>
+<em>
+int64
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>ParameterFailureGeneration records the ComponentParameter generation at which
+a reconfigure action failed. Ops can restore the previous overrides only while
+that generation is current. The restored configuration may advance the generation.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>reason</code><br/>
 <em>
 string
@@ -2418,7 +2432,10 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Provides an explanation for the Component being in its current state.</p>
+<p>Provides an explanation for the Component being in its current state.
+For reconfiguration, ParameterActionFailed indicates pending recovery.
+ParameterRollbackSucceeded, ParameterRollbackFailed and ParameterRollbackUnconfirmed
+describe the recovery outcome. ParameterOutcomeUnknown skips automatic recovery.</p>
 </td>
 </tr>
 <tr>

@@ -4044,6 +4044,13 @@ spec:
                         about this operation.
                       maxLength: 32768
                       type: string
+                    parameterFailureGeneration:
+                      description: |-
+                        ParameterFailureGeneration records the ComponentParameter generation at which
+                        a reconfigure action failed. Ops can restore the previous overrides only while
+                        that generation is current. The restored configuration may advance the generation.
+                      format: int64
+                      type: integer
                     phase:
                       description: Records the current phase of the Component, mirroring
                         `cluster.status.components[componentName].phase`.
@@ -4156,8 +4163,11 @@ spec:
                           rule: has(self.objectKey) || has(self.actionName)
                       type: array
                     reason:
-                      description: Provides an explanation for the Component being
-                        in its current state.
+                      description: |-
+                        Provides an explanation for the Component being in its current state.
+                        For reconfiguration, ParameterActionFailed indicates pending recovery.
+                        ParameterRollbackSucceeded, ParameterRollbackFailed and ParameterRollbackUnconfirmed
+                        describe the recovery outcome. ParameterOutcomeUnknown skips automatic recovery.
                       maxLength: 1024
                       type: string
                   type: object

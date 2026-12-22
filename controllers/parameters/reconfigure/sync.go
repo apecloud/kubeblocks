@@ -158,7 +158,7 @@ func submit(ctx Context, parameters parametersv1alpha1.ComponentParameters, rest
 		config.Variables[configFilesUpdated] != buildUpdatedConfigFileChecksums(ctx)[configFilesUpdated]) {
 		return applyChanges(ctx, config, parameters, restart), nil
 	}
-	return syncReconfigureStatus(ctx, config), nil
+	return ObserveTarget(ctx, config), nil
 }
 
 func applyChanges(ctx Context, config *appsv1.ClusterComponentConfig, params parametersv1alpha1.ComponentParameters, restart bool) Status {
@@ -352,10 +352,12 @@ func resolveConfigFile(desc *parametersv1alpha1.ComponentConfigDescription) stri
 	return desc.Name
 }
 
-func syncReconfigureStatus(ctx Context, target *appsv1.ClusterComponentConfig) Status {
+// ObserveTarget checks the published Apps target against the current workload.
+// The rendered ConfigMap in ctx can already describe a newer target.
+func ObserveTarget(ctx Context, target *appsv1.ClusterComponentConfig) Status {
 	var (
 		replicas   = int32(ctx.getTargetReplicas())
-		configHash = ctx.getTargetConfigHash()
+		configHash = target.ConfigHash
 	)
 	syncExec := isSyncExec(ctx.ConfigTemplate.Reconfigure) && ptr.Deref(target.Reconfigure, false) &&
 		target.ReconfigureAction == nil && len(target.ReconfigureArgs) != 0

@@ -547,13 +547,12 @@ func (r *ReconfigureReconciler) templateReload(rctx *reconcileContext, tasks []r
 			files[desc.Name] = task.Ctx.FileParameters()
 		}
 	}
-	restoreStatic, err := includeCurrentReload(rctx, tpl, files)
+	task := r.buildTargetTask(reconfigure.NonePolicy, tpl, rctx)
+	restoreStatic, err := includeCurrentReload(rctx, task.Ctx, files)
 	if err != nil {
 		return nil, err
 	}
 	restart = restart || restoreStatic
-
-	task := r.buildTargetTask(reconfigure.NonePolicy, tpl, rctx)
 	if restart {
 		task.Policy = reconfigure.RestartPolicy
 	}
@@ -586,7 +585,7 @@ func (r *ReconfigureReconciler) templateReload(rctx *reconcileContext, tasks []r
 
 // An unfinished target can have applied any subset of its arguments. Resolve
 // those keys against each rendered file, even files absent from the new diff.
-func includeCurrentReload(rctx *reconcileContext, tpl *appsv1.ComponentFileTemplate, files map[string]parametersv1alpha1.ComponentParameters) (bool, error) {
+func includeCurrentReload(rctx *reconcileContext, ctx reconfigure.Context, files map[string]parametersv1alpha1.ComponentParameters) (bool, error) {
 	target := independentConfigurationTarget(rctx)
 	if target == nil || !ptr.Deref(target.Reconfigure, false) || target.ReconfigureAction != nil || len(target.ReconfigureArgs) == 0 {
 		return false, nil
@@ -595,11 +594,13 @@ func includeCurrentReload(rctx *reconcileContext, tpl *appsv1.ComponentFileTempl
 	if err != nil {
 		return false, err
 	}
-	// A reload back to the last-applied content can itself have failed.
+	// A restore can match last-applied before the workload has observed it.
+	// Drop its keys from a new diff only after the published action has converged.
 	if ptr.Equal(target.ConfigHash, computeTargetConfigHash(nil, last)) &&
-		!hasReloadError(rctx.its, tpl.Name, *target.ConfigHash) {
+		reconfigure.ObserveTarget(ctx, target).Status == reconfigure.StatusNone {
 		return false, nil
 	}
+	tpl := &ctx.ConfigTemplate
 	restoreStatic := false
 	for _, desc := range parameters.GetComponentConfigDescriptions(rctx.configDescs, tpl.Name) {
 		pd := rctx.parametersDefs[desc.Name]
@@ -643,17 +644,6 @@ func includeCurrentReload(rctx *reconcileContext, tpl *appsv1.ComponentFileTempl
 		}
 	}
 	return restoreStatic, nil
-}
-
-func hasReloadError(its *workloads.InstanceSet, name, hash string) bool {
-	for _, inst := range its.ActivePresentInstanceStatuses() {
-		for _, cfg := range inst.Configs {
-			if cfg.Name == name && cfg.Reconfigure != nil && cfg.Reconfigure.ConfigHash == hash {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (r *ReconfigureReconciler) performUpgrade(rctx *reconcileContext, tasks []reconfigure.Task) (ctrl.Result, error) {

@@ -1971,13 +1971,17 @@ func TestResolveReconfigurePolicyKeepsStaticOnlyUpdateAsRestartWhenMergeIsDisabl
 type reloadFeedbackCase struct {
 	name                  string
 	editBoth, editOther   bool
+	restoreObservation    string
 	restart, reloadStatic bool
 }
 
 func TestTemplateReloadFeedback(t *testing.T) {
 	for _, tc := range []reloadFeedbackCase{
 		{name: "single file"},
-		{name: "both files", editBoth: true},
+		{name: "both files", editBoth: true, restoreObservation: "failed"},
+		{name: "restore pending instance results", restoreObservation: "pending"},
+		{name: "restore pending spec propagation", restoreObservation: "lagging"},
+		{name: "restore already applied", restoreObservation: "applied"},
 		{name: "restore alongside another file", editOther: true},
 		{name: "reload before restart", restart: true},
 		{name: "restore static value before restart", restart: true, reloadStatic: true},
@@ -2015,7 +2019,7 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 	cm.Labels[constant.CMConfigurationSpecProviderLabelKey] = name
 	initial := map[string]string{file: "[mysqld]\nconnect_timeout=10\nsql_mode=STRICT\n"}
 	const extra = "extra.cnf"
-	if tc.editBoth || tc.editOther {
+	if tc.editOther || tc.restoreObservation != "" {
 		initial[extra] = "[mysqld]\nmax_connections=20\n"
 	}
 	if tc.restart {
@@ -2036,7 +2040,7 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 	}
 	its.Spec.Template.Spec.Containers = []corev1.Container{{Name: "mysql", VolumeMounts: []corev1.VolumeMount{{Name: "config", MountPath: "/etc/mysql"}}}}
 	builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, comp, cp, cm, def, pd, its)
-	if tc.editBoth || tc.editOther {
+	if tc.editOther || tc.restoreObservation != "" {
 		other := pd.DeepCopy()
 		other.Name = "extra"
 		other.Spec.FileName = extra
@@ -2150,19 +2154,45 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 	g.Expect(cli.Update(ctx, cm)).To(Succeed())
 	g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
 	checkTarget([][]string{{"connect_timeout", "10"}, {"expire_logs_days"}, {"sql_mode", "STRICT"}}, otherValue)
-	if tc.editBoth {
-		// This target has the last-applied hash, but its reload can still fail.
-		its.Status.InstanceStatus[0].Configs[0] = workloads.InstanceConfigStatus{Name: name, ConfigHash: target().ConfigHash}
-		its.Status.InstanceStatus[1].Configs[0] = workloads.InstanceConfigStatus{Name: name, Reconfigure: &workloads.ReconfigureStatus{
-			ConfigHash: *target().ConfigHash, Result: workloads.ReconfigureFailed,
-		}}
-		propagate()
-		g.Expect(run().ExecResult).To(Equal("ActionFailed"))
+	if tc.restoreObservation != "" {
+		// The restore has the last-applied hash. Only a fully observed target
+		// lets a later update to extra.cnf omit the keys from my.cnf.
+		applied := workloads.InstanceConfigStatus{Name: name, ConfigHash: target().ConfigHash}
+		switch tc.restoreObservation {
+		case "failed":
+			its.Status.InstanceStatus[0].Configs[0] = applied
+			its.Status.InstanceStatus[1].Configs[0] = workloads.InstanceConfigStatus{Name: name, Reconfigure: &workloads.ReconfigureStatus{
+				ConfigHash: *target().ConfigHash, Result: workloads.ReconfigureFailed,
+			}}
+			propagate()
+			g.Expect(run().ExecResult).To(Equal("ActionFailed"))
+		case "pending":
+			its.Status.InstanceStatus[0].Configs[0] = applied
+			its.Status.InstanceStatus[1].Configs[0] = workloads.InstanceConfigStatus{Name: name}
+			propagate()
+			g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
+		case "lagging", "applied":
+			for i := range its.Status.InstanceStatus {
+				its.Status.InstanceStatus[i].Configs[0] = applied
+			}
+			if tc.restoreObservation == "applied" {
+				propagate()
+				g.Expect(run().Phase).To(Equal(parametersv1alpha1.CFinishedPhase))
+			} else {
+				// Old instance hashes alone cannot confirm the current action.
+				g.Expect(cli.Update(ctx, its)).To(Succeed())
+			}
+		}
 		cm.Data[extra] = "[mysqld]\nmax_connections=40\n"
 		cm.Annotations[constant.ConfigurationRevision] = "4"
 		g.Expect(cli.Update(ctx, cm)).To(Succeed())
 		g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
-		checkTarget([][]string{{"connect_timeout", "10"}, {"expire_logs_days"}, {"sql_mode", "STRICT"}}, "40")
+		if tc.restoreObservation == "applied" {
+			g.Expect(target().ReconfigureArgs).To(Equal([][]string{{"max_connections", "40"}}))
+			g.Expect(target().Variables["KB_CONFIG_FILES_UPDATED"]).To(Equal(fmt.Sprintf("/etc/mysql/%s:%x", extra, sha256.Sum256([]byte(cm.Data[extra])))))
+		} else {
+			checkTarget([][]string{{"connect_timeout", "10"}, {"expire_logs_days"}, {"sql_mode", "STRICT"}}, "40")
+		}
 	}
 	version := cluster.ResourceVersion
 	g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))

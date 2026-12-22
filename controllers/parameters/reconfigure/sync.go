@@ -28,6 +28,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
@@ -58,32 +59,33 @@ func isSyncExec(action *appsv1.Action) bool {
 	return action != nil && action.Exec != nil && !action.NonBlocking
 }
 
-func createSyncPolicy(restart bool) func(Context) (Status, error) {
-	return func(ctx Context) (Status, error) {
-		var (
-			paramDef               = ctx.ParametersDef
-			dynamicAction          = parameters.NeedDynamicReloadAction(paramDef)
-			needReloadStaticParams = parameters.ReloadStaticParameters(paramDef)
-			visualizedParams       = core.GenerateVisualizedParamsList(ctx.Patch,
-				[]parametersv1alpha1.ComponentConfigDescription{*ctx.ConfigDescription})
-		)
-		params := ctx.ReloadParameters
-		if params == nil {
-			params = make(parametersv1alpha1.ComponentParameters)
+// FileParameters returns the arguments selected by this file's reload policy.
+func (c Context) FileParameters() parametersv1alpha1.ComponentParameters {
+	pd := c.ParametersDef
+	dynamicOnly := parameters.NeedDynamicReloadAction(pd) && !parameters.ReloadStaticParameters(pd)
+	params := make(parametersv1alpha1.ComponentParameters)
+	for _, file := range core.GenerateVisualizedParamsList(c.Patch, []parametersv1alpha1.ComponentConfigDescription{*c.ConfigDescription}) {
+		if file.UpdateType != core.UpdatedType {
+			continue
 		}
-		for _, key := range visualizedParams {
-			if key.UpdateType != core.UpdatedType {
+		for _, p := range file.Parameters {
+			dynamic := core.IsDynamicParameter(p.Key, pd)
+			if dynamicOnly && !dynamic {
 				continue
 			}
-			for _, p := range key.Parameters {
-				if dynamicAction && !needReloadStaticParams && !core.IsDynamicParameter(p.Key, paramDef) {
-					continue
-				}
-				// Only the synchronous template Exec contract accepts a name without a value.
-				if p.Value != nil || (paramDef.ReloadAction == nil && isSyncExec(ctx.ConfigTemplate.Reconfigure) && core.IsDynamicParameter(p.Key, paramDef)) {
-					params[p.Key] = p.Value
-				}
+			if p.Value != nil || (pd.ReloadAction == nil && isSyncExec(c.ConfigTemplate.Reconfigure) && dynamic) {
+				params[p.Key] = p.Value
 			}
+		}
+	}
+	return params
+}
+
+func createSyncPolicy(restart bool) func(Context) (Status, error) {
+	return func(ctx Context) (Status, error) {
+		params := ctx.ReloadParameters
+		if params == nil {
+			params = ctx.FileParameters()
 		}
 		if len(params) == 0 {
 			// Legacy reload generation in release-1.1 only happened when there were
@@ -151,10 +153,9 @@ func submit(ctx Context, parameters parametersv1alpha1.ComponentParameters, rest
 	if !ptr.Equal(config.ConfigHash, ctx.getTargetConfigHash()) {
 		return applyChanges(ctx, config, parameters, restart), nil
 	}
-	// A submitted target may include keys restored from an earlier partial reload.
-	// Keep its complete argument list when the file diff alone is smaller.
-	if !restart && shouldUseTemplateReconfigureAction(ctx, parameters, restart) && isSyncExec(ctx.ConfigTemplate.Reconfigure) &&
-		(!ptr.Deref(config.Reconfigure, false) || len(config.ReconfigureArgs) == 0) {
+	if ctx.ReloadParameters != nil && (!ptr.Deref(config.Reconfigure, false) ||
+		ptr.Deref(config.Restart, false) != restart || !reflect.DeepEqual(config.ReconfigureArgs, buildReconfigureArgs(parameters)) ||
+		config.Variables[configFilesUpdated] != buildUpdatedConfigFileChecksums(ctx)[configFilesUpdated]) {
 		return applyChanges(ctx, config, parameters, restart), nil
 	}
 	return syncReconfigureStatus(ctx, config), nil
@@ -231,22 +232,20 @@ func mergeReconfigureSystemParameters(vars map[string]string, params map[string]
 }
 
 func buildUpdatedConfigFileChecksums(ctx Context) map[string]string {
-	configFile := resolveConfigFile(ctx.ConfigDescription)
-	if configFile == "" || ctx.ConfigData == nil {
+	var sums []string
+	for file, content := range ctx.ConfigData {
+		if ctx.ConfigDescription != nil && ctx.ConfigDescription.Name != file {
+			continue
+		}
+		if path := resolveMountedConfigFilePath(ctx, file); file != "" && path != "" {
+			sums = append(sums, fmt.Sprintf("%s:%x", path, sha256.Sum256([]byte(content))))
+		}
+	}
+	if len(sums) == 0 {
 		return nil
 	}
-	content, ok := ctx.ConfigData[configFile]
-	if !ok {
-		return nil
-	}
-	path := resolveMountedConfigFilePath(ctx, configFile)
-	if path == "" {
-		return nil
-	}
-	checksum := sha256.Sum256([]byte(content))
-	return map[string]string{
-		configFilesUpdated: fmt.Sprintf("%s:%x", path, checksum),
-	}
+	sort.Strings(sums)
+	return map[string]string{configFilesUpdated: strings.Join(sums, ",")}
 }
 
 func resolveMountedConfigFilePath(ctx Context, file string) string {
@@ -302,7 +301,7 @@ func shouldInvokeTemplateReconfigureAction(ctx Context, params parametersv1alpha
 	if len(params) == 0 || ctx.ConfigTemplate.Reconfigure == nil {
 		return false
 	}
-	if !restart {
+	if !restart || ctx.ReloadParameters != nil {
 		return true
 	}
 	if ctx.ParametersDef == nil {
@@ -358,12 +357,14 @@ func syncReconfigureStatus(ctx Context, target *appsv1.ClusterComponentConfig) S
 		replicas   = int32(ctx.getTargetReplicas())
 		configHash = ctx.getTargetConfigHash()
 	)
-	syncExec := isSyncExec(ctx.ConfigTemplate.Reconfigure) && ptr.Deref(target.Reconfigure, false) && !ptr.Deref(target.Restart, false) &&
+	syncExec := isSyncExec(ctx.ConfigTemplate.Reconfigure) && ptr.Deref(target.Reconfigure, false) &&
 		target.ReconfigureAction == nil && len(target.ReconfigureArgs) != 0
 	if syncExec && (ctx.ITS == nil || ctx.ITS.Status.ObservedGeneration != ctx.ITS.Generation ||
 		!slices.ContainsFunc(ctx.ITS.Spec.Configs, func(cfg workloads.ConfigTemplate) bool {
 			return cfg.Name == ctx.ConfigTemplate.Name && ptr.Equal(cfg.ConfigHash, configHash) &&
-				!ptr.Deref(cfg.Restart, false) && isSyncExec(cfg.Reconfigure) && reflect.DeepEqual(cfg.ReconfigureArgs, target.ReconfigureArgs)
+				ptr.Deref(cfg.Restart, false) == ptr.Deref(target.Restart, false) && isSyncExec(cfg.Reconfigure) &&
+				reflect.DeepEqual(cfg.ReconfigureArgs, target.ReconfigureArgs) &&
+				cfg.Parameters[configFilesUpdated] == target.Variables[configFilesUpdated]
 		})) {
 		return makeStatus(StatusRetry, withReason("waiting for reconfigure target propagation"), withExpected(replicas), withSucceed(0))
 	}

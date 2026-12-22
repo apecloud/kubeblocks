@@ -21,6 +21,7 @@ package parameters
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -235,6 +236,7 @@ var _ = Describe("Reconfigure Controller", func() {
 			}
 
 			tasks, err := reconciler.buildReconfigureTasks(templateSpec, rctx, &parameterscore.ConfigPatchInfo{
+				IsModify: true,
 				UpdateConfig: map[string][]byte{
 					testparameters.MysqlConfigFile: []byte(`{"mysqld":{"max_connections":"200"}}`),
 				},
@@ -242,7 +244,8 @@ var _ = Describe("Reconfigure Controller", func() {
 			Expect(err).Should(Succeed())
 			Expect(tasks).Should(HaveLen(1))
 			Expect(tasks[0].Policy).Should(Equal(reconfigure.SyncDynamicReloadPolicy))
-			Expect(tasks[0].Ctx.ConfigDescription.Name).Should(Equal(testparameters.MysqlConfigFile))
+			Expect(tasks[0].Ctx.ReloadParameters).To(HaveKeyWithValue("max_connections", HaveValue(Equal("200"))))
+			Expect(tasks[0].Ctx.ConfigData).To(HaveKey(testparameters.MysqlConfigFile))
 
 			By("honoring the addon restart policy when the only dynamic change is removal")
 			patch := &parameterscore.ConfigPatchInfo{IsModify: true, UpdateConfig: map[string][]byte{
@@ -313,7 +316,7 @@ var _ = Describe("Reconfigure Controller", func() {
 		itsKey := client.ObjectKeyFromObject(its)
 		Expect(testapps.GetAndChangeObj(&testCtx, itsKey, func(o *workloads.InstanceSet) {
 			o.Spec.Configs = []workloads.ConfigTemplate{{
-				Name: configSpecName, ConfigHash: target.ConfigHash, ReconfigureArgs: target.ReconfigureArgs,
+				Name: configSpecName, ConfigHash: target.ConfigHash, ReconfigureArgs: target.ReconfigureArgs, Parameters: target.Variables,
 				Reconfigure: &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}},
 			}}
 		})()).To(Succeed())
@@ -333,7 +336,12 @@ var _ = Describe("Reconfigure Controller", func() {
 			Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
 				g.Expect(cp.Status.Phase).To(Equal(parametersv1alpha1.CFailedAndPausePhase))
 				g.Expect(cp.Status.Message).To(ContainSubstring(its.Name + "-0"))
-				g.Expect(cp.Status.ConfigurationItemStatus[0].ReconcileDetail.ExecResult).To(Equal(want))
+				g.Expect(cp.Status.ObservedGeneration).To(Equal(cp.Generation))
+				item := cp.Status.ConfigurationItemStatus[0]
+				g.Expect(item.Phase).To(Equal(parametersv1alpha1.CFailedAndPausePhase))
+				g.Expect(item.UpdateRevision).To(Equal(fmt.Sprint(cp.Generation)))
+				g.Expect(item.ReconcileDetail.CurrentRevision).To(Equal(item.UpdateRevision))
+				g.Expect(item.ReconcileDetail.ExecResult).To(Equal(want))
 			})).Should(Succeed())
 		}
 		report(workloads.ReconfigureFailed, "ActionFailed")
@@ -540,7 +548,7 @@ var _ = Describe("Reconfigure Controller", func() {
 			observe := func(index int, observedHashes ...string) {
 				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sets[index]), sets[index])).Should(Succeed())
 				target := components[index].Spec.Configs[0]
-				sets[index].Spec.Configs = []workloads.ConfigTemplate{{Name: configSpecName, ConfigHash: target.ConfigHash, Reconfigure: configSpec.Reconfigure, ReconfigureArgs: target.ReconfigureArgs}}
+				sets[index].Spec.Configs = []workloads.ConfigTemplate{{Name: configSpecName, ConfigHash: target.ConfigHash, Reconfigure: configSpec.Reconfigure, ReconfigureArgs: target.ReconfigureArgs, Parameters: target.Variables}}
 				Expect(k8sClient.Update(ctx, sets[index])).Should(Succeed())
 				sets[index].Status.ObservedGeneration = sets[index].Generation
 				sets[index].Status.InstanceStatus = nil
@@ -1960,11 +1968,31 @@ func TestResolveReconfigurePolicyKeepsStaticOnlyUpdateAsRestartWhenMergeIsDisabl
 	}
 }
 
+type reloadFeedbackCase struct {
+	name                  string
+	editBoth, editOther   bool
+	restart, reloadStatic bool
+}
+
 func TestTemplateReloadFeedback(t *testing.T) {
+	for _, tc := range []reloadFeedbackCase{
+		{name: "single file"},
+		{name: "both files", editBoth: true},
+		{name: "restore alongside another file", editOther: true},
+		{name: "reload before restart", restart: true},
+		{name: "restore static value before restart", restart: true, reloadStatic: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.check(t)
+		})
+	}
+}
+
+func (tc reloadFeedbackCase) check(t *testing.T) {
 	g := NewWithT(t)
 	ctx := context.Background()
 	const clusterName, componentName, name, file = "db", "mysql", "config", "my.cnf"
-	template := appsv1.ComponentFileTemplate{Name: name, Template: "template", ExternalManaged: ptr.To(true),
+	template := appsv1.ComponentFileTemplate{Name: name, Template: "template", VolumeName: "config", ExternalManaged: ptr.To(true),
 		Reconfigure: &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}}}
 	def := &appsv1.ComponentDefinition{ObjectMeta: metav1.ObjectMeta{Name: "mysql"},
 		Spec:   appsv1.ComponentDefinitionSpec{Configs: []appsv1.ComponentFileTemplate{template}},
@@ -1986,6 +2014,15 @@ func TestTemplateReloadFeedback(t *testing.T) {
 	cm.Labels[constant.CMConfigurationTypeLabelKey] = constant.ConfigInstanceType
 	cm.Labels[constant.CMConfigurationSpecProviderLabelKey] = name
 	initial := map[string]string{file: "[mysqld]\nconnect_timeout=10\nsql_mode=STRICT\n"}
+	const extra = "extra.cnf"
+	if tc.editBoth || tc.editOther {
+		initial[extra] = "[mysqld]\nmax_connections=20\n"
+	}
+	if tc.restart {
+		initial[file] += "static_option=OFF\n"
+		pd.Spec.MergeReloadAndRestart = ptr.To(false)
+		pd.Spec.ReloadStaticParamsBeforeRestart = ptr.To(tc.reloadStatic)
+	}
 	applied, err := json.Marshal(initial)
 	g.Expect(err).NotTo(HaveOccurred())
 	cm.Annotations = map[string]string{constant.ConfigurationRevision: "2", constant.LastAppliedConfigAnnotationKey: string(applied)}
@@ -1997,7 +2034,23 @@ func TestTemplateReloadFeedback(t *testing.T) {
 	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, appsv1.AddToScheme, parametersv1alpha1.AddToScheme, workloads.AddToScheme} {
 		g.Expect(add(scheme)).To(Succeed())
 	}
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, comp, cp, cm, def, pd, its).Build()
+	its.Spec.Template.Spec.Containers = []corev1.Container{{Name: "mysql", VolumeMounts: []corev1.VolumeMount{{Name: "config", MountPath: "/etc/mysql"}}}}
+	builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, comp, cp, cm, def, pd, its)
+	if tc.editBoth || tc.editOther {
+		other := pd.DeepCopy()
+		other.Name = "extra"
+		other.Spec.FileName = extra
+		other.Spec.DynamicParameters = []string{"max_connections"}
+		builder.WithObjects(other)
+		cm.Data[extra] = initial[extra]
+		if tc.editBoth {
+			cm.Data[extra] = "[mysqld]\nmax_connections=30\n"
+		}
+	}
+	if tc.restart {
+		cm.Data[file] += "static_option=ON\n"
+	}
+	cli := builder.Build()
 	r := &ReconfigureReconciler{Client: cli, Recorder: record.NewFakeRecorder(20)}
 	run := func() parameters.Result {
 		t.Helper()
@@ -2011,18 +2064,59 @@ func TestTemplateReloadFeedback(t *testing.T) {
 	target := func() appsv1.ClusterComponentConfig { return cluster.Spec.ComponentSpecs[0].Configs[0] }
 	propagate := func() {
 		cfg := target()
-		its.Spec.Configs = []workloads.ConfigTemplate{{Name: name, ConfigHash: cfg.ConfigHash, ReconfigureArgs: cfg.ReconfigureArgs, Reconfigure: template.Reconfigure}}
+		its.Spec.Configs = []workloads.ConfigTemplate{{Name: name, ConfigHash: cfg.ConfigHash, Restart: cfg.Restart, Parameters: cfg.Variables, ReconfigureArgs: cfg.ReconfigureArgs, Reconfigure: template.Reconfigure}}
 		its.Status.ObservedGeneration = its.Generation
 		g.Expect(cli.Update(ctx, its)).To(Succeed())
 	}
 	g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
-	g.Expect(target().ReconfigureArgs).To(Equal([][]string{{"connect_timeout", "20"}, {"expire_logs_days", "1"}, {"sql_mode", ""}}))
+	checkTarget := func(args [][]string, otherValue string) {
+		t.Helper()
+		checksum := func(key string) string {
+			return fmt.Sprintf("/etc/mysql/%s:%x", key, sha256.Sum256([]byte(cm.Data[key])))
+		}
+		sums := checksum(file)
+		if otherValue != "" {
+			args = [][]string{args[0], args[1], {"max_connections", otherValue}, args[2]}
+			sums = checksum(extra) + "," + sums
+		}
+		if tc.reloadStatic {
+			value := "ON"
+			if cm.Annotations[constant.ConfigurationRevision] == "3" {
+				value = "OFF"
+			}
+			args = append(args, []string{"static_option", value})
+		}
+		g.Expect(target().ReconfigureArgs).To(Equal(args))
+		g.Expect(target().Variables["KB_CONFIG_FILES_UPDATED"]).To(Equal(sums))
+		g.Expect(target().Restart).To(HaveValue(Equal(tc.restart)))
+	}
+	otherValue := ""
+	if tc.editBoth {
+		otherValue = "30"
+	}
+	checkTarget([][]string{{"connect_timeout", "20"}, {"expire_logs_days", "1"}, {"sql_mode", ""}}, otherValue)
 	failedHash := target().ConfigHash
 	its.Status.InstanceStatus = []workloads.InstanceStatus{
 		{PodName: "db-mysql-0", Configs: []workloads.InstanceConfigStatus{{Name: name, ConfigHash: failedHash}}},
 		{PodName: "db-mysql-1", Configs: []workloads.InstanceConfigStatus{{Name: name, Reconfigure: &workloads.ReconfigureStatus{ConfigHash: *failedHash, Result: workloads.ReconfigureFailed}}}},
 	}
 	propagate()
+	if tc.restart {
+		its.Spec.Configs[0].Restart = ptr.To(false)
+		g.Expect(cli.Update(ctx, its)).To(Succeed())
+		g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
+		propagate()
+	}
+	if tc.editBoth {
+		its.Spec.Configs[0].ReconfigureArgs = target().ReconfigureArgs[:1]
+		g.Expect(cli.Update(ctx, its)).To(Succeed())
+		g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
+		propagate()
+		its.Spec.Configs[0].Parameters = nil
+		g.Expect(cli.Update(ctx, its)).To(Succeed())
+		g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
+		propagate()
+	}
 	failed := run()
 	g.Expect(failed.Phase).To(Equal(parametersv1alpha1.CFailedAndPausePhase))
 	g.Expect(failed.ExecResult).To(Equal("ActionFailed"))
@@ -2039,11 +2133,37 @@ func TestTemplateReloadFeedback(t *testing.T) {
 	g.Expect(syncStatus(cm, stale)).To(Succeed())
 	g.Expect(stale.Phase).To(Equal(parametersv1alpha1.CFailedAndPausePhase))
 	g.Expect(stale.ReconcileDetail.ExecResult).To(Equal("OutcomeUnknown"))
+	g.Expect(stale.UpdateRevision).To(Equal("2"))
+	g.Expect(stale.ReconcileDetail.CurrentRevision).To(Equal(stale.UpdateRevision))
 	cm.Data = initial
+	if tc.restart && !tc.reloadStatic {
+		// A new static value still requires restart after the dynamic keys are restored.
+		cm.Data[file] = strings.ReplaceAll(initial[file], "static_option=OFF", "static_option=NEW")
+	}
+	if tc.editOther {
+		cm.Data[extra] = "[mysqld]\nmax_connections=30\n"
+		otherValue = "30"
+	} else if tc.editBoth {
+		otherValue = "20"
+	}
 	cm.Annotations[constant.ConfigurationRevision] = "3"
 	g.Expect(cli.Update(ctx, cm)).To(Succeed())
 	g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
-	g.Expect(target().ReconfigureArgs).To(Equal([][]string{{"connect_timeout", "10"}, {"expire_logs_days"}, {"sql_mode", "STRICT"}}))
+	checkTarget([][]string{{"connect_timeout", "10"}, {"expire_logs_days"}, {"sql_mode", "STRICT"}}, otherValue)
+	if tc.editBoth {
+		// This target has the last-applied hash, but its reload can still fail.
+		its.Status.InstanceStatus[0].Configs[0] = workloads.InstanceConfigStatus{Name: name, ConfigHash: target().ConfigHash}
+		its.Status.InstanceStatus[1].Configs[0] = workloads.InstanceConfigStatus{Name: name, Reconfigure: &workloads.ReconfigureStatus{
+			ConfigHash: *target().ConfigHash, Result: workloads.ReconfigureFailed,
+		}}
+		propagate()
+		g.Expect(run().ExecResult).To(Equal("ActionFailed"))
+		cm.Data[extra] = "[mysqld]\nmax_connections=40\n"
+		cm.Annotations[constant.ConfigurationRevision] = "4"
+		g.Expect(cli.Update(ctx, cm)).To(Succeed())
+		g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
+		checkTarget([][]string{{"connect_timeout", "10"}, {"expire_logs_days"}, {"sql_mode", "STRICT"}}, "40")
+	}
 	version := cluster.ResourceVersion
 	g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
 	g.Expect(cluster.ResourceVersion).To(Equal(version))
@@ -2053,6 +2173,15 @@ func TestTemplateReloadFeedback(t *testing.T) {
 	// Old instance hashes cannot complete the new target before its arguments arrive.
 	g.Expect(cli.Update(ctx, its)).To(Succeed())
 	g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
+	if tc.restart {
+		// Only the replacement publishes the matching hash for a restart target.
+		its.Status.InstanceStatus[1].Configs[0].ConfigHash = nil
+		propagate()
+		waiting := run()
+		g.Expect(waiting.Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
+		g.Expect(waiting.SucceedCount).To(Equal(int32(1)))
+		its.Status.InstanceStatus[1].Configs[0].ConfigHash = target().ConfigHash
+	}
 	propagate()
 	g.Expect(run().Phase).To(Equal(parametersv1alpha1.CFinishedPhase))
 	g.Expect(cluster.ResourceVersion).To(Equal(version))

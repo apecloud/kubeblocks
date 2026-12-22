@@ -351,7 +351,11 @@ func (r *ReconfigureReconciler) reconcileUnchangedConfig(rctx *reconcileContext,
 			return intctrlutil.Reconciled()
 		}
 	}
-	return r.performUpgrade(rctx, []reconfigure.Task{task})
+	tasks, err := r.templateReload(rctx, []reconfigure.Task{task}, false)
+	if err != nil {
+		return intctrlutil.RequeueWithError(err, rctx.Log, "failed to resolve current reload parameters")
+	}
+	return r.performUpgrade(rctx, tasks)
 }
 
 func (r *ReconfigureReconciler) buildReconfigureTasks(templateSpec *appsv1.ComponentFileTemplate,
@@ -362,11 +366,7 @@ func (r *ReconfigureReconciler) buildReconfigureTasks(templateSpec *appsv1.Compo
 		return []reconfigure.Task{r.buildTargetTask(reconfigure.RestartPolicy, templateSpec, rctx)}, nil
 	}
 
-	// needReloadAction determines if a reload action is needed based on the ParametersDefinition and ReloadPolicy.
-	needReloadAction := func(pd *parametersv1alpha1.ParametersDefinition, policy reconfigure.Policy) bool {
-		return !forceRestart || (policy == reconfigure.SyncDynamicReloadPolicy && parameters.NeedDynamicReloadAction(&pd.Spec))
-	}
-
+	syncExec := templateSpec != nil && templateSpec.Reconfigure != nil && templateSpec.Reconfigure.Exec != nil && !templateSpec.Reconfigure.NonBlocking
 	var tasks []reconfigure.Task
 	for key, jsonPatch := range patch.UpdateConfig {
 		pd, ok := rctx.parametersDefs[key]
@@ -385,38 +385,19 @@ func (r *ReconfigureReconciler) buildReconfigureTasks(templateSpec *appsv1.Compo
 		if err != nil {
 			return nil, err
 		}
-		if policy == reconfigure.RestartPolicy && pd.Spec.ReloadAction == nil && parameters.NeedDynamicReloadAction(&pd.Spec) &&
-			templateSpec.Reconfigure.Exec != nil && !templateSpec.Reconfigure.NonBlocking && hasDynamicRemoval(patch, configFormat, &pd.Spec) {
-			policy = reconfigure.DynamicReloadAndRestartPolicy
-		}
-		// If a reload action is needed, append a new reload action task to the tasks slice.
-		if needReloadAction(pd, policy) {
-			tasks = append(tasks, r.buildReloadTask(policy, templateSpec, rctx, pd, configFormat, patch))
-		}
-	}
-
-	// If no tasks were added, return a single restart task.
-	if len(tasks) == 0 {
-		return []reconfigure.Task{r.buildTargetTask(reconfigure.RestartPolicy, templateSpec, rctx)}, nil
-	}
-
-	return tasks, nil
-}
-
-// The generic policy walker skips nulls. A removed dynamic key still
-// requires reload when the addon splits reload and restart.
-func hasDynamicRemoval(patch *core.ConfigPatchInfo, desc *parametersv1alpha1.ComponentConfigDescription, pd *parametersv1alpha1.ParametersDefinitionSpec) bool {
-	for _, file := range core.GenerateVisualizedParamsList(patch, []parametersv1alpha1.ComponentConfigDescription{*desc}) {
-		if file.UpdateType != core.UpdatedType {
+		// The template Exec path combines the restart requirement across files.
+		// Keep the file-specific legacy policy for other reloads.
+		if forceRestart && (!syncExec || pd.Spec.ReloadAction != nil) &&
+			(policy != reconfigure.SyncDynamicReloadPolicy || !parameters.NeedDynamicReloadAction(&pd.Spec)) {
 			continue
 		}
-		for _, pair := range file.Parameters {
-			if pair.Value == nil && core.IsDynamicParameter(pair.Key, pd) {
-				return true
-			}
-		}
+		tasks = append(tasks, r.buildReloadTask(policy, templateSpec, rctx, pd, configFormat, patch))
 	}
-	return false
+
+	if len(tasks) == 0 {
+		tasks = append(tasks, r.buildTargetTask(reconfigure.RestartPolicy, templateSpec, rctx))
+	}
+	return r.templateReload(rctx, tasks, forceRestart)
 }
 
 func validateLegacyReloadActionSupport(rctx *reconcileContext, patch *core.ConfigPatchInfo) error {
@@ -544,62 +525,135 @@ func (r *ReconfigureReconciler) updateConfigCMStatus(reqCtx intctrlutil.RequestC
 	return intctrlutil.Reconciled()
 }
 
-// A failed Exec can leave some assignments applied even when Data equals
-// last-applied. Resolve the current target's keys against the rendered file.
-func (r *ReconfigureReconciler) includeCurrentReload(rctx *reconcileContext, task *reconfigure.Task) error {
-	tpl := &task.Ctx.ConfigTemplate
-	if tpl.Reconfigure == nil || tpl.Reconfigure.Exec == nil || tpl.Reconfigure.NonBlocking ||
-		(task.Policy != reconfigure.NonePolicy && task.Policy != reconfigure.SyncDynamicReloadPolicy) {
-		return nil
+// Apps publishes a single hash, action and argument list per template. Collect
+// the files before submitting anything so one file cannot acknowledge another.
+func (r *ReconfigureReconciler) templateReload(rctx *reconcileContext, tasks []reconfigure.Task, restart bool) ([]reconfigure.Task, error) {
+	tpl := &tasks[0].Ctx.ConfigTemplate
+	if tpl.Reconfigure == nil || tpl.Reconfigure.Exec == nil || tpl.Reconfigure.NonBlocking {
+		return tasks, nil
 	}
+
+	files := make(map[string]parametersv1alpha1.ComponentParameters)
+	for _, task := range tasks {
+		if pd := task.Ctx.ParametersDef; pd != nil && pd.ReloadAction != nil {
+			return tasks, nil // Legacy config-manager requests are file-specific.
+		}
+		if task.Policy == reconfigure.RestartPolicy || task.Policy == reconfigure.DynamicReloadAndRestartPolicy {
+			restart = true
+		}
+		// The policy walker skips nulls. Include dynamic removals from
+		// mixed updates even if only a static assignment was detected.
+		if desc := task.Ctx.ConfigDescription; desc != nil {
+			files[desc.Name] = task.Ctx.FileParameters()
+		}
+	}
+	restoreStatic, err := includeCurrentReload(rctx, tpl, files)
+	if err != nil {
+		return nil, err
+	}
+	restart = restart || restoreStatic
+
+	task := r.buildTargetTask(reconfigure.NonePolicy, tpl, rctx)
+	if restart {
+		task.Policy = reconfigure.RestartPolicy
+	}
+	args := make(parametersv1alpha1.ComponentParameters)
+	task.Ctx.ConfigData = make(map[string]string)
+	for file, values := range files {
+		pd := &rctx.parametersDefs[file].Spec
+		if len(values) == 0 || (restart && !parameters.NeedDynamicReloadAction(pd) && !parameters.ReloadStaticParameters(pd)) {
+			continue
+		}
+		for key, value := range values {
+			if old, ok := args[key]; ok && !ptr.Equal(old, value) {
+				return nil, fmt.Errorf("conflicting reload values for parameter %q in template %q", key, tpl.Name)
+			}
+			args[key] = value
+		}
+		if content, ok := rctx.configMap.Data[file]; ok {
+			task.Ctx.ConfigData[file] = content
+		}
+	}
+	if len(args) > 0 {
+		task.Ctx.ReloadParameters = args
+		task.Policy = reconfigure.SyncDynamicReloadPolicy
+		if restart {
+			task.Policy = reconfigure.DynamicReloadAndRestartPolicy
+		}
+	}
+	return []reconfigure.Task{task}, nil
+}
+
+// An unfinished target can have applied any subset of its arguments. Resolve
+// those keys against each rendered file, even files absent from the new diff.
+func includeCurrentReload(rctx *reconcileContext, tpl *appsv1.ComponentFileTemplate, files map[string]parametersv1alpha1.ComponentParameters) (bool, error) {
 	target := independentConfigurationTarget(rctx)
-	if target == nil || ptr.Equal(target.ConfigHash, task.Ctx.ConfigHash) || !ptr.Deref(target.Reconfigure, false) || target.ReconfigureAction != nil ||
-		ptr.Deref(target.Restart, false) || len(target.ReconfigureArgs) == 0 {
-		return nil
+	if target == nil || !ptr.Deref(target.Reconfigure, false) || target.ReconfigureAction != nil || len(target.ReconfigureArgs) == 0 {
+		return false, nil
 	}
 	last, err := getLastVersionConfig(rctx.configMap)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if ptr.Equal(target.ConfigHash, computeTargetConfigHash(nil, last)) {
-		// The ordinary file diff already covers the applied target.
-		return nil
+	// A reload back to the last-applied content can itself have failed.
+	if ptr.Equal(target.ConfigHash, computeTargetConfigHash(nil, last)) &&
+		!hasReloadError(rctx.its, tpl.Name, *target.ConfigHash) {
+		return false, nil
 	}
+	restoreStatic := false
 	for _, desc := range parameters.GetComponentConfigDescriptions(rctx.configDescs, tpl.Name) {
 		pd := rctx.parametersDefs[desc.Name]
-		if pd == nil || pd.Spec.ReloadAction != nil || desc.FileFormatConfig == nil ||
-			(task.Ctx.ConfigDescription != nil && task.Ctx.ConfigDescription.Name != desc.Name) {
-			continue
-		}
 		content, ok := rctx.configMap.Data[desc.Name]
-		if !ok {
+		if !ok || pd == nil || pd.Spec.ReloadAction != nil || desc.FileFormatConfig == nil {
 			continue
 		}
-		keys := parametersv1alpha1.ComponentParameters{}
+		schema := parameters.ResolveConfigParameterSchema(pd, tpl)
+		var values map[string]string
 		for _, arg := range target.ReconfigureArgs {
-			if (len(arg) == 1 || len(arg) == 2) && core.IsDynamicParameter(arg[0], &pd.Spec) {
-				keys[arg[0]] = nil
+			if len(arg) != 1 && len(arg) != 2 {
+				continue
 			}
-		}
-		if len(keys) == 0 {
-			continue
-		}
-		values, err := core.TransformConfigFileToKeyValueMap(desc.Name, rctx.configDescs, []byte(content))
-		if err != nil {
-			return err
-		}
-		for key := range keys {
+			key := arg[0]
+			dynamic := core.IsDynamicParameter(key, &pd.Spec)
+			if !dynamic && !parameters.ReloadStaticParameters(&pd.Spec) {
+				continue
+			}
+			// A static exclusion list can classify keys from other files as dynamic.
+			if _, owns := parameters.FindParameterSchema(schema, core.GetValidFieldName(key)); len(schema) > 0 && !owns {
+				continue
+			}
+			if _, changed := files[desc.Name][key]; changed {
+				continue
+			}
+			if values == nil {
+				values, err = core.TransformConfigFileToKeyValueMap(desc.Name, rctx.configDescs, []byte(content))
+				if err != nil {
+					return false, err
+				}
+			}
+			if files[desc.Name] == nil {
+				files[desc.Name] = make(parametersv1alpha1.ComponentParameters)
+			}
 			if value, present := values[key]; present {
-				keys[key] = ptr.To(value)
+				files[desc.Name][key] = ptr.To(value)
+				restoreStatic = restoreStatic || !dynamic
+			} else if dynamic {
+				files[desc.Name][key] = nil
 			}
 		}
-		if task.Policy == reconfigure.NonePolicy {
-			*task = r.buildReloadTask(reconfigure.SyncDynamicReloadPolicy, tpl, rctx, pd, &desc, &core.ConfigPatchInfo{})
-		}
-		task.Ctx.ReloadParameters = keys
-		return nil
 	}
-	return nil
+	return restoreStatic, nil
+}
+
+func hasReloadError(its *workloads.InstanceSet, name, hash string) bool {
+	for _, inst := range its.ActivePresentInstanceStatuses() {
+		for _, cfg := range inst.Configs {
+			if cfg.Name == name && cfg.Reconfigure != nil && cfg.Reconfigure.ConfigHash == hash {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *ReconfigureReconciler) performUpgrade(rctx *reconcileContext, tasks []reconfigure.Task) (ctrl.Result, error) {
@@ -609,16 +663,14 @@ func (r *ReconfigureReconciler) performUpgrade(rctx *reconcileContext, tasks []r
 		status reconfigure.Status
 	)
 	for _, task := range tasks {
-		if err = r.includeCurrentReload(rctx, &task); err != nil {
-			return intctrlutil.RequeueWithError(err, rctx.Log, "failed to resolve current reload parameters")
-		}
 		policy = string(task.Policy)
 		status, err = task.Reconfigure()
 		if err != nil || status.Status != reconfigure.StatusNone {
 			break
 		}
 	}
-	if (policy == string(reconfigure.NonePolicy) || policy == string(reconfigure.SyncDynamicReloadPolicy)) && err == nil && status.Status == reconfigure.StatusRetry {
+	if err == nil && status.Status == reconfigure.StatusRetry && (policy == string(reconfigure.NonePolicy) ||
+		policy == string(reconfigure.SyncDynamicReloadPolicy) || policy == string(reconfigure.DynamicReloadAndRestartPolicy)) {
 		revision := rctx.configMap.Annotations[constant.ConfigurationRevision]
 		result := parseResult(rctx.configMap.Annotations[core.GenerateRevisionPhaseKey(revision)], revision)
 		if revision != "" && result.Revision == revision && result.Phase == parametersv1alpha1.CFinishedPhase {

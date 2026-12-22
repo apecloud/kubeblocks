@@ -49,6 +49,52 @@ func selectiveReload(config workloads.ConfigTemplate) bool {
 	return selector == kbappsv1.RoleSelector || selector == kbappsv1.OrdinalSelector
 }
 
+// InPlaceReloadRole returns the role that needs an action for this delivery.
+// A replacement Pod starts with the desired configuration independently of role.
+func InPlaceReloadRole(config workloads.ConfigTemplate, policy workloads.PodUpdatePolicyType) string {
+	if policy == kbappsv1.ReCreatePodUpdatePolicyType || ptr.Deref(config.Restart, false) || !synchronousReload(config) ||
+		reloadSelector(config.Reconfigure) != kbappsv1.RoleSelector {
+		return ""
+	}
+	if config.Reconfigure.TargetPodSelector == "" {
+		return config.Reconfigure.Exec.MatchingKey
+	}
+	return config.Reconfigure.MatchingKey
+}
+
+// InvalidateRoleDelivery withdraws a delivery hash before publishing a new
+// role that requires Exec. During an election the previous non-target role
+// can disappear first, so clear its delivery hash before losing that observation.
+func InvalidateRoleDelivery(pod *corev1.Pod, configs []workloads.ConfigTemplate, previous, current string, policy workloads.PodUpdatePolicyType) (bool, error) {
+	if previous == "" || previous == current {
+		return false, nil
+	}
+	var affected []workloads.ConfigTemplate
+	for _, config := range configs {
+		role := InPlaceReloadRole(config, policy)
+		if role != "" && previous != role && (current == "" || current == role) {
+			affected = append(affected, config)
+		}
+	}
+	if len(affected) == 0 {
+		return false, nil
+	}
+	hashes, err := readHashes(pod)
+	if err != nil {
+		return false, err
+	}
+	before := len(hashes)
+	for _, config := range affected {
+		if hashes[config.Name] == ptr.Deref(config.ConfigHash, "") {
+			delete(hashes, config.Name)
+		}
+	}
+	if before == len(hashes) {
+		return false, nil
+	}
+	return true, writeHashes(pod, hashes)
+}
+
 // selectPodReloads narrows the private pending list from ToUpdate. Non-targets
 // keep their configuration delivery and restart policy, without running Exec.
 func selectPodReloads(pending []workloads.ConfigTemplate, pod *corev1.Pod) (kubebuilderx.Result, error) {

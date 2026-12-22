@@ -21,7 +21,6 @@ package instanceset2
 
 import (
 	"k8s.io/apimachinery/pkg/api/equality"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
@@ -66,7 +65,7 @@ func (r *revisionUpdateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kub
 		its.Status.UpdateRevision = updateRevisions[names[len(names)-1]]
 	}
 
-	instances := tree.List(&workloads.Instance{})
+	instances := instancesForStatus(tree, its)
 	updatedReplicas := r.calculateUpdatedReplicas(its, instances)
 	its.Status.UpdatedReplicas = updatedReplicas
 	r.invalidateAffectedInstanceStatus(its, desiredInstances, instances)
@@ -80,10 +79,9 @@ func (r *revisionUpdateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kub
 // a stale UpToDate=true from crossing an InstanceSet generation that changed that instance's Pod,
 // dynamic config, PVC expansion target, or Stop state. Instance readiness and allocation lifecycle are independent.
 func (r *revisionUpdateReconciler) invalidateAffectedInstanceStatus(its *workloads.InstanceSet,
-	desiredInstances map[string]*workloads.Instance, instances []client.Object) {
+	desiredInstances map[string]*workloads.Instance, instances []*workloads.Instance) {
 	currentByName := make(map[string]*workloads.Instance, len(instances))
-	for _, obj := range instances {
-		inst, _ := obj.(*workloads.Instance)
+	for _, inst := range instances {
 		currentByName[inst.Name] = inst
 	}
 	for i := range its.Status.InstanceStatus {
@@ -147,13 +145,12 @@ func volumeExpansionTargetsApplied(current, desired *workloads.Instance) bool {
 	return true
 }
 
-func (r *revisionUpdateReconciler) calculateUpdatedReplicas(its *workloads.InstanceSet, instances []client.Object) int32 {
+func (r *revisionUpdateReconciler) calculateUpdatedReplicas(its *workloads.InstanceSet, instances []*workloads.Instance) int32 {
 	if isStopRequested(its) {
 		return 0
 	}
 	updatedReplicas := int32(0)
-	for i := range instances {
-		inst, _ := instances[i].(*workloads.Instance)
+	for _, inst := range instances {
 		if isInstanceUpdated(its, inst) {
 			updatedReplicas++
 		}

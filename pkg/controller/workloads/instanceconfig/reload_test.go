@@ -63,6 +63,41 @@ func TestUntrackedActionRetainsSelector(t *testing.T) {
 	}
 }
 
+func TestInvalidateRoleDelivery(t *testing.T) {
+	action := &kbappsv1.Action{TargetPodSelector: kbappsv1.RoleSelector, MatchingKey: "primary",
+		Exec: &kbappsv1.ExecAction{TargetPodSelector: kbappsv1.AllReplicas}}
+	configs := []workloads.ConfigTemplate{
+		{Name: "reload", ConfigHash: ptr.To("B"), Reconfigure: action},
+		{Name: "restart", ConfigHash: ptr.To("B"), Reconfigure: action, Restart: ptr.To(true)},
+	}
+	for _, tc := range []struct {
+		from, to string
+		policy   workloads.PodUpdatePolicyType
+		want     bool
+	}{
+		{"", "primary", "", false},
+		{"primary", "primary", "", false},
+		{"primary", "secondary", "", false},
+		{"secondary", "learner", "", false},
+		{"secondary", "primary", kbappsv1.ReCreatePodUpdatePolicyType, false},
+		{"secondary", "primary", "", true},
+		{"secondary", "", "", true},
+	} {
+		pod := &corev1.Pod{}
+		if err := ToPod(configs, pod); err != nil {
+			t.Fatal(err)
+		}
+		changed, err := InvalidateRoleDelivery(pod, configs, tc.from, tc.to, tc.policy)
+		if err != nil || changed != tc.want {
+			t.Fatalf("transition %+v: changed=%t err=%v", tc, changed, err)
+		}
+		pending, err := ToUpdate(configs, pod)
+		if err != nil || (tc.want && (len(pending) != 1 || pending[0].Name != "reload")) || (!tc.want && len(pending) != 0) {
+			t.Fatalf("transition %+v: pending=%v err=%v", tc, pending, err)
+		}
+	}
+}
+
 func TestReloadWithoutAgent(t *testing.T) {
 	pod := &corev1.Pod{}
 	pending := []workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("B"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{}}}}

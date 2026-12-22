@@ -36,6 +36,7 @@ import (
 	kbappsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
+	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	"github.com/apecloud/kubeblocks/pkg/kbagent"
 	kbacli "github.com/apecloud/kubeblocks/pkg/kbagent/client"
@@ -142,6 +143,51 @@ func checkReconfigureAppliedHash(t *testing.T, child bool, policy kbappsv1.PodUp
 	status = readSetStop(t, cli).FindInstanceStatus("demo-0")
 	if !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "A" || status.Configs[0].Reconfigure != nil || len(calls) != beforeSuccess+1 || calls[beforeSuccess] != "A" {
 		t.Fatalf("returning to A did not converge, calls=%v status=%+v", calls, status)
+	}
+}
+
+func TestTemplateReconfigureArguments(t *testing.T) {
+	const action = "reconfigure-user-main"
+	for _, child := range []bool{false, true} {
+		for _, tc := range []struct {
+			name string
+			args [][]string
+		}{
+			{"remove", [][]string{{"expire_logs_days"}}},
+			{"mixed", [][]string{{"time_zone", "+08:00"}, {"expire_logs_days"}, {"sql_mode", ""}}},
+			{"noArguments", nil},
+		} {
+			t.Run(fmt.Sprintf("InstanceAPI=%t/%s", child, tc.name), func(t *testing.T) {
+				cli, reconcile := newReloadFixture(t, child, 1, true)
+				reconcile(4)
+				markSetStopPodsReady(t, cli)
+				reconcile(4)
+
+				mock := kbacli.NewMockClient(gomock.NewController(t))
+				kbacli.SetMockClient(mock, nil)
+				t.Cleanup(kbacli.UnsetMockClient)
+				outcomes := []error{proto.ErrFailed, proto.ErrTimedOut, nil}
+				mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+					if req.Action != lifecycle.UDFActionName(action) || !reflect.DeepEqual(req.Arguments, tc.args) {
+						t.Fatalf("got action %q with arguments %#v, want template action with %#v", req.Action, req.Arguments, tc.args)
+					}
+					err := outcomes[0]
+					outcomes = outcomes[1:]
+					return proto.ActionResponse{Error: proto.Error2Type(err)}, nil
+				}).Times(len(outcomes))
+				mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+					cfg := &set.Spec.Configs[0]
+					cfg.ConfigHash = ptr.To("B")
+					cfg.ReconfigureActionName = action
+					cfg.ReconfigureArgs = tc.args
+				})
+				reconcile(8)
+				status := readSetStop(t, cli).FindInstanceStatus("demo-0")
+				if status == nil || !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "B" || status.Configs[0].Reconfigure != nil {
+					t.Fatalf("template reload did not converge after retry: %+v", status)
+				}
+			})
+		}
 	}
 }
 

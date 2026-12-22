@@ -450,6 +450,16 @@ func (r *RestoreManager) GetRestoreObjectMeta(comp *component.SynthesizedCompone
 	}
 }
 
+// RestoreNameForCreate keeps scale-out names compatible with newer controllers.
+// Only scale-out prefixes Restore names with the OpsRequest UID. Component
+// restores still need the Cluster UID segment for release-1.0 Restore Ops.
+func (r *RestoreManager) RestoreNameForCreate(name string) string {
+	if r.RestoreNamePrefix != "" {
+		return constant.ShortenKubeName(name, constant.KubeNameMaxLength)
+	}
+	return constant.ShortenRestoreName(name, string(r.Cluster.UID))
+}
+
 // GetRestore checks the original name first so an upgrade cannot replay a
 // completed stage or replace a running or failed Restore with a new one.
 func (r *RestoreManager) GetRestore(owner client.Object, name string) (*dpv1alpha1.Restore, error) {
@@ -458,7 +468,7 @@ func (r *RestoreManager) GetRestore(owner client.Object, name string) (*dpv1alph
 	err := r.Client.Get(r.Ctx, key, restore)
 	if len(name) > constant.KubeNameMaxLength {
 		if apierrors.IsNotFound(err) {
-			key.Name = constant.ShortenRestoreName(name, string(r.Cluster.UID))
+			key.Name = r.RestoreNameForCreate(name)
 			err = r.Client.Get(r.Ctx, key, restore)
 		}
 		if err == nil && !metav1.IsControlledBy(restore, owner) {
@@ -527,7 +537,7 @@ func (r *RestoreManager) createRestoreAndWait(compObj *appsv1.Component, restore
 			if !apierrors.IsNotFound(err) {
 				return err
 			}
-			restore.Name = constant.ShortenRestoreName(restore.Name, string(r.Cluster.UID))
+			restore.Name = r.RestoreNameForCreate(restore.Name)
 			if err = r.Client.Create(r.Ctx, restore); err != nil && !apierrors.IsAlreadyExists(err) {
 				return err
 			}

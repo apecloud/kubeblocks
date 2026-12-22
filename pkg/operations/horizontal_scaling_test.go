@@ -1075,7 +1075,11 @@ func TestHorizontalScalingCreateRestorePreservesPerPodStartingIndex(t *testing.T
 		if err != nil {
 			t.Fatalf("look up restore for ordinal %d: %v", ordinal, err)
 		}
-		if len(restore.Name) > constant.KubeNameMaxLength || restore.Spec.PrepareDataConfig.RestoreVolumeClaimsTemplate.StartingIndex != ordinal {
+		raw := fmt.Sprintf("abcdef01-redis-cluster-from-backup-12345-redis-12345678-preparedata-az-a-%d", ordinal)
+		if want := constant.ShortenKubeName(raw, constant.KubeNameMaxLength); restore.Name != want {
+			t.Fatalf("scale-out restore name = %q, want %q", restore.Name, want)
+		}
+		if restore.Spec.PrepareDataConfig.RestoreVolumeClaimsTemplate.StartingIndex != ordinal {
 			t.Fatalf("unexpected restore %q for ordinal %d", restore.Name, ordinal)
 		}
 	}

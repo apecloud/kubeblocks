@@ -235,7 +235,7 @@ func (hs horizontalScalingOpsHandler) createRestore(reqCtx intctrlutil.RequestCt
 	if err := intctrlutil.SetOwnership(opsRes.OpsRequest, restore, scheme, ""); err != nil {
 		return err
 	}
-	restore.Name = constant.ShortenRestoreName(restore.Name, string(opsRes.Cluster.UID))
+	restore.Name = restoreMGR.RestoreNameForCreate(restore.Name)
 	if err := cli.Create(reqCtx.Ctx, restore); err != nil {
 		return err
 	}

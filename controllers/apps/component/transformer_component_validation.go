@@ -28,6 +28,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
+	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	appsutil "github.com/apecloud/kubeblocks/controllers/apps/util"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
@@ -100,9 +101,6 @@ func replicasOutOfLimitError(replicas int32, replicasLimit appsv1.ReplicasLimit)
 
 func validateExternalManagedConfigSources(transCtx *componentTransformContext) error {
 	comp := transCtx.Component
-	if len(comp.Spec.Configs) == 0 {
-		return nil
-	}
 
 	externalManagedTemplates := map[string]component.SynthesizedFileTemplate{}
 	for _, tpl := range transCtx.SynthesizeComponent.FileTemplates {
@@ -127,7 +125,7 @@ func validateExternalManagedConfigSources(transCtx *componentTransformContext) e
 		}
 	}
 	if len(externalManagedConfigs) == 0 {
-		return nil
+		return validateInstanceExternalManagedConfigSources(transCtx)
 	}
 
 	clusterName, err := component.GetClusterName(comp)
@@ -148,7 +146,46 @@ func validateExternalManagedConfigSources(transCtx *componentTransformContext) e
 			return err
 		}
 	}
+	return validateInstanceExternalManagedConfigSources(transCtx)
+}
+
+func validateInstanceExternalManagedConfigSources(transCtx *componentTransformContext) error {
+	comp := transCtx.SynthesizeComponent
+	for _, instance := range comp.Instances {
+		if ptr.Deref(instance.Replicas, int32(1)) == 0 {
+			continue
+		}
+		for _, config := range instance.Configs {
+			if config.ConfigMap == nil || config.ConfigMap.Name == "" || !isInstanceConfigExternalManaged(comp, config) {
+				continue
+			}
+			if isExistingInstanceConfigSource(transCtx.RunningWorkload, instance.Name, config) {
+				continue
+			}
+			if err := validateManagedConfigMapLabels(transCtx, config.ConfigMap.Name, comp.ClusterName, comp.Name); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+func isExistingInstanceConfigSource(its *workloads.InstanceSet, instanceName string, config appsv1.ClusterComponentConfig) bool {
+	if its == nil || instanceName == "" {
+		return false
+	}
+	for _, instance := range its.Spec.Instances {
+		if instance.Name != instanceName {
+			continue
+		}
+		for _, existing := range instance.Configs {
+			if existing.Name == ptr.Deref(config.Name, "") && existing.Volume != nil &&
+				existing.Volume.ConfigMapName == config.ConfigMap.Name {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isExistingExternalManagedConfigSource(transCtx *componentTransformContext, config appsv1.ClusterComponentConfig, tpl component.SynthesizedFileTemplate) bool {

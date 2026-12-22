@@ -204,6 +204,9 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 		if err := updateHAConfigIfNecessary(reqCtx, cli, opsRes.OpsRequest, "true"); err != nil {
 			return 0, err
 		}
+		if errors.Is(err, errOpsTimedOut) {
+			return 0, abortTimedOutOps(reqCtx, cli, opsRes)
+		}
 		message := "Aborted because the Cluster spec fields managed by this OpsRequest were overwritten"
 		if err != nil {
 			message = err.Error()
@@ -286,29 +289,12 @@ func opsTimeRemaining(ops *opsv1alpha1.OpsRequest) (time.Duration, error) {
 }
 
 func abortTimedOutOps(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
-	ops := opsRes.OpsRequest
 	message := "Aborted due to exceeding the specified timeout period (timeoutSeconds)"
-	if ops.Spec.Type == opsv1alpha1.ReconfiguringType {
-		updated := ops.DeepCopy()
-		for name, result := range updated.Status.Components {
-			if result.Reason == parameterActionFailed {
-				setParameterResult(reqCtx.Ctx, &updated.Status, name, parameterRollbackUnconfirmed,
-					result.Message+"; rollback not confirmed before timeout")
-			}
-		}
-		if failures := savedReloadFailures(updated); len(failures) > 0 {
-			// After dequeue a saved reload failure would otherwise be replayed
-			// as Failed if the timeout status write was interrupted.
-			condition := opsv1alpha1.NewAbortedCondition(reconfigureStatusMessage(reqCtx.Ctx, message+": "+strings.Join(failures, "; ")))
-			updated.SetStatusCondition(*condition)
-			updated.Status.Phase = opsv1alpha1.OpsAbortedPhase
-			updated.Status.CompletionTimestamp = metav1.Now()
-			if err := cli.Status().Patch(reqCtx.Ctx, updated, client.MergeFromWithOptions(ops, client.MergeFromWithOptimisticLock{})); err != nil {
-				return err
-			}
-			*ops = *updated
-			recordOpsEvents(opsRes, []*metav1.Condition{condition})
-			return DequeueOpsRequestInClusterAnnotation(reqCtx.Ctx, cli, opsRes)
+	if opsRes.OpsRequest.Spec.Type == opsv1alpha1.ReconfiguringType {
+		var err error
+		message, err = recordReconfigureTimeout(reqCtx.Ctx, cli, opsRes.OpsRequest, message)
+		if err != nil {
+			return err
 		}
 	}
 	return PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsAbortedPhase, opsv1alpha1.NewAbortedCondition(message))

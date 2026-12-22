@@ -84,6 +84,10 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 	case opsv1alpha1.OpsRunningPhase, opsv1alpha1.OpsSucceedPhase:
 		return r.syncReconfigureForOps(reqCtx, cli, resource, opsDeepCopy, phase)
 	case opsv1alpha1.OpsFailedPhase:
+		// A late execution result must not cancel the requests behind us.
+		if _, err := opsTimeRemaining(resource.OpsRequest); err != nil && hasReloadOutcome(resource.OpsRequest) {
+			return opsv1alpha1.OpsAbortedPhase, 0, err
+		}
 		msg = "reconfigure failed: " + msg
 	}
 	return phase, 0, intctrlutil.NewFatalError(reconfigureStatusMessage(reqCtx.Ctx, msg))
@@ -174,7 +178,8 @@ func (r *reconfigureAction) prepareSubmissions(ctx context.Context, cli client.C
 }
 
 func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli client.Client, resource *OpsResource) (opsv1alpha1.OpsPhase, string, error) {
-	tracked := trackedReconfigureTargets(resource.OpsRequest.Status)
+	ops := resource.OpsRequest
+	tracked := trackedReconfigureTargets(ops.Status)
 	if len(tracked) == 0 {
 		return r.aggregatePhase(reqCtx, cli, resource)
 	}
@@ -185,19 +190,21 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 	}
 	if !canRollback {
 		// A cached Running request may already have a terminal status.
-		if err := checkReconfigureVersion(reqCtx.Ctx, cli, resource.OpsRequest); err != nil {
+		if err := checkReconfigureVersion(reqCtx.Ctx, cli, ops); err != nil {
 			return "", "", err
-		}
-		// Dequeue precedes the terminal status patch. A later request can
-		// already have replaced the inputs and results of every component.
-		if failures := savedReloadFailures(resource.OpsRequest); len(failures) > 0 {
-			return opsv1alpha1.OpsFailedPhase, strings.Join(failures, "; "), nil
 		}
 	}
 
-	targets, missing, err := r.resolveTargets(reqCtx.Ctx, cli, resource)
-	if err != nil {
-		return "", "", err
+	// After dequeue, only the persisted reload outcomes still belong to
+	// this request. Other components may already be applying a successor.
+	replay := !canRollback && hasReloadOutcome(ops)
+	var targets map[string]reconfigureTarget
+	var missing []string
+	if !replay {
+		targets, missing, err = r.resolveTargets(reqCtx.Ctx, cli, resource)
+		if err != nil {
+			return "", "", err
+		}
 	}
 	var failures, conflicts, blocked []string
 	for _, name := range missing {
@@ -209,14 +216,16 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 	for _, name := range slices.Sorted(maps.Keys(tracked)) {
 		state := targetAborted
 		message := fmt.Sprintf("component %s is no longer targeted", name)
-		result := resource.OpsRequest.Status.Components[name]
+		result := ops.Status.Components[name]
 		if isReloadOutcome(result.Reason) {
 			state, message = targetFailed, result.Message
+		} else if replay {
+			continue
 		} else if target, found := targets[name]; found {
 			state, message, err = r.reconcileTarget(reqCtx.Ctx, cli, resource, name, target, canRollback)
 		}
 		if state == targetAborted && result.Reason == parameterActionFailed {
-			state, message, err = finishReloadFailure(reqCtx.Ctx, cli, resource.OpsRequest, name, parameterRollbackUnconfirmed, message)
+			state, message, err = finishReloadFailure(reqCtx.Ctx, cli, ops, name, parameterRollbackUnconfirmed, message)
 		}
 		if err != nil {
 			return "", "", err
@@ -230,7 +239,7 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 			failures = append(failures, fmt.Sprintf("%s: %s", name, message))
 		case targetAborted:
 			if result.Reason != parameterConflict && result.Reason != parameterSubmissionUnconfirmed {
-				if err := saveParameterResult(reqCtx.Ctx, cli, resource.OpsRequest, name, parameterConflict, message); err != nil {
+				if err := saveParameterResult(reqCtx.Ctx, cli, ops, name, parameterConflict, message); err != nil {
 					return "", "", err
 				}
 			}
@@ -420,11 +429,12 @@ func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Clie
 	return state, message, nil
 }
 
-// A paused configuration can also mean an unsupported policy. Only a
-// matching execution result identifies a reload failure. Unknown takes
-// precedence because an action may still be running on another instance.
+// A pause alone can mean an unsupported policy. Only consume execution
+// results for the observed target. Unknown takes precedence across items.
+// TODO(#11233): use the exported Parameters result constants once available
+// on the Ops base branch.
 func reloadFailure(cp *parametersv1alpha1.ComponentParameter) (string, string) {
-	if cp.Status.Phase != parametersv1alpha1.CFailedAndPausePhase {
+	if cp.Status.Phase != parametersv1alpha1.CFailedAndPausePhase || cp.Status.ObservedGeneration != cp.Generation {
 		return "", ""
 	}
 	revision := strconv.FormatInt(cp.Generation, 10)
@@ -457,15 +467,34 @@ func isReloadOutcome(reason string) bool {
 	}
 }
 
-func savedReloadFailures(ops *opsv1alpha1.OpsRequest) []string {
+func hasReloadOutcome(ops *opsv1alpha1.OpsRequest) bool {
+	for _, result := range ops.Status.Components {
+		if isReloadOutcome(result.Reason) {
+			return true
+		}
+	}
+	return false
+}
+
+func recordReconfigureTimeout(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest, timeout string) (string, error) {
 	var failures []string
 	for _, name := range slices.Sorted(maps.Keys(ops.Status.Components)) {
 		result := ops.Status.Components[name]
-		if isReloadOutcome(result.Reason) {
+		switch {
+		case result.Reason == parameterActionFailed:
+			_, message, err := finishReloadFailure(ctx, cli, ops, name, parameterRollbackUnconfirmed, "rollback not confirmed before timeout")
+			if err != nil {
+				return "", err
+			}
+			failures = append(failures, name+": "+message)
+		case isReloadOutcome(result.Reason):
 			failures = append(failures, name+": "+result.Message)
 		}
 	}
-	return failures
+	if len(failures) == 0 {
+		return timeout, nil
+	}
+	return reconfigureStatusMessage(ctx, timeout+": "+strings.Join(failures, "; ")), nil
 }
 
 func finishReloadFailure(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest,

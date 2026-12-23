@@ -455,6 +455,33 @@ func TestObserveTargetDiagnostics(t *testing.T) {
 	g.Expect(mixed.Reason).To(HaveSuffix("..., failed on db-1"))
 	g.Expect(len(mixed.Reason)).To(BeNumerically("<=", 4096))
 	g.Expect(utf8.ValidString(mixed.Reason)).To(BeTrue())
+
+	// Two long addon diagnostics must not crowd out a third affected Pod.
+	long := "option: " + strings.Repeat("拒绝", 168)
+	ctx.ITS.Status.InstanceStatus = []workloads.InstanceStatus{
+		instance("db-2", "current", workloads.ReconfigureFailed, "another: denied"),
+		instance("db-1", "current", workloads.ReconfigureFailed, long),
+		instance("db-0", "current", workloads.ReconfigureFailed, long),
+	}
+	group := ObserveTarget(ctx, target)
+	g.Expect(group.Reason).To(ContainSubstring("db-0: option: 拒绝"))
+	g.Expect(group.Reason).To(ContainSubstring("db-1: option: 拒绝"))
+	g.Expect(group.Reason).To(ContainSubstring("db-2: another: denied"))
+	g.Expect(utf8.ValidString(group.Reason)).To(BeTrue())
+
+	ctx.ITS.Status.InstanceStatus = nil
+	ctx.ClusterComponent.Replicas = 20
+	for i := range 10 {
+		ctx.ITS.Status.InstanceStatus = append(ctx.ITS.Status.InstanceStatus,
+			instance(fmt.Sprintf("db-%d", i), "current", workloads.ReconfigureFailed, long),
+			instance(fmt.Sprintf("db-%d", i+10), "current", workloads.ReconfigureUnknown, long))
+	}
+	large := ObserveTarget(ctx, target)
+	g.Expect(large.Status).To(Equal(parametersv1alpha1.ExecResultOutcomeUnknown))
+	g.Expect(large.Reason).To(ContainSubstring("db-10: option: 拒绝"))
+	g.Expect(large.Reason).To(ContainSubstring("db-0: option: 拒绝"))
+	g.Expect(len(large.Reason)).To(BeNumerically("<=", 4096))
+	g.Expect(utf8.ValidString(large.Reason)).To(BeTrue())
 }
 
 func TestShouldBuildLegacyReconfigureAction(t *testing.T) {

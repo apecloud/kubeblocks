@@ -368,7 +368,7 @@ func (r *ReconfigureReconciler) buildReconfigureTasks(templateSpec *appsv1.Compo
 		return []reconfigure.Task{r.buildTargetTask(reconfigure.RestartPolicy, templateSpec, rctx)}, nil
 	}
 
-	syncExec := templateSpec != nil && templateSpec.Reconfigure != nil && templateSpec.Reconfigure.Exec != nil && !templateSpec.Reconfigure.NonBlocking
+	syncExec := templateSpec != nil && reconfigure.IsSyncExec(templateSpec.Reconfigure)
 	var tasks []reconfigure.Task
 	for key, jsonPatch := range patch.UpdateConfig {
 		pd, ok := rctx.parametersDefs[key]
@@ -531,7 +531,7 @@ func (r *ReconfigureReconciler) updateConfigCMStatus(reqCtx intctrlutil.RequestC
 // the files before submitting anything so one file cannot acknowledge another.
 func (r *ReconfigureReconciler) templateReload(rctx *reconcileContext, tasks []reconfigure.Task, restart bool) ([]reconfigure.Task, error) {
 	tpl := &tasks[0].Ctx.ConfigTemplate
-	if tpl.Reconfigure == nil || tpl.Reconfigure.Exec == nil || tpl.Reconfigure.NonBlocking {
+	if !reconfigure.IsSyncExec(tpl.Reconfigure) {
 		return tasks, nil
 	}
 

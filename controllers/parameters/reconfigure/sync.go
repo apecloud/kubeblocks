@@ -55,7 +55,8 @@ var (
 	syncNRestartPolicy = createSyncPolicy(true)
 )
 
-func isSyncExec(action *appsv1.Action) bool {
+// IsSyncExec identifies actions whose final result can be observed by Parameters.
+func IsSyncExec(action *appsv1.Action) bool {
 	return action != nil && action.Exec != nil && !action.NonBlocking
 }
 
@@ -65,7 +66,7 @@ func (c Context) FileParameters() (parametersv1alpha1.ComponentParameters, bool)
 	pd := c.ParametersDef
 	reloadStatic := parameters.ReloadStaticParameters(pd)
 	dynamicOnly := parameters.NeedDynamicReloadAction(pd) && !reloadStatic
-	templateExec := pd.ReloadAction == nil && isSyncExec(c.ConfigTemplate.Reconfigure)
+	templateExec := pd.ReloadAction == nil && IsSyncExec(c.ConfigTemplate.Reconfigure)
 	removedStatic := false
 	params := make(parametersv1alpha1.ComponentParameters)
 	for _, file := range core.GenerateVisualizedParamsList(c.Patch, []parametersv1alpha1.ComponentConfigDescription{*c.ConfigDescription}) {
@@ -366,14 +367,14 @@ func ObserveTarget(ctx Context, target *appsv1.ClusterComponentConfig) Status {
 		replicas   = int32(ctx.getTargetReplicas())
 		configHash = target.ConfigHash
 	)
-	syncExec := isSyncExec(ctx.ConfigTemplate.Reconfigure) && ptr.Deref(target.Reconfigure, false) &&
+	syncExec := IsSyncExec(ctx.ConfigTemplate.Reconfigure) && ptr.Deref(target.Reconfigure, false) &&
 		target.ReconfigureAction == nil && len(target.ReconfigureArgs) != 0
 	// Apps preserves a mandatory template restart even for a reload-only request.
 	restart := ptr.Deref(ctx.ConfigTemplate.RestartOnFileChange, false) || ptr.Deref(target.Restart, false)
 	if syncExec && (ctx.ITS == nil || ctx.ITS.Status.ObservedGeneration != ctx.ITS.Generation ||
 		!slices.ContainsFunc(ctx.ITS.Spec.Configs, func(cfg workloads.ConfigTemplate) bool {
 			return cfg.Name == ctx.ConfigTemplate.Name && ptr.Equal(cfg.ConfigHash, configHash) &&
-				ptr.Deref(cfg.Restart, false) == restart && isSyncExec(cfg.Reconfigure) &&
+				ptr.Deref(cfg.Restart, false) == restart && IsSyncExec(cfg.Reconfigure) &&
 				reflect.DeepEqual(cfg.ReconfigureArgs, target.ReconfigureArgs) &&
 				cfg.Parameters[configFilesUpdated] == target.Variables[configFilesUpdated]
 		})) {
@@ -430,8 +431,20 @@ func reloadDiagnostics(details []string) string {
 	const limit = 2000
 	sort.Strings(details)
 	message := strings.Join(details, "; ")
-	if len(message) > limit {
-		return strings.ToValidUTF8(message[:limit-3], "") + "..."
+	if len(message) <= limit {
+		return message
 	}
-	return message
+	// Share space across Pods before clipping the whole group. Keep enough
+	// space for a Pod name even when the group is too large to show in full.
+	truncate := func(s string, n int) string {
+		if len(s) <= n {
+			return s
+		}
+		return strings.ToValidUTF8(s[:n-3], "") + "..."
+	}
+	perPod := max(256, limit/len(details)-len("; "))
+	for i, detail := range details {
+		details[i] = truncate(detail, perPod)
+	}
+	return truncate(strings.Join(details, "; "), limit)
 }

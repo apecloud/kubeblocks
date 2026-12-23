@@ -382,6 +382,8 @@ var _ = Describe("Reconfigure Controller", func() {
 			})).Should(Succeed())
 		}
 		report(workloads.ReconfigureFailed, parametersv1alpha1.ExecResultActionFailed, "general_log: removal rejected")
+		By("refreshing a diagnostic even when the execution result does not change")
+		report(workloads.ReconfigureFailed, parametersv1alpha1.ExecResultActionFailed, "general_log: permission denied")
 		report(workloads.ReconfigureUnknown, parametersv1alpha1.ExecResultOutcomeUnknown, "general_log: connection lost")
 
 		By("clearing the override and applying the concrete template value")

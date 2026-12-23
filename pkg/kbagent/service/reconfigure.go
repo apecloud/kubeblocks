@@ -79,7 +79,7 @@ func reconfigureExecFailure(action *proto.Action, args []string, err error, stde
 		message = args[0] + ": " + message
 	}
 	const limit = 1024
-	message = strings.ToValidUTF8(message, "�")
+	message = strings.ToValidUTF8(message, "\uFFFD")
 	if len(message) > limit {
 		message = strings.ToValidUTF8(message[:limit-3], "") + "..."
 	}

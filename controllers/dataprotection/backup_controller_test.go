@@ -43,6 +43,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/pointer"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -247,6 +248,198 @@ func TestDeleteBackupFilesReturnsStatusPatchError(t *testing.T) {
 	g.Expect(baseClient.Get(context.Background(), client.ObjectKeyFromObject(backup), stored)).To(Succeed())
 	g.Expect(stored.Status.FailureReason).To(BeEmpty())
 	g.Expect(stored.Status.DeletionFailureReason).To(BeEmpty())
+}
+
+func TestContinuousBackupRetriesTargetInitialization(t *testing.T) {
+	const (
+		namespace  = "default"
+		methodName = "archive"
+		portName   = "db"
+	)
+
+	newTarget := func(name string) dpv1alpha1.BackupTarget {
+		return dpv1alpha1.BackupTarget{
+			Name: name,
+			PodSelector: &dpv1alpha1.PodSelector{
+				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{constant.RoleLabelKey: name}},
+				Strategy:      dpv1alpha1.PodSelectionStrategyAny,
+			},
+			ContainerPort:      &dpv1alpha1.ContainerPort{ContainerName: "db", PortName: portName},
+			ServiceAccountName: "test-worker",
+		}
+	}
+	setReady := func(pod *corev1.Pod, status corev1.ConditionStatus) {
+		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: status}}
+	}
+	newPod := func(role string) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "pod-" + role,
+				Namespace: namespace,
+				Labels:    map[string]string{constant.RoleLabelKey: role},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name:  "db",
+				Ports: []corev1.ContainerPort{{Name: portName, ContainerPort: 3306}},
+			}}},
+		}
+		setReady(pod, corev1.ConditionTrue)
+		return pod
+	}
+
+	tests := []struct {
+		name string
+		// singleTarget uses backupMethod.target instead of backupMethod.targets.
+		singleTarget bool
+		// breakTarget makes the initialization fail and repairTarget fixes the cause.
+		breakTarget   func(policy *dpv1alpha1.BackupPolicy, podB *corev1.Pod)
+		repairTarget  func(policy *dpv1alpha1.BackupPolicy, podB *corev1.Pod)
+		expectedError string
+	}{
+		{
+			name:          "a later target has no available pod",
+			breakTarget:   func(_ *dpv1alpha1.BackupPolicy, podB *corev1.Pod) { setReady(podB, corev1.ConditionFalse) },
+			repairTarget:  func(_ *dpv1alpha1.BackupPolicy, podB *corev1.Pod) { setReady(podB, corev1.ConditionTrue) },
+			expectedError: "failed to get target pods by backup policy",
+		},
+		{
+			name:         "building the actions of a single target fails",
+			singleTarget: true,
+			breakTarget: func(policy *dpv1alpha1.BackupPolicy, _ *corev1.Pod) {
+				policy.Spec.BackupMethods[0].Target.ContainerPort.PortName = "missing"
+			},
+			repairTarget: func(policy *dpv1alpha1.BackupPolicy, _ *corev1.Pod) {
+				policy.Spec.BackupMethods[0].Target.ContainerPort.PortName = portName
+			},
+			expectedError: "the specified containerPort of targetPod is not found",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			testScheme := runtime.NewScheme()
+			for _, addToScheme := range []func(*runtime.Scheme) error{
+				appsv1.AddToScheme, corev1.AddToScheme, kbappsv1.AddToScheme, dpv1alpha1.AddToScheme,
+			} {
+				g.Expect(addToScheme(testScheme)).To(Succeed())
+			}
+
+			podA, podB := newPod("a"), newPod("b")
+			actionSet := &dpv1alpha1.ActionSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "archive"},
+				Spec: dpv1alpha1.ActionSetSpec{
+					BackupType: dpv1alpha1.BackupTypeContinuous,
+					Backup: &dpv1alpha1.BackupActionSpec{BackupData: &dpv1alpha1.BackupDataActionSpec{
+						JobActionSpec: dpv1alpha1.JobActionSpec{
+							BaseJobActionSpec: dpv1alpha1.BaseJobActionSpec{Image: "archive", Command: []string{"archive"}},
+						},
+					}},
+				},
+			}
+			repo := &dpv1alpha1.BackupRepo{
+				ObjectMeta: metav1.ObjectMeta{Name: "repo"},
+				Spec:       dpv1alpha1.BackupRepoSpec{AccessMethod: dpv1alpha1.AccessMethodMount},
+				Status:     dpv1alpha1.BackupRepoStatus{Phase: dpv1alpha1.BackupRepoReady, BackupPVCName: "repo-pvc"},
+			}
+			repoPVC := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "repo-pvc", Namespace: namespace}}
+			method := dpv1alpha1.BackupMethod{Name: methodName, ActionSetName: actionSet.Name}
+			expectedPods := map[string]string{"a": podA.Name}
+			if tt.singleTarget {
+				target := newTarget("a")
+				method.Target = &target
+			} else {
+				method.Targets = []dpv1alpha1.BackupTarget{newTarget("a"), newTarget("b")}
+				expectedPods["b"] = podB.Name
+			}
+			policy := &dpv1alpha1.BackupPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "policy", Namespace: namespace},
+				Spec: dpv1alpha1.BackupPolicySpec{
+					BackupRepoName: pointer.String(repo.Name),
+					BackupMethods:  []dpv1alpha1.BackupMethod{method},
+				},
+			}
+			schedule := &dpv1alpha1.BackupSchedule{
+				ObjectMeta: metav1.ObjectMeta{Name: "schedule", Namespace: namespace},
+				Spec: dpv1alpha1.BackupScheduleSpec{
+					Schedules: []dpv1alpha1.SchedulePolicy{{BackupMethod: methodName, Enabled: pointer.Bool(true)}},
+				},
+				Status: dpv1alpha1.BackupScheduleStatus{Phase: dpv1alpha1.BackupSchedulePhaseAvailable},
+			}
+			backup := &dpv1alpha1.Backup{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "backup",
+					Namespace: namespace,
+					UID:       types.UID("backup-uid"),
+					Labels: map[string]string{
+						dptypes.BackupTypeLabelKey:     string(dpv1alpha1.BackupTypeContinuous),
+						dptypes.BackupScheduleLabelKey: schedule.Name,
+					},
+				},
+				Spec: dpv1alpha1.BackupSpec{BackupPolicyName: policy.Name, BackupMethod: methodName},
+			}
+			tt.breakTarget(policy, podB)
+
+			cli := fake.NewClientBuilder().
+				WithScheme(testScheme).
+				WithStatusSubresource(&dpv1alpha1.Backup{}).
+				WithObjects(podA, podB, actionSet, repo, repoPVC, policy, schedule, backup).
+				Build()
+			reconciler := &BackupReconciler{
+				Client:   cli,
+				Scheme:   testScheme,
+				Recorder: record.NewFakeRecorder(100),
+				clock:    clock.RealClock{},
+			}
+			backupKey := client.ObjectKeyFromObject(backup)
+			reconcileBackup := func() (*dpv1alpha1.Backup, error) {
+				_, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: backupKey})
+				stored := &dpv1alpha1.Backup{}
+				g.Expect(cli.Get(context.Background(), backupKey, stored)).To(Succeed())
+				return stored, err
+			}
+
+			// the second pass retries from the persisted status before the cause is fixed
+			for range 2 {
+				stored, err := reconcileBackup()
+				g.Expect(err).To(MatchError(ContainSubstring(tt.expectedError)))
+				g.Expect(stored.Status.Phase).To(Equal(dpv1alpha1.BackupPhaseFailed))
+				g.Expect(stored.Status.FailureReason).To(ContainSubstring(tt.expectedError))
+				g.Expect(stored.Status.StartTimestamp).To(BeNil())
+			}
+
+			tt.repairTarget(policy, podB)
+			g.Expect(cli.Update(context.Background(), policy)).To(Succeed())
+			g.Expect(cli.Status().Update(context.Background(), podB)).To(Succeed())
+
+			stored, err := reconcileBackup()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(stored.Status.Phase).To(Equal(dpv1alpha1.BackupPhaseRunning))
+			g.Expect(stored.Status.StartTimestamp).NotTo(BeNil())
+			g.Expect(stored.Status.Actions).To(HaveLen(len(expectedPods)))
+			statusTargets := stored.Status.Targets
+			if tt.singleTarget {
+				g.Expect(stored.Status.Target).NotTo(BeNil())
+				statusTargets = []dpv1alpha1.BackupStatusTarget{*stored.Status.Target}
+			}
+			g.Expect(statusTargets).To(HaveLen(len(expectedPods)))
+			for _, target := range statusTargets {
+				g.Expect(target.SelectedTargetPods).To(Equal([]string{expectedPods[target.Name]}))
+			}
+
+			// the archive workload of every target is started
+			stored, err = reconcileBackup()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(stored.Status.Phase).To(Equal(dpv1alpha1.BackupPhaseRunning))
+			for name := range expectedPods {
+				stsKey := client.ObjectKey{
+					Namespace: namespace,
+					Name:      dpbackup.GenerateBackupStatefulSetName(stored, name, dpbackup.BackupDataJobNamePrefix),
+				}
+				g.Expect(cli.Get(context.Background(), stsKey, &appsv1.StatefulSet{})).To(Succeed())
+			}
+		})
+	}
 }
 
 func TestSyncJobActions(t *testing.T) {

@@ -118,12 +118,13 @@ var _ = Describe("Reconfigure Exec results", func() {
 	})
 
 	It("bounds the diagnostic at a UTF-8 boundary", func() {
-		rsp := run("echo " + strings.Repeat("拒绝", 512) + " >&2; exit 1")
-		Expect(rsp.Message).To(HavePrefix("sql_mode: 拒绝"))
+		const symbol = "\U0001F6AB"
+		rsp := run("echo " + strings.Repeat(symbol, 512) + " >&2; exit 1")
+		Expect(rsp.Message).To(HavePrefix("sql_mode: " + symbol))
 		Expect(rsp.Message).To(HaveSuffix("..."))
 		Expect(len(rsp.Message)).To(BeNumerically("<=", 1024))
 		Expect(utf8.ValidString(rsp.Message)).To(BeTrue())
-		Expect(rsp.Message).NotTo(ContainSubstring("�"))
+		Expect(rsp.Message).NotTo(ContainSubstring("\uFFFD"))
 	})
 
 	It("keeps the ordinary action contract for lookalike names", func() {

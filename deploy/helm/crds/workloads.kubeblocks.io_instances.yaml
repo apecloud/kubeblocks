@@ -12129,8 +12129,7 @@ spec:
                             passed to the action.
                           type: string
                         message:
-                          description: Message gives a diagnostic without exposing
-                            action arguments or output.
+                          description: Message describes the reconfigure error.
                           type: string
                         reason:
                           description: Reason is a machine-readable cause of the error.

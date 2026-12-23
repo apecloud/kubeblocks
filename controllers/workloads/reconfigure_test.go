@@ -85,6 +85,16 @@ func assertReloadHashWithdrawn(t *testing.T, cli client.Client, name string) {
 	}
 }
 
+func assertReloadFailure(t *testing.T, configs []workloads.InstanceConfigStatus, want workloads.ReconfigureStatus) {
+	t.Helper()
+	if len(configs) != 2 || configs[0].Name != "main" || configs[0].ConfigHash != nil {
+		t.Fatalf("unexpected configuration observations: %+v", configs)
+	}
+	if got := configs[0].Reconfigure; got == nil || *got != want {
+		t.Fatalf("got reconfigure status %+v, want %+v", got, want)
+	}
+}
+
 func checkReconfigureAppliedHash(t *testing.T, child bool, policy kbappsv1.PodUpdatePolicyType, restart bool) {
 	t.Helper()
 	cli, reconcile := newReloadFixture(t, child, 1, true)
@@ -96,14 +106,15 @@ func checkReconfigureAppliedHash(t *testing.T, child bool, policy kbappsv1.PodUp
 	kbacli.SetMockClient(mock, nil)
 	t.Cleanup(kbacli.UnsetMockClient)
 	var calls []string
-	var outcome error
+	var response proto.ActionResponse
+	var transportErr error
 	mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
 		assertReloadHashWithdrawn(t, cli, "demo-0")
 		if len(req.Arguments) != 2 || len(req.Arguments[0]) != 2 {
 			t.Fatalf("unexpected arguments %v", req.Arguments)
 		}
 		calls = append(calls, req.Arguments[0][1])
-		return proto.ActionResponse{Error: proto.Error2Type(outcome), Message: "private output"}, nil
+		return response, transportErr
 	}).AnyTimes()
 
 	reconcile(4)
@@ -112,25 +123,40 @@ func checkReconfigureAppliedHash(t *testing.T, child bool, policy kbappsv1.PodUp
 	if len(calls) != 0 {
 		t.Fatalf("startup reloads %v", calls)
 	}
-	outcome = proto.ErrFailed
+	response = proto.ActionResponse{Error: proto.Error2Type(proto.ErrFailed), Message: "sql_mode: rejected", Output: []byte("private output")}
 	setReloadTarget(t, cli, "B")
 	reconcile(6)
 	status := readSetStop(t, cli).FindInstanceStatus("demo-0")
-	if status == nil || !status.Ready || status.UpToDate || len(status.Configs) != 2 || status.Configs[0].ConfigHash != nil || status.Configs[0].Reconfigure == nil {
+	if status == nil || !status.Ready || status.UpToDate {
 		t.Fatalf("failure not published, calls=%v status=%+v", calls, status)
 	}
-	failure := status.Configs[0].Reconfigure
-	if failure.Result != workloads.ReconfigureFailed || failure.ConfigHash != "B" || failure.Reason != "ActionFailed" || failure.Message == "private output" || len(calls) < 2 {
-		t.Fatalf("unexpected failure %+v or retries %v", failure, calls)
+	if len(calls) < 2 {
+		t.Fatalf("expected a retry after failure, calls=%v", calls)
 	}
-	outcome = proto.ErrTimedOut
+	checkFailure := func(result workloads.ReconfigureResult, reason, message string) {
+		t.Helper()
+		want := workloads.ReconfigureStatus{ConfigHash: "B", Result: result, Reason: reason, Message: message}
+		assertReloadFailure(t, readSetStop(t, cli).FindInstanceStatus("demo-0").Configs, want)
+		if child {
+			assertReloadFailure(t, listSetStopChildren(t, cli)[0].Status.Configs, want)
+		}
+	}
+	checkFailure(workloads.ReconfigureFailed, "ActionFailed", response.Message)
+	response = proto.ActionResponse{Error: proto.Error2Type(proto.ErrTimedOut), Message: "sql_mode: deadline exceeded"}
 	reconcile(3)
-	failure = readSetStop(t, cli).FindInstanceStatus("demo-0").Configs[0].Reconfigure
-	if failure == nil || failure.Result != workloads.ReconfigureUnknown || failure.Reason != "ActionTimedOut" {
-		t.Fatalf("timeout %+v", failure)
-	}
+	checkFailure(workloads.ReconfigureUnknown, "ActionTimedOut", response.Message)
+	response.Message = ""
+	reconcile(3)
+	checkFailure(workloads.ReconfigureUnknown, "ActionTimedOut", "The reconfigure action timed out.")
+	transportErr = fmt.Errorf("private connection details")
+	reconcile(3)
+	checkFailure(workloads.ReconfigureUnknown, "ActionResultUnknown", "Could not confirm the reconfigure action result.")
+	transportErr = nil
+	response = proto.ActionResponse{Error: proto.Error2Type(proto.ErrUnknown), Message: "time_zone: connection failed"}
+	reconcile(3)
+	checkFailure(workloads.ReconfigureUnknown, "ActionResultUnknown", response.Message)
 	setReloadTarget(t, cli, "A")
-	outcome = proto.ErrPreconditionFailed
+	response = proto.ActionResponse{Error: proto.Error2Type(proto.ErrPreconditionFailed)}
 	reconcile(1)
 	status = readSetStop(t, cli).FindInstanceStatus("demo-0")
 	for _, config := range status.Configs {
@@ -145,7 +171,7 @@ func checkReconfigureAppliedHash(t *testing.T, child bool, policy kbappsv1.PodUp
 		}
 	}
 	beforeSuccess := len(calls)
-	outcome = nil
+	response = proto.ActionResponse{}
 	reconcile(1)
 	if deleted := len(listSetStopPods(t, cli)) == 0; deleted != (restart || policy == kbappsv1.ReCreatePodUpdatePolicyType) {
 		t.Fatalf("Pod deletion after reload = %t for policy %s", deleted, policy)
@@ -281,20 +307,20 @@ func checkSelectedReload(t *testing.T, child bool, selector kbappsv1.TargetPodSe
 	t.Cleanup(kbacli.UnsetMockClient)
 	args := [][]string{{"time_zone"}, {"sql_mode", ""}}
 	calls := 0
-	outcome := proto.ErrFailed
+	response := proto.ActionResponse{Error: proto.Error2Type(proto.ErrFailed), Message: "time_zone: cannot remove the override"}
 	mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
 		if !reflect.DeepEqual(req.Arguments, args) {
 			t.Fatalf("got arguments %#v, want %#v", req.Arguments, args)
 		}
 		assertReloadHashWithdrawn(t, cli, target)
 		calls++
-		return proto.ActionResponse{Error: proto.Error2Type(outcome)}, nil
+		return response, nil
 	}).AnyTimes()
 	mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
 		cfg := &set.Spec.Configs[0]
 		cfg.ConfigHash = ptr.To("B")
 		cfg.ReconfigureArgs = args
-		cfg.ReconfigureActionName = "reconfigure-user-main"
+		cfg.ReconfigureActionName = "reconfigure-cmpd-main"
 		cfg.Reconfigure.TargetPodSelector = ""
 		cfg.Reconfigure.Exec.TargetPodSelector = kbappsv1.RoleSelector
 		cfg.Reconfigure.Exec.MatchingKey = "primary"
@@ -325,18 +351,20 @@ func checkSelectedReload(t *testing.T, child bool, selector kbappsv1.TargetPodSe
 	set := readSetStop(t, cli)
 	selected := set.FindInstanceStatus(target)
 	other := set.FindInstanceStatus(peer)
-	if calls < 2 || len(selected.Configs) != 2 || selected.Configs[0].ConfigHash != nil || selected.Configs[0].Reconfigure == nil ||
-		selected.Configs[0].Reconfigure.Result != workloads.ReconfigureFailed || selected.Configs[0].Reconfigure.ConfigHash != "B" {
-		t.Fatalf("expected retries and failure on selected Pod, calls=%d, selected=%+v, other=%+v", calls, selected, other)
+	if calls < 2 {
+		t.Fatalf("expected retries on selected Pod, calls=%d", calls)
 	}
+	assertReloadFailure(t, selected.Configs, workloads.ReconfigureStatus{
+		ConfigHash: "B", Result: workloads.ReconfigureFailed, Reason: "ActionFailed", Message: response.Message,
+	})
 	if len(other.Configs) != 2 || other.Configs[0].Reconfigure != nil || ptr.Deref(other.Configs[0].ConfigHash, "") != "B" {
 		t.Fatalf("unselected Pod should only receive the configuration: %+v", other)
 	}
 	before := calls
-	outcome = nil
+	response = proto.ActionResponse{}
 	reconcile(8)
 	set = readSetStop(t, cli)
-	if calls != before+1 || set.Status.UpdatedReplicas != 2 {
+	if calls != before+1 || set.Status.UpdatedReplicas != 2 || set.FindInstanceStatus(target).Configs[0].Reconfigure != nil {
 		t.Fatalf("expected a single successful retry, calls=%d, status=%+v", calls-before, set.Status)
 	}
 }
@@ -567,6 +595,61 @@ func TestReloadDoesNotBlockAgentUpgrade(t *testing.T) {
 			status = readSetStop(t, cli).FindInstanceStatus("demo-0")
 			if status == nil || !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "B" {
 				t.Fatalf("replacement did not apply configuration: %+v", status)
+			}
+		})
+	}
+}
+
+func TestReloadRetryBeforeRestartClearsOnlySuccessfulAction(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		t.Run(fmt.Sprintf("InstanceAPI=%t", child), func(t *testing.T) {
+			cli, reconcile := newReloadFixture(t, child, 1, true)
+			reconcile(4)
+			markSetStopPodsReady(t, cli)
+			reconcile(4)
+			mock := kbacli.NewMockClient(gomock.NewController(t))
+			kbacli.SetMockClient(mock, nil)
+			t.Cleanup(kbacli.UnsetMockClient)
+			failing := "main"
+			mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+				if req.Arguments[0][0] == failing {
+					return proto.ActionResponse{Error: proto.Error2Type(proto.ErrFailed), Message: "rejected " + failing}, nil
+				}
+				return proto.ActionResponse{}, nil
+			}).AnyTimes()
+			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+				for i := range set.Spec.Configs {
+					cfg := &set.Spec.Configs[i]
+					cfg.Restart = ptr.To(true)
+					cfg.ConfigHash = ptr.To("B")
+					cfg.Reconfigure = set.Spec.Configs[0].Reconfigure.DeepCopy()
+					cfg.ReconfigureArgs = [][]string{{cfg.Name}}
+				}
+			})
+			for _, failing = range []string{"main", "other"} {
+				reconcile(6)
+				st := readSetStop(t, cli).FindInstanceStatus("demo-0")
+				if st.UpToDate || len(st.Configs) != 1 || st.Configs[0].Name != failing || st.Configs[0].ConfigHash != nil ||
+					st.Configs[0].Reconfigure == nil || st.Configs[0].Reconfigure.Message != "rejected "+failing {
+					t.Fatalf("expected only the current failure on %s, got %+v", failing, st.Configs)
+				}
+			}
+			failing = ""
+			reconcile(1)
+			if len(listSetStopPods(t, cli)) != 0 {
+				t.Fatal("expected replacement after both actions succeeded")
+			}
+			reconcile(3)
+			markSetStopPodsReady(t, cli)
+			reconcile(4)
+			st := readSetStop(t, cli).FindInstanceStatus("demo-0")
+			if !st.UpToDate || len(st.Configs) != 2 {
+				t.Fatalf("did not converge after restart: %+v", st)
+			}
+			for _, cfg := range st.Configs {
+				if cfg.Reconfigure != nil || ptr.Deref(cfg.ConfigHash, "") != "B" {
+					t.Fatalf("unexpected configuration after restart: %+v", cfg)
+				}
 			}
 		})
 	}

@@ -21583,7 +21583,7 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Message gives a diagnostic without exposing action arguments or output.</p>
+<p>Message describes the reconfigure error.</p>
 </td>
 </tr>
 </tbody>

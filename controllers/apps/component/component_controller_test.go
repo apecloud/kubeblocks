@@ -2768,6 +2768,7 @@ var _ = Describe("Component Controller", func() {
 				)))
 			}
 			checkRegistration(Default, initial)
+			mockCompRunning(defaultCompName, compObj)
 
 			updateConfig := func(hash string, execute bool, expectedAction *kbappsv1.Action, expectedName string, args ...[]string) {
 				By("publishing configuration target " + hash)
@@ -2791,7 +2792,34 @@ var _ = Describe("Component Controller", func() {
 			}
 
 			updateConfig("first-reload", true, action, actionName, []string{"removed"})
+			By("reporting a reload failure through the owned InstanceSet")
+			Eventually(testapps.GetAndChangeObjStatus(&testCtx, compKey, func(its *workloads.InstanceSet) {
+				its.Status.ObservedGeneration = its.Generation
+				its.Status.UpdatedReplicas = 0
+				its.Status.InstanceStatus = []workloads.InstanceStatus{{
+					PodName: its.Name + "-0",
+					Configs: []workloads.InstanceConfigStatus{{
+						Name: fileTemplate, Reconfigure: &workloads.ReconfigureStatus{
+							ConfigHash: "first-reload", Result: workloads.ReconfigureFailed,
+						},
+					}},
+				}}
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, comp *kbappsv1.Component) {
+				progress := meta.FindStatusCondition(comp.Status.Conditions, kbappsv1.ComponentConditionProgressing)
+				g.Expect(progress).NotTo(BeNil())
+				g.Expect(progress.Reason).To(Equal(kbappsv1.ReasonReloadFailed))
+				g.Expect(progress.Message).To(ContainSubstring(fileTemplate))
+			})).Should(Succeed())
+
 			updateConfig("skip-reload", false, nil, "")
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, comp *kbappsv1.Component) {
+				progress := meta.FindStatusCondition(comp.Status.Conditions, kbappsv1.ComponentConditionProgressing)
+				g.Expect(progress).NotTo(BeNil())
+				g.Expect(progress.ObservedGeneration).To(Equal(comp.Generation))
+				g.Expect(progress.Reason).To(Equal("WorkloadNotUpdated"))
+				g.Expect(progress.Message).NotTo(ContainSubstring(fileTemplate))
+			})).Should(Succeed())
 			updateConfig("next-reload", true, action, actionName, []string{"removed"}, []string{"empty", ""}, []string{"level", "debug"})
 		})
 

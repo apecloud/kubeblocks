@@ -6219,8 +6219,9 @@ For each key, success advances to the next key. Exhausting retries stops the bat
 reports the last attempt&rsquo;s result and diagnostic. Earlier changes may have taken effect.</p>
 <p>Diagnostics are user-visible text and do not determine the outcome. The addon must sanitize
 all Exec stderr, including on unexpected exits. Exclude parameter values, credentials,
-raw client output and internal errors. KBAgent limits the message length and includes
-the failing parameter name when known.</p>
+raw client output and internal errors. The action may include the parameter name in its
+sanitized diagnostic. KBAgent limits the message length and does not infer parameter names
+from arguments.</p>
 <p>Note: This field is immutable once it has been set.</p>
 </td>
 </tr>
@@ -6591,8 +6592,9 @@ leaves the outcome unknown if the result cannot be confirmed.</p>
 When retries are exhausted, the last attempt determines both the result and diagnostic.</p>
 <p>Diagnostics are user-visible text and do not determine the outcome. The addon must sanitize
 all Exec stderr, including on unexpected exits. Exclude parameter values, credentials,
-raw client output and internal errors. KBAgent limits the message length and includes
-the failing parameter name when known.</p>
+raw client output and internal errors. The action may include the parameter name in its
+sanitized diagnostic. KBAgent limits the message length and does not infer parameter names
+from arguments.</p>
 <p>Note: This field is immutable once it has been set.</p>
 </td>
 </tr>

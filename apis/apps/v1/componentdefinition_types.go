@@ -1146,8 +1146,9 @@ type ComponentFileTemplate struct {
 	//
 	// Diagnostics are user-visible text and do not determine the outcome. The addon must sanitize
 	// all Exec stderr, including on unexpected exits. Exclude parameter values, credentials,
-	// raw client output and internal errors. KBAgent limits the message length and includes
-	// the failing parameter name when known.
+	// raw client output and internal errors. The action may include the parameter name in its
+	// sanitized diagnostic. KBAgent limits the message length and does not infer parameter names
+	// from arguments.
 	//
 	// Note: This field is immutable once it has been set.
 	//
@@ -1793,8 +1794,9 @@ type ComponentLifecycleActions struct {
 	//
 	// Diagnostics are user-visible text and do not determine the outcome. The addon must sanitize
 	// all Exec stderr, including on unexpected exits. Exclude parameter values, credentials,
-	// raw client output and internal errors. KBAgent limits the message length and includes
-	// the failing parameter name when known.
+	// raw client output and internal errors. The action may include the parameter name in its
+	// sanitized diagnostic. KBAgent limits the message length and does not infer parameter names
+	// from arguments.
 	//
 	// Note: This field is immutable once it has been set.
 	//

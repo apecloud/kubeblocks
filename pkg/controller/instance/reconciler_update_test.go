@@ -77,7 +77,7 @@ func TestInstanceConfigUpdateRouting(t *testing.T) {
 			if _, err := NewUpdateReconciler().Reconcile(tree); err != nil {
 				t.Fatal(err)
 			}
-			if !mountChanged && !tc.restart {
+			if !mountChanged {
 				if len(spy.configs) != 0 {
 					t.Fatal("action ran before invalidation")
 				}

@@ -39,13 +39,16 @@ type actionFactory func(*kbappsv1.Action) (lifecycle.Lifecycle, error)
 
 func synchronousReload(config workloads.ConfigTemplate) bool {
 	action := config.Reconfigure
-	return !ptr.Deref(config.Restart, false) && action != nil && action.Exec != nil && !action.NonBlocking
+	return action != nil && action.Exec != nil && !action.NonBlocking
 }
 
 // Reconcile runs mounted configuration changes in spec order. The Pod update
 // policy decides whether success is published in place or by a replacement.
 func Reconcile(tree *kubebuilderx.ObjectTree, pod *corev1.Pod, pending []workloads.ConfigTemplate,
 	recreate bool, observed *[]workloads.InstanceConfigStatus, newAction actionFactory) (kubebuilderx.Result, error) {
+	if res, err := selectPodReloads(pending, pod); err != nil || res != kubebuilderx.Continue {
+		return res, err
+	}
 	configs, hasReload := configsForPass(pending, recreate)
 	var hashes map[string]string
 	if hasReload {
@@ -155,12 +158,8 @@ func invoke(tree *kubebuilderx.ObjectTree, config workloads.ConfigTemplate, newA
 }
 
 func reconfigureOptions(config workloads.ConfigTemplate, podName string) *lifecycle.Options {
-	selector := config.Reconfigure.TargetPodSelector
-	if selector == "" && config.Reconfigure.Exec != nil {
-		selector = config.Reconfigure.Exec.TargetPodSelector
-	}
 	opts := &lifecycle.Options{Arguments: config.ReconfigureArgs}
-	if podName != "" && selector == kbappsv1.AllReplicas {
+	if podName != "" && (reloadSelector(config.Reconfigure) == kbappsv1.AllReplicas || selectiveReload(config)) {
 		// The workload already iterates over the admitted Pods.
 		opts.TargetPodName = podName
 	} else if len(opts.Arguments) == 0 {

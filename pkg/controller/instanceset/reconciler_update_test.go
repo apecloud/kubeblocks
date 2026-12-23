@@ -888,7 +888,7 @@ func TestDirectConfigOverridesUpdateRouting(t *testing.T) {
 			its.Generation++
 			runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
 			runDirectReconciler(t, NewUpdateReconciler(), tree)
-			if !tc.deleted {
+			if len(tc.wantCalls) > 0 {
 				if len(spy.configs) != 0 {
 					t.Fatal("action ran before hash invalidation was committed")
 				}
@@ -1067,6 +1067,7 @@ func TestDirectLegacyConfigReloadOnUnrelatedMountChange(t *testing.T) {
 	its.Spec.Configs[0].Restart = ptr.To(true)
 	its.Generation++
 	run(NewValidationReconciler(), NewStatusReconciler(), NewRevisionUpdateReconciler(), NewUpdateReconciler())
+	run(NewUpdateReconciler())
 	obj, err := tree.Get(pod)
 	if err != nil {
 		t.Fatal(err)
@@ -1180,6 +1181,7 @@ func TestDirectConfigRollbackPreservesInheritedSameMountReload(t *testing.T) {
 					runDirectReconciler(t, r, tree)
 				}
 			}
+			runDirectReconciler(t, NewUpdateReconciler(), tree)
 			obj, err = tree.Get(pod)
 			if err != nil {
 				t.Fatal(err)

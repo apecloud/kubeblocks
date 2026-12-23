@@ -171,15 +171,20 @@ func TestContinuousRestoreBaseBackupSelection(t *testing.T) {
 	incremental.Status.BaseBackupName = full.Name
 	incremental.Status.ParentBackupName = full.Name
 	incremental.Status.BackupMethod.CompatibleMethod = full.Spec.BackupMethod
+	nextIncremental := newPITRBackup("incremental-2", dpv1alpha1.BackupTypeIncremental, at(5))
+	nextIncremental.Status.BaseBackupName = full.Name
+	nextIncremental.Status.ParentBackupName = incremental.Name
+	nextIncremental.Status.BackupMethod.CompatibleMethod = full.Spec.BackupMethod
 	failed := newPITRBackup("failed", dpv1alpha1.BackupTypeFull, at(3))
 	failed.Status.Phase = dpv1alpha1.BackupPhaseFailed
 	other := newPITRBackup("other", dpv1alpha1.BackupTypeFull, at(3))
 	other.Spec.BackupPolicyName = "other"
 	other.Labels[dptypes.BackupPolicyLabelKey] = "other"
-	cli := builder.WithObjects(continuous, full, incremental, failed, other,
+	cli := builder.WithObjects(continuous, full, incremental, nextIncremental, failed, other,
 		newPITRBackup("old", dpv1alpha1.BackupTypeFull, at(-1)),
 		newPITRBackup("full-tied", dpv1alpha1.BackupTypeFull, at(2)),
 		newPITRBackup("latest", dpv1alpha1.BackupTypeFull, at(4)),
+		newPITRBackup("z-full", dpv1alpha1.BackupTypeFull, at(5)),
 	).Build()
 
 	for _, tt := range []struct {
@@ -189,9 +194,10 @@ func TestContinuousRestoreBaseBackupSelection(t *testing.T) {
 	}{
 		{"no backup in range", 0, ""},
 		{"full at restore time", 1, full.Name},
-		{"equal end times ordered by name", 2, incremental.Name},
+		{"incremental wins a tie by name", 2, incremental.Name},
 		{"skip failed and unrelated backups", 3, incremental.Name},
 		{"newer full backup", 4, "latest"},
+		{"full wins a tie by name", 5, "z-full"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			restore := &dpv1alpha1.Restore{ObjectMeta: metav1.ObjectMeta{Namespace: continuous.Namespace, Name: "restore"}}

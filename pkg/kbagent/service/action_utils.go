@@ -116,6 +116,12 @@ func blockingCallActionWithTimeoutCap(ctx context.Context, action *kbaproto.Acti
 	result := <-resultChan
 	err = result.err
 	if err != nil {
+		if isReconfigureExec(action) {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			}
+			return nil, reconfigureExecFailure(action, arguments, err, result.stderr.String())
+		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			errMsg := fmt.Sprintf("exit code: %d", exitErr.ExitCode())

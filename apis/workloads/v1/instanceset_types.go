@@ -810,7 +810,7 @@ type ReconfigureStatus struct {
 	// +optional
 	Reason string `json:"reason,omitempty"`
 
-	// Message gives a diagnostic without exposing action arguments or output.
+	// Message describes the reconfigure error.
 	// +optional
 	Message string `json:"message,omitempty"`
 }

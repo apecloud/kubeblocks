@@ -115,7 +115,7 @@ func TestReloadWithoutAgent(t *testing.T) {
 func TestCurrentReloadError(t *testing.T) {
 	desired := []workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("B"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{}}}}
 	var previous []workloads.InstanceConfigStatus
-	recordError(&previous, desired[0], lifecycle.ErrActionFailed)
+	updateReloadError(&previous, desired[0], lifecycle.ErrActionFailed)
 	if got := WithErrors(desired, nil, previous); !reflect.DeepEqual(got, previous) {
 		t.Fatalf("lost current error: %+v", got)
 	}

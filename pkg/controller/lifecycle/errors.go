@@ -42,6 +42,23 @@ func IgnoreNotDefined(err error) error {
 	return err
 }
 
+type reconfigureError struct {
+	error
+	diagnostic string
+}
+
+func (e *reconfigureError) Unwrap() error { return e.error }
+
+// ReconfigureDiagnostic returns only a displayable diagnostic for one
+// Reconfigure call. Callers should use a safe default when it is empty.
+func ReconfigureDiagnostic(err error) string {
+	var result *reconfigureError
+	if errors.As(err, &result) {
+		return result.diagnostic
+	}
+	return ""
+}
+
 // IsActionFailure reports whether err contains at least one real action
 // failure. Waiting states are not failures. Aggregate errors are inspected
 // child by child so a waiting result from one Pod cannot hide a failure from

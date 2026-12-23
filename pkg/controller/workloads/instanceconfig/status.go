@@ -84,7 +84,15 @@ func discardInvalidated(observed *[]workloads.InstanceConfigStatus, hashes map[s
 	})
 }
 
-func recordError(observed *[]workloads.InstanceConfigStatus, config workloads.ConfigTemplate, err error) {
+func updateReloadError(observed *[]workloads.InstanceConfigStatus, config workloads.ConfigTemplate, err error) {
+	if err == nil {
+		// A later action may still block replacement. Clear this error without
+		// publishing a hash before the replacement Pod exists.
+		*observed = slices.DeleteFunc(*observed, func(status workloads.InstanceConfigStatus) bool {
+			return status.Name == config.Name && status.Reconfigure != nil
+		})
+		return
+	}
 	failure := &workloads.ReconfigureStatus{
 		ConfigHash: ptr.Deref(config.ConfigHash, ""),
 		Result:     workloads.ReconfigureUnknown,
@@ -99,6 +107,9 @@ func recordError(observed *[]workloads.InstanceConfigStatus, config workloads.Co
 	case errors.Is(err, lifecycle.ErrActionTimedOut):
 		failure.Reason = "ActionTimedOut"
 		failure.Message = "The reconfigure action timed out."
+	}
+	if message := lifecycle.ReconfigureDiagnostic(err); message != "" {
+		failure.Message = message
 	}
 	entry := workloads.InstanceConfigStatus{Name: config.Name, Reconfigure: failure}
 	for i := range *observed {

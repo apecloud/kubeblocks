@@ -127,11 +127,11 @@ func runAction(tree *kubebuilderx.ObjectTree, pod *corev1.Pod, config workloads.
 	if errors.Is(err, lifecycle.ErrPreconditionFailed) {
 		return kubebuilderx.RetryAfter(time.Second), nil
 	}
+	if observed != nil {
+		updateReloadError(observed, config, err)
+	}
 	if err != nil {
 		// Returning the action error would discard the status change at Commit.
-		if observed != nil {
-			recordError(observed, config, err)
-		}
 		return kubebuilderx.RetryAfter(5 * time.Second), nil
 	}
 	return kubebuilderx.Continue, nil

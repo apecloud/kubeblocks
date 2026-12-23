@@ -1005,15 +1005,56 @@ func TestDirectConfigOverrideMemberPlan(t *testing.T) {
 	}
 }
 
+func TestDirectAnyReloadTargetsReportedMember(t *testing.T) {
+	its, tree, _, member := newDirectConfigFixture(t, "named")
+	spy := installDirectConfigSpy(t)
+	spy.reloadErr = lifecycle.ErrActionFailed
+	mutateDirectTemplate(t, its, tree, func(tpl *workloads.InstanceTemplate) {
+		cfg := &tpl.Configs[0]
+		cfg.ConfigHash = ptr.To("new")
+		cfg.ReconfigureActionName = "reconfigure-cmpd-main"
+		// The action's Any selector takes precedence over the legacy Exec selector.
+		cfg.Reconfigure = &kbappsv1.Action{
+			TargetPodSelector: kbappsv1.AnyReplica,
+			Exec: &kbappsv1.ExecAction{
+				Command: []string{"reload"}, TargetPodSelector: kbappsv1.OrdinalSelector, MatchingKey: "9",
+			},
+		}
+	})
+	its.Generation++
+	runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
+	runDirectReconciler(t, NewUpdateReconciler(), tree)
+	runDirectReconciler(t, NewUpdateReconciler(), tree)
+	status := its.FindInstanceStatus(member)
+	if status == nil || spy.opts == nil || spy.opts.TargetPodName != status.PodName {
+		t.Fatalf("expected Exec on %s, got options %+v and status %+v", member, spy.opts, status)
+	}
+	if !slices.ContainsFunc(status.Configs, func(cfg workloads.InstanceConfigStatus) bool {
+		return cfg.Name == "main" && cfg.ConfigHash == nil && cfg.Reconfigure != nil &&
+			cfg.Reconfigure.ConfigHash == "new" && cfg.Reconfigure.Result == workloads.ReconfigureFailed
+	}) {
+		t.Fatalf("missing failure on %s: %+v", member, status.Configs)
+	}
+}
+
 type directConfigSpy struct {
 	lifecycleCallSpy
-	configs []string
+	configs   []string
+	opts      *lifecycle.Options
+	reloadErr error
+}
+
+func (s *directConfigSpy) UserDefined(_ context.Context, _ client.Reader, opts *lifecycle.Options,
+	_ string, _ *kbappsv1.Action, _ map[string]string) error {
+	s.opts = opts
+	return s.reloadErr
 }
 
 func (s *directConfigSpy) Reconfigure(_ context.Context, _ client.Reader, _ *lifecycle.Options, params map[string]string) error {
 	s.configs = append(s.configs, params["id"])
 	return nil
 }
+
 func installDirectConfigSpy(t *testing.T) *directConfigSpy {
 	t.Helper()
 	spy := &directConfigSpy{}

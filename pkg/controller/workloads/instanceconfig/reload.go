@@ -159,8 +159,9 @@ func invoke(tree *kubebuilderx.ObjectTree, config workloads.ConfigTemplate, newA
 
 func reconfigureOptions(config workloads.ConfigTemplate, podName string) *lifecycle.Options {
 	opts := &lifecycle.Options{Arguments: config.ReconfigureArgs}
-	if podName != "" && (reloadSelector(config.Reconfigure) == kbappsv1.AllReplicas || selectiveReload(config)) {
-		// The workload already iterates over the admitted Pods.
+	selector := reloadSelector(config.Reconfigure)
+	if podName != "" && (selector == kbappsv1.AnyReplica || selector == kbappsv1.AllReplicas || selectiveReload(config)) {
+		// Run on the admitted Pod whose hash and status we update.
 		opts.TargetPodName = podName
 	} else if len(opts.Arguments) == 0 {
 		return nil

@@ -448,24 +448,24 @@ func TestObserveTargetDiagnostics(t *testing.T) {
 	g.Expect(failed.Status).To(Equal(parametersv1alpha1.ExecResultActionFailed))
 	g.Expect(failed.Reason).To(Equal("reload failed on db-0: option: unknown parameter; db-1"))
 
-	ctx.ITS.Status.InstanceStatus[2] = instance("db-0", "current", workloads.ReconfigureUnknown, "option: "+strings.Repeat("断开", 1000))
+	ctx.ITS.Status.InstanceStatus[2] = instance("db-0", "current", workloads.ReconfigureUnknown, "option: "+strings.Repeat("\u65ad\u5f00", 1000))
 	mixed := ObserveTarget(ctx, target)
 	g.Expect(mixed.Status).To(Equal(parametersv1alpha1.ExecResultOutcomeUnknown))
-	g.Expect(mixed.Reason).To(ContainSubstring("db-0: option: 断开"))
+	g.Expect(mixed.Reason).To(ContainSubstring("db-0: option: \u65ad\u5f00"))
 	g.Expect(mixed.Reason).To(HaveSuffix("..., failed on db-1"))
 	g.Expect(len(mixed.Reason)).To(BeNumerically("<=", 4096))
 	g.Expect(utf8.ValidString(mixed.Reason)).To(BeTrue())
 
 	// Two long addon diagnostics must not crowd out a third affected Pod.
-	long := "option: " + strings.Repeat("拒绝", 168)
+	long := "option: " + strings.Repeat("\u62d2\u7edd", 168)
 	ctx.ITS.Status.InstanceStatus = []workloads.InstanceStatus{
 		instance("db-2", "current", workloads.ReconfigureFailed, "another: denied"),
 		instance("db-1", "current", workloads.ReconfigureFailed, long),
 		instance("db-0", "current", workloads.ReconfigureFailed, long),
 	}
 	group := ObserveTarget(ctx, target)
-	g.Expect(group.Reason).To(ContainSubstring("db-0: option: 拒绝"))
-	g.Expect(group.Reason).To(ContainSubstring("db-1: option: 拒绝"))
+	g.Expect(group.Reason).To(ContainSubstring("db-0: option: \u62d2\u7edd"))
+	g.Expect(group.Reason).To(ContainSubstring("db-1: option: \u62d2\u7edd"))
 	g.Expect(group.Reason).To(ContainSubstring("db-2: another: denied"))
 	g.Expect(utf8.ValidString(group.Reason)).To(BeTrue())
 
@@ -478,8 +478,8 @@ func TestObserveTargetDiagnostics(t *testing.T) {
 	}
 	large := ObserveTarget(ctx, target)
 	g.Expect(large.Status).To(Equal(parametersv1alpha1.ExecResultOutcomeUnknown))
-	g.Expect(large.Reason).To(ContainSubstring("db-10: option: 拒绝"))
-	g.Expect(large.Reason).To(ContainSubstring("db-0: option: 拒绝"))
+	g.Expect(large.Reason).To(ContainSubstring("db-10: option: \u62d2\u7edd"))
+	g.Expect(large.Reason).To(ContainSubstring("db-0: option: \u62d2\u7edd"))
 	g.Expect(len(large.Reason)).To(BeNumerically("<=", 4096))
 	g.Expect(utf8.ValidString(large.Reason)).To(BeTrue())
 }

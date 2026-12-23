@@ -29,6 +29,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -1548,6 +1549,90 @@ func TestReconfigureSubmission(t *testing.T) {
 			g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
 		})
 	}
+	for _, tc := range []struct {
+		recovery, reason, conclusion string
+	}{
+		{"None", "ParameterRollbackSucceeded", "previous parameter overrides restored"},
+		{"ActionFailed", "ParameterRollbackFailed", "rollback failed"},
+		{"OutcomeUnknown", "ParameterRollbackUnconfirmed", "rollback unconfirmed"},
+	} {
+		t.Run("long reload diagnostics with "+tc.recovery, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			db, peer := parameter("db", 1), parameter("peer", 1)
+			r, _, ops := start(t, db, peer)
+			reconcileOwnerTest(t, r, ops)
+			report := func(cp *parametersv1alpha1.ComponentParameter, result, diagnostic string) {
+				t.Helper()
+				reportReload(t, r.Client, cp, result)
+				cp.Status.Message = "internal error, do not display"
+				cp.Status.ConfigurationItemStatus[0].ReconcileDetail.ErrMessage = diagnostic + strings.Repeat("诊断", 6000)
+				g.Expect(r.Status().Update(ctx, cp)).To(Succeed())
+			}
+			// The result comes from ExecResult, even if the text mentions another outcome.
+			const original = "db-0 max_connections rejected after OutcomeUnknown"
+			const recovery = "db-1 max_connections recovery diagnostic"
+			report(db, "ActionFailed", original)
+			report(peer, "OutcomeUnknown", "peer-0 general_log last ActionFailed")
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+			g.Expect(db.Spec.Desired).To(BeNil())
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
+			g.Expect(peer.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", ptr.To("1")))
+			if tc.recovery == "None" {
+				reportReload(t, r.Client, db, tc.recovery)
+			} else {
+				report(db, tc.recovery, recovery)
+			}
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+			g.Expect(ops.Status.Components["db"].Reason).To(Equal(tc.reason))
+			g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ParameterOutcomeUnknown"))
+			g.Expect(ops.Status.Components["peer"].Message).To(ContainSubstring("peer-0 general_log"))
+			condition := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)
+			g.Expect(condition).NotTo(BeNil())
+			for _, message := range []string{ops.Status.Components["db"].Message, condition.Message} {
+				g.Expect(len(message)).To(BeNumerically("<=", 32768))
+				g.Expect(utf8.ValidString(message)).To(BeTrue())
+				g.Expect(message).NotTo(ContainSubstring("\uFFFD"))
+				g.Expect(message).NotTo(ContainSubstring("internal error"))
+				g.Expect(message).To(ContainSubstring(original))
+				g.Expect(message).To(ContainSubstring(tc.conclusion))
+				if tc.recovery != "None" {
+					g.Expect(message).To(ContainSubstring(recovery))
+				}
+			}
+			g.Expect(condition.Message).To(ContainSubstring("db: reload failed for mysql-config"))
+			g.Expect(condition.Message).To(ContainSubstring("peer: reload outcome unknown for mysql-config"))
+			g.Expect(condition.Message).To(ContainSubstring("peer-0 general_log"))
+		})
+	}
+	t.Run("recovery without an execution diagnostic does not expose internal errors", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db := parameter("db", 1)
+		r, _, ops := start(t, db)
+		reconcileOwnerTest(t, r, ops)
+		reportReload(t, r.Client, db, "ActionFailed")
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		db.Generation++
+		g.Expect(r.Update(ctx, db)).To(Succeed())
+		db.Status = parametersv1alpha1.ComponentParameterStatus{
+			ObservedGeneration: db.Generation, Phase: parametersv1alpha1.CMergeFailedPhase, Message: "internal error with private input",
+		}
+		g.Expect(r.Status().Update(ctx, db)).To(Succeed())
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterRollbackFailed"))
+		condition := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)
+		g.Expect(condition).NotTo(BeNil())
+		for _, message := range []string{ops.Status.Components["db"].Message, condition.Message} {
+			g.Expect(message).NotTo(ContainSubstring("private input"))
+			g.Expect(message).To(And(ContainSubstring("reload ActionFailed"), ContainSubstring("rollback failed")))
+		}
+	})
 	t.Run("a lost restore response cannot undo a later submission of the same value", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
@@ -1807,6 +1892,8 @@ func TestReconfigureSubmission(t *testing.T) {
 				r, cluster, ops := start(t, db)
 				reconcileOwnerTest(t, r, ops)
 				reportReload(t, r.Client, db, "ActionFailed")
+				db.Status.ConfigurationItemStatus[0].ReconcileDetail.ErrMessage += strings.Repeat("诊断", 6000)
+				g.Expect(r.Status().Update(t.Context(), db)).To(Succeed())
 				if restoreStarted {
 					reconcileOwnerTest(t, r, ops)
 				}
@@ -1814,7 +1901,11 @@ func TestReconfigureSubmission(t *testing.T) {
 				reconcileOwnerTest(t, r, ops)
 				checkAborted(t, r, cluster, ops)
 				g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterRollbackUnconfirmed"))
-				g.Expect(ops.Status.Components["db"].Message).To(ContainSubstring("reload ActionFailed"))
+				condition := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeAborted)
+				for _, message := range []string{ops.Status.Components["db"].Message, condition.Message} {
+					g.Expect(len(message)).To(BeNumerically("<=", 32768))
+					g.Expect(message).To(And(ContainSubstring("reload ActionFailed"), ContainSubstring("rollback not confirmed before timeout")))
+				}
 				g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(db), db)).To(Succeed())
 				g.Expect(db.Spec.Desired == nil).To(Equal(restoreStarted))
 			})

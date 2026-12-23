@@ -499,11 +499,29 @@ func recordReconfigureTimeout(ctx context.Context, cli client.Client, ops *opsv1
 
 func finishReloadFailure(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest,
 	name, reason, message string) (reconfigureTargetState, string, error) {
+	// Share 30 KiB of the condition across components, leaving room for names
+	// and the condition prefix. Keep at least 2 KiB per component in status
+	// even when a large request cannot fit in a single condition.
+	budget := max(2*1024, 30*1024/max(1, len(ops.Status.Components)))
 	if original := ops.Status.Components[name].Message; original != "" {
-		message = original + "; " + message
+		// Reserve space for both diagnostics before joining them. Either can
+		// use the other's unused space.
+		budget -= len("; ")
+		original = shortenReloadDiagnostic(original, max(budget/2, budget-len(message)))
+		message = original + "; " + shortenReloadDiagnostic(message, budget-len(original))
+	} else {
+		message = shortenReloadDiagnostic(message, budget)
 	}
 	err := saveParameterResult(ctx, cli, ops, name, reason, message)
 	return targetFailed, message, err
+}
+
+func shortenReloadDiagnostic(message string, limit int) string {
+	if len(message) <= limit {
+		return message
+	}
+	const marker = "...[truncated]"
+	return strings.ToValidUTF8(message[:limit-len(marker)], "") + marker
 }
 
 func reconcileParameterRollback(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest, name string,
@@ -540,14 +558,15 @@ func reconcileParameterRollback(ctx context.Context, cli client.Client, ops *ops
 	}
 	switch cp.Status.Phase {
 	case parametersv1alpha1.CFinishedPhase:
-		return finishReloadFailure(ctx, cli, ops, name, parameterRollbackSucceeded, "previous parameter settings restored")
+		return finishReloadFailure(ctx, cli, ops, name, parameterRollbackSucceeded, "previous parameter overrides restored")
 	case parametersv1alpha1.CMergeFailedPhase, parametersv1alpha1.CFailedAndPausePhase:
 		reason, message := reloadFailure(cp)
 		if reason == parameterOutcomeUnknown {
 			return finishReloadFailure(ctx, cli, ops, name, parameterRollbackUnconfirmed, "rollback unconfirmed: "+message)
 		}
 		if message == "" {
-			message = cp.Status.Message
+			// A general CP error can contain internal details or parameter values.
+			message = "configuration phase " + string(cp.Status.Phase)
 		}
 		return finishReloadFailure(ctx, cli, ops, name, parameterRollbackFailed, "rollback failed, check manually: "+message)
 	default:

@@ -391,11 +391,17 @@ func ObserveTarget(ctx Context, target *appsv1.ClusterComponentConfig) Status {
 			}
 			cfg := inst.Configs[idx]
 			if failure := cfg.Reconfigure; syncExec && failure != nil && failure.ConfigHash == ptr.Deref(configHash, "") {
+				// Workloads supplies the user-facing diagnostic. Never reconstruct it
+				// from the arguments or infer the result from the text.
+				detail := inst.PodName
+				if msg := strings.TrimSpace(failure.Message); msg != "" {
+					detail += ": " + msg
+				}
 				switch failure.Result {
 				case workloads.ReconfigureFailed:
-					failed = append(failed, inst.PodName)
+					failed = append(failed, detail)
 				case workloads.ReconfigureUnknown:
-					unknown = append(unknown, inst.PodName)
+					unknown = append(unknown, detail)
 				}
 			} else if ptr.Equal(cfg.ConfigHash, configHash) {
 				updated++
@@ -403,17 +409,29 @@ func ObserveTarget(ctx Context, target *appsv1.ClusterComponentConfig) Status {
 		}
 	}
 	if len(unknown) > 0 {
-		reason := fmt.Sprintf("reload outcome unknown on %v", unknown)
+		reason := "reload outcome unknown on " + reloadDiagnostics(unknown)
 		if len(failed) > 0 {
-			reason += fmt.Sprintf(", failed on %v", failed)
+			reason += ", failed on " + reloadDiagnostics(failed)
 		}
 		return makeStatus(parametersv1alpha1.ExecResultOutcomeUnknown, withReason(reason), withExpected(replicas), withSucceed(updated))
 	}
 	if len(failed) > 0 {
-		return makeStatus(parametersv1alpha1.ExecResultActionFailed, withReason(fmt.Sprintf("reload failed on %v", failed)), withExpected(replicas), withSucceed(updated))
+		return makeStatus(parametersv1alpha1.ExecResultActionFailed, withReason("reload failed on "+reloadDiagnostics(failed)), withExpected(replicas), withSucceed(updated))
 	}
 	if updated == replicas {
 		return makeStatus(StatusNone, withReason("reconfigure completed"), withExpected(replicas), withSucceed(updated))
 	}
 	return makeStatus(StatusRetry, withReason("reconfiguring"), withExpected(replicas), withSucceed(updated))
+}
+
+// Each outcome gets its own budget so a long diagnostic cannot hide the
+// other outcome. Both groups and their labels fit in 4 KiB per revision.
+func reloadDiagnostics(details []string) string {
+	const limit = 2000
+	sort.Strings(details)
+	message := strings.Join(details, "; ")
+	if len(message) > limit {
+		return strings.ToValidUTF8(message[:limit-3], "") + "..."
+	}
+	return message
 }

@@ -354,7 +354,7 @@ var _ = Describe("Reconfigure Controller", func() {
 				Reconfigure: &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}},
 			}}
 		})()).To(Succeed())
-		report := func(result workloads.ReconfigureResult, want string) {
+		report := func(result workloads.ReconfigureResult, want, diagnostic string) {
 			GinkgoHelper()
 			Expect(testapps.GetAndChangeObjStatus(&testCtx, itsKey, func(o *workloads.InstanceSet) {
 				o.Status.ObservedGeneration = o.Generation
@@ -363,7 +363,7 @@ var _ = Describe("Reconfigure Controller", func() {
 					PodName: its.Name + "-0",
 					Configs: []workloads.InstanceConfigStatus{{
 						Name:        configSpecName,
-						Reconfigure: &workloads.ReconfigureStatus{ConfigHash: *target.ConfigHash, Result: result},
+						Reconfigure: &workloads.ReconfigureStatus{ConfigHash: *target.ConfigHash, Result: result, Message: diagnostic},
 					}},
 				}}
 			})()).To(Succeed())
@@ -376,10 +376,13 @@ var _ = Describe("Reconfigure Controller", func() {
 				g.Expect(item.UpdateRevision).To(Equal(fmt.Sprint(cp.Generation)))
 				g.Expect(item.ReconcileDetail.CurrentRevision).To(Equal(item.UpdateRevision))
 				g.Expect(item.ReconcileDetail.ExecResult).To(Equal(want))
+				g.Expect(item.ReconcileDetail.ErrMessage).To(ContainSubstring(diagnostic))
+				g.Expect(cp.Status.Message).To(Equal(item.ReconcileDetail.ErrMessage))
+				g.Expect(configItemFailureMessage(&item, "")).To(Equal(item.ReconcileDetail.ErrMessage))
 			})).Should(Succeed())
 		}
-		report(workloads.ReconfigureFailed, parametersv1alpha1.ExecResultActionFailed)
-		report(workloads.ReconfigureUnknown, parametersv1alpha1.ExecResultOutcomeUnknown)
+		report(workloads.ReconfigureFailed, parametersv1alpha1.ExecResultActionFailed, "general_log: removal rejected")
+		report(workloads.ReconfigureUnknown, parametersv1alpha1.ExecResultOutcomeUnknown, "general_log: connection lost")
 
 		By("clearing the override and applying the concrete template value")
 		Eventually(testapps.GetAndChangeObj(&testCtx, key, func(cp *parametersv1alpha1.ComponentParameter) {
@@ -395,6 +398,9 @@ var _ = Describe("Reconfigure Controller", func() {
 			g.Expect(cp.Status.ObservedGeneration).To(Equal(cp.Generation))
 			g.Expect(cp.Status.Phase).To(Equal(parametersv1alpha1.CRunningPhase))
 			g.Expect(cp.Status.Message).To(BeEmpty())
+			if detail := cp.Status.ConfigurationItemStatus[0].ReconcileDetail; detail != nil {
+				g.Expect(detail.ErrMessage).NotTo(ContainSubstring("general_log"))
+			}
 		})).Should(Succeed())
 	})
 

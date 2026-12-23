@@ -25,7 +25,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -417,6 +419,43 @@ var _ = ginkgo.Describe("syncPolicy test", func() {
 		})
 	})
 })
+
+func TestObserveTargetDiagnostics(t *testing.T) {
+	g := NewWithT(t)
+	action := &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}}
+	target := &appsv1.ClusterComponentConfig{ConfigHash: ptr.To("current"), Reconfigure: ptr.To(true),
+		ReconfigureArgs: [][]string{{"option", "private-value"}}}
+	ctx := Context{
+		ConfigTemplate:   appsv1.ComponentFileTemplate{Name: "config", Reconfigure: action},
+		ClusterComponent: &appsv1.ClusterComponentSpec{Replicas: 3},
+		ITS:              &workloads.InstanceSet{},
+	}
+	ctx.ITS.Spec.Configs = []workloads.ConfigTemplate{{Name: "config", ConfigHash: target.ConfigHash,
+		Reconfigure: action, ReconfigureArgs: target.ReconfigureArgs}}
+	instance := func(pod, hash string, result workloads.ReconfigureResult, message string) workloads.InstanceStatus {
+		return workloads.InstanceStatus{PodName: pod, Configs: []workloads.InstanceConfigStatus{{
+			Name: "config", Reconfigure: &workloads.ReconfigureStatus{
+				ConfigHash: hash, Result: result, Reason: "internal-reason", Message: message,
+			},
+		}}}
+	}
+	ctx.ITS.Status.InstanceStatus = []workloads.InstanceStatus{
+		instance("db-2", "old", workloads.ReconfigureUnknown, "obsolete diagnostic"),
+		instance("db-1", "current", workloads.ReconfigureFailed, " \n"),
+		instance("db-0", "current", workloads.ReconfigureFailed, "option: unknown parameter"),
+	}
+	failed := ObserveTarget(ctx, target)
+	g.Expect(failed.Status).To(Equal(parametersv1alpha1.ExecResultActionFailed))
+	g.Expect(failed.Reason).To(Equal("reload failed on db-0: option: unknown parameter; db-1"))
+
+	ctx.ITS.Status.InstanceStatus[2] = instance("db-0", "current", workloads.ReconfigureUnknown, "option: "+strings.Repeat("断开", 1000))
+	mixed := ObserveTarget(ctx, target)
+	g.Expect(mixed.Status).To(Equal(parametersv1alpha1.ExecResultOutcomeUnknown))
+	g.Expect(mixed.Reason).To(ContainSubstring("db-0: option: 断开"))
+	g.Expect(mixed.Reason).To(HaveSuffix("..., failed on db-1"))
+	g.Expect(len(mixed.Reason)).To(BeNumerically("<=", 4096))
+	g.Expect(utf8.ValidString(mixed.Reason)).To(BeTrue())
+}
 
 func TestShouldBuildLegacyReconfigureAction(t *testing.T) {
 	newContext := func() Context {

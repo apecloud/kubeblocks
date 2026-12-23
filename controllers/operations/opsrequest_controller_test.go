@@ -1566,7 +1566,7 @@ func TestReconfigureSubmission(t *testing.T) {
 				t.Helper()
 				reportReload(t, r.Client, cp, result)
 				cp.Status.Message = "internal error, do not display"
-				cp.Status.ConfigurationItemStatus[0].ReconcileDetail.ErrMessage = diagnostic + strings.Repeat("诊断", 6000)
+				cp.Status.ConfigurationItemStatus[0].ReconcileDetail.ErrMessage = diagnostic + strings.Repeat("\u8bca\u65ad", 6000)
 				g.Expect(r.Status().Update(ctx, cp)).To(Succeed())
 			}
 			// The result comes from ExecResult, even if the text mentions another outcome.
@@ -1892,7 +1892,7 @@ func TestReconfigureSubmission(t *testing.T) {
 				r, cluster, ops := start(t, db)
 				reconcileOwnerTest(t, r, ops)
 				reportReload(t, r.Client, db, "ActionFailed")
-				db.Status.ConfigurationItemStatus[0].ReconcileDetail.ErrMessage += strings.Repeat("诊断", 6000)
+				db.Status.ConfigurationItemStatus[0].ReconcileDetail.ErrMessage += strings.Repeat("\u8bca\u65ad", 6000)
 				g.Expect(r.Status().Update(t.Context(), db)).To(Succeed())
 				if restoreStarted {
 					reconcileOwnerTest(t, r, ops)

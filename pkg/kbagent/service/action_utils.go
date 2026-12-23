@@ -120,7 +120,7 @@ func blockingCallActionWithTimeoutCap(ctx context.Context, action *kbaproto.Acti
 			if ctx.Err() != nil {
 				err = ctx.Err()
 			}
-			return nil, reconfigureExecFailure(action, arguments, err, result.stderr.String())
+			return nil, reconfigureExecFailure(err, result.stderr.String())
 		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {

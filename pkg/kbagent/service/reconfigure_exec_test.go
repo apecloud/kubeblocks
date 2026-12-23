@@ -26,7 +26,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/go-logr/logr"
 	. "github.com/onsi/ginkgo/v2"
@@ -79,7 +78,7 @@ var _ = Describe("Reconfigure Exec results", func() {
 		if code == 0 {
 			Expect(rsp.Message).To(BeEmpty())
 		} else {
-			Expect(rsp.Message).To(Equal("sql_mode: diagnostic"))
+			Expect(rsp.Message).To(Equal("diagnostic"))
 		}
 	},
 		Entry("success", 0, ""),
@@ -95,36 +94,40 @@ var _ = Describe("Reconfigure Exec results", func() {
 	It("keeps addon diagnostics on abnormal termination", func() {
 		rsp := run("echo disconnected >&2; kill -TERM $$")
 		Expect(rsp.Error).To(Equal("unknown"))
-		Expect(rsp.Message).To(Equal("sql_mode: disconnected"))
+		Expect(rsp.Message).To(Equal("disconnected"))
 	})
 
 	It("does not expose the executable path on start failure", func() {
 		action.Exec.Commands = []string{"/nonexistent/private-command"}
 		rsp := run("")
 		Expect(rsp.Error).To(Equal("unknown"))
-		Expect(rsp.Message).To(Equal("sql_mode: Action outcome is unknown"))
+		Expect(rsp.Message).To(Equal("Action outcome is unknown"))
 	})
 
-	It("does not infer a key from fixed command arguments or arbitrary overrides", func() {
-		action.Name = "reconfigure"
-		req.Arguments = nil
-		Expect(run("exit 112").Message).To(Equal("Action rejected"))
-		req.Arguments = [][]string{{"private-arg"}}
-		Expect(run("exit 1").Message).To(Equal("Action outcome is unknown"))
-		action.Name = "udf-reconfigure-user-server.cnf"
-		rsp := run("echo rejected >&2; exit 112")
-		Expect(rsp.Error).To(Equal("failed"))
-		Expect(rsp.Message).To(Equal("rejected"))
+	DescribeTable("never derives diagnostics from runtime arguments", func(name string) {
+		action.Name = name
+		for _, args := range [][][]string{nil, {{"example-value"}}, {{"example-value", "private-value"}}} {
+			req.Arguments = args
+			rsp := run("echo rejected >&2; exit 112")
+			Expect(rsp.Error).To(Equal("failed"))
+			Expect(rsp.Message).To(Equal("rejected"))
+			Expect(run("exit 112").Message).To(Equal("Action rejected"))
+		}
+	},
+		Entry("template", template),
+		Entry("lifecycle", "reconfigure"),
+		Entry("custom override", "udf-reconfigure-user-server.cnf"),
+	)
+
+	It("preserves a key supplied by the action itself exactly once", func() {
+		rsp := run("echo 'sql_mode: rejected' >&2; exit 112")
+		Expect(rsp.Message).To(Equal("sql_mode: rejected"))
 	})
 
 	It("bounds the diagnostic at a UTF-8 boundary", func() {
 		const symbol = "\U0001F6AB"
 		rsp := run("echo " + strings.Repeat(symbol, 512) + " >&2; exit 1")
-		Expect(rsp.Message).To(HavePrefix("sql_mode: " + symbol))
-		Expect(rsp.Message).To(HaveSuffix("..."))
-		Expect(len(rsp.Message)).To(BeNumerically("<=", 1024))
-		Expect(utf8.ValidString(rsp.Message)).To(BeTrue())
-		Expect(rsp.Message).NotTo(ContainSubstring("\uFFFD"))
+		Expect(rsp.Message).To(Equal(strings.Repeat(symbol, 255) + "..."))
 	})
 
 	It("keeps the ordinary action contract for lookalike names", func() {
@@ -170,7 +173,7 @@ var _ = Describe("Reconfigure Exec results", func() {
 			Expect(rsp.Message).To(BeEmpty())
 			Expect(string(rsp.Output)).To(Equal("prior-output\nnext\n"))
 		} else {
-			Expect(rsp.Message).To(Equal("sql_mode: final"))
+			Expect(rsp.Message).To(Equal("final"))
 			Expect(rsp.Output).To(BeEmpty())
 		}
 		data, err := os.ReadFile(trace)
@@ -190,7 +193,7 @@ var _ = Describe("Reconfigure Exec results", func() {
 			if [ -f "$MARKER" ]; then exit 1; fi
 			touch "$MARKER"; echo previous >&2; exit 112`)
 		Expect(rsp.Error).To(Equal("unknown"))
-		Expect(rsp.Message).To(Equal("sql_mode: Action outcome is unknown"))
+		Expect(rsp.Message).To(Equal("Action outcome is unknown"))
 	})
 
 	DescribeTable("preserves timeouts", func(async bool) {
@@ -198,7 +201,7 @@ var _ = Describe("Reconfigure Exec results", func() {
 		action.TimeoutSeconds = 1
 		rsp := run("echo pending >&2; sleep 10")
 		Expect(rsp.Error).To(Equal("timedOut"))
-		Expect(rsp.Message).To(Equal("sql_mode: pending"))
+		Expect(rsp.Message).To(Equal("pending"))
 	}, Entry("blocking", false), Entry("query", true))
 
 	It("does not report a previous rejection after timeout during retry backoff", func() {
@@ -207,6 +210,6 @@ var _ = Describe("Reconfigure Exec results", func() {
 		action.RetryPolicy = &proto.RetryPolicy{MaxRetries: 1, RetryInterval: 10 * time.Second}
 		rsp := run("echo previous >&2; exit 112")
 		Expect(rsp.Error).To(Equal("timedOut"))
-		Expect(rsp.Message).To(Equal("sql_mode: Action timed out"))
+		Expect(rsp.Message).To(Equal("Action timed out"))
 	})
 })

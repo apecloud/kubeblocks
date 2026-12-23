@@ -127,9 +127,9 @@ func (s *actionService) handleRequest(ctx context.Context, req *proto.ActionRequ
 	if !req.Query {
 		if err := checkReconfigure(ctx, req); err != nil {
 			// An untyped filesystem error also encodes as "unknown". Do not
-			// expose its path or attribute it to any of the requested keys.
+			// expose its path in the diagnostic.
 			if isReconfigureExec(action) && proto.Error2Type(err) == "unknown" {
-				return nil, reconfigureExecFailure(action, nil, err, "")
+				return nil, reconfigureExecFailure(err, "")
 			}
 			return nil, err
 		}
@@ -254,7 +254,7 @@ func callActionWithRetryCap(ctx context.Context, action *proto.Action, parameter
 		out, err := callActionWithRetryOnceCap(ctx, action, parameters, args, timeout, retryPolicy, capTimeout)
 		// Cancellation during retry backoff has no current attempt's stderr.
 		if err != nil && isReconfigureExec(action) && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-			return nil, reconfigureExecFailure(action, args, err, "")
+			return nil, reconfigureExecFailure(err, "")
 		}
 		return out, err
 	}

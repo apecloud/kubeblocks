@@ -254,9 +254,10 @@ var _ = Describe("lifecycle", func() {
 			Expect(ReconfigureDiagnostic(fmt.Errorf("internal: %w", err))).To(Equal(diagnostic))
 		},
 		Entry("lifecycle failure", "", "echo rejected >&2; exit 112", ErrActionFailed, "rejected"),
-		Entry("template failure", "reconfigure-cmpd-file", "echo refused >&2; exit 119", ErrActionFailed, "sql_mode: refused"),
-		Entry("unknown despite message", "reconfigure-cmpd-file", "echo rejected >&2; exit 1", proto.ErrUnknown, "sql_mode: rejected"),
-		Entry("timeout", "reconfigure-cmpd-file", "echo pending >&2; sleep 10", ErrActionTimedOut, "sql_mode: pending"),
+		Entry("template failure", "reconfigure-cmpd-file", "echo 'sql_mode: refused' >&2; exit 119", ErrActionFailed, "sql_mode: refused"),
+		Entry("unknown despite message", "reconfigure-cmpd-file", "echo rejected >&2; exit 1", proto.ErrUnknown, "rejected"),
+		Entry("timeout", "reconfigure-cmpd-file", "echo pending >&2; sleep 10", ErrActionTimedOut, "pending"),
+		Entry("custom override", "reconfigure-user-file", "echo rejected >&2; exit 112", ErrActionFailed, "rejected"),
 	)
 
 	Context("new", func() {

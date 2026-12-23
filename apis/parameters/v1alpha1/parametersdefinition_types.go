@@ -171,8 +171,9 @@ type ParametersDefinitionSpec struct {
 	//
 	// Diagnostics are user-visible text and do not determine the outcome. The addon must
 	// sanitize all Exec stderr, including on unexpected exits. Exclude parameter values,
-	// credentials, raw client output and internal errors. KBAgent limits the message
-	// length and includes the failing parameter name when known.
+	// credentials, raw client output and internal errors. The action may include the
+	// parameter name in its sanitized diagnostic. KBAgent limits the message length
+	// and does not infer parameter names from arguments.
 	//
 	// If the config volume mount path can be resolved from the workload pod template,
 	// KubeBlocks also guards the action with the target rendered file checksum.

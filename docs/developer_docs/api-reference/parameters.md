@@ -857,8 +857,9 @@ Success advances to the next key. Exhausting retries stops the batch and reports
 the last attempt&rsquo;s result and diagnostic. Earlier changes may have taken effect.</p>
 <p>Diagnostics are user-visible text and do not determine the outcome. The addon must
 sanitize all Exec stderr, including on unexpected exits. Exclude parameter values,
-credentials, raw client output and internal errors. KBAgent limits the message
-length and includes the failing parameter name when known.</p>
+credentials, raw client output and internal errors. The action may include the
+parameter name in its sanitized diagnostic. KBAgent limits the message length
+and does not infer parameter names from arguments.</p>
 <p>If the config volume mount path can be resolved from the workload pod template,
 KubeBlocks also guards the action with the target rendered file checksum.
 When the mount path cannot be resolved, the action is invoked without the checksum guard.
@@ -3409,8 +3410,9 @@ Success advances to the next key. Exhausting retries stops the batch and reports
 the last attempt&rsquo;s result and diagnostic. Earlier changes may have taken effect.</p>
 <p>Diagnostics are user-visible text and do not determine the outcome. The addon must
 sanitize all Exec stderr, including on unexpected exits. Exclude parameter values,
-credentials, raw client output and internal errors. KBAgent limits the message
-length and includes the failing parameter name when known.</p>
+credentials, raw client output and internal errors. The action may include the
+parameter name in its sanitized diagnostic. KBAgent limits the message length
+and does not infer parameter names from arguments.</p>
 <p>If the config volume mount path can be resolved from the workload pod template,
 KubeBlocks also guards the action with the target rendered file checksum.
 When the mount path cannot be resolved, the action is invoked without the checksum guard.

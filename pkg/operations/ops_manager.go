@@ -234,9 +234,8 @@ func (opsMgr *OpsManager) validateDependOnSuccessfulOps(reqCtx intctrlutil.Reque
 	if dependentOpsStr == "" {
 		return true, nil
 	}
-	opsNames := strings.Split(dependentOpsStr, ",")
-	allSucceeded := true
-	for _, opsName := range opsNames {
+	unfinished := make(map[string]*opsv1alpha1.OpsRequest)
+	for _, opsName := range strings.Split(dependentOpsStr, ",") {
 		ops := &opsv1alpha1.OpsRequest{}
 		if err := cli.Get(reqCtx.Ctx, client.ObjectKey{Name: opsName, Namespace: opsRes.OpsRequest.Namespace}, ops); err != nil {
 			if apierrors.IsNotFound(err) {
@@ -244,23 +243,10 @@ func (opsMgr *OpsManager) validateDependOnSuccessfulOps(reqCtx intctrlutil.Reque
 			}
 			return false, err
 		}
-		var relatedOpsArr []string
-		relatedOpsStr := ops.Annotations[constant.RelatedOpsAnnotationKey]
-		if relatedOpsStr != "" {
-			relatedOpsArr = strings.Split(relatedOpsStr, ",")
+		if ops.Status.Phase == opsv1alpha1.OpsSucceedPhase {
+			continue
 		}
-		if !slices.Contains(relatedOpsArr, opsRes.OpsRequest.Name) {
-			// annotate to the dependent opsRequest
-			relatedOpsArr = append(relatedOpsArr, opsRes.OpsRequest.Name)
-			if ops.Annotations == nil {
-				ops.Annotations = map[string]string{}
-			}
-			ops.Annotations[constant.RelatedOpsAnnotationKey] = strings.Join(relatedOpsArr, ",")
-			if err := cli.Update(reqCtx.Ctx, ops); err != nil {
-				return false, err
-			}
-		}
-		if slices.Contains([]opsv1alpha1.OpsPhase{opsv1alpha1.OpsFailedPhase, opsv1alpha1.OpsCancelledPhase, opsv1alpha1.OpsAbortedPhase}, ops.Status.Phase) {
+		if ops.IsComplete() {
 			condition := &metav1.Condition{
 				Type:    opsv1alpha1.ConditionTypeCancelled,
 				Status:  metav1.ConditionTrue,
@@ -269,12 +255,27 @@ func (opsMgr *OpsManager) validateDependOnSuccessfulOps(reqCtx intctrlutil.Reque
 			}
 			return false, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsCancelledPhase, condition)
 		}
-		if ops.Status.Phase != opsv1alpha1.OpsSucceedPhase {
-			// A later prerequisite may already have failed.
-			allSucceeded = false
+		unfinished[opsName] = ops
+	}
+
+	// Register wake-ups only after ruling out cancellation or a missing prerequisite.
+	for _, ops := range unfinished {
+		var related []string
+		if names := ops.Annotations[constant.RelatedOpsAnnotationKey]; names != "" {
+			related = strings.Split(names, ",")
+		}
+		if slices.Contains(related, opsRes.OpsRequest.Name) {
+			continue
+		}
+		if ops.Annotations == nil {
+			ops.Annotations = map[string]string{}
+		}
+		ops.Annotations[constant.RelatedOpsAnnotationKey] = strings.Join(append(related, opsRes.OpsRequest.Name), ",")
+		if err := cli.Update(reqCtx.Ctx, ops); err != nil {
+			return false, err
 		}
 	}
-	return allSucceeded, nil
+	return len(unfinished) == 0, nil
 }
 
 // opsTimeout returns zero and false when the request has no deadline.

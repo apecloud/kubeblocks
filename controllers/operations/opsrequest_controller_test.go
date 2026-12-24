@@ -1046,17 +1046,16 @@ var _ = Describe("OpsRequest Controller", func() {
 			By("mock ops1 phase to Succeed")
 			mockCompRunning(replicas, true)
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops1))).Should(Equal(opsv1alpha1.OpsSucceedPhase))
-			Eventually(testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(ops2), func(g Gomega, opsRequest *opsv1alpha1.OpsRequest) {
-				g.Expect(opsRequest.Annotations[constant.ReconcileAnnotationKey]).ShouldNot(BeEmpty())
-			})).Should(Succeed())
 
-			By("expect for next ops is Running")
+			By("running ops2 after ops1 leaves the queue while ops3 keeps waiting")
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops2))).Should(Equal(opsv1alpha1.OpsRunningPhase))
 			Eventually(testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(clusterObj), func(g Gomega, cluster *appsv1.Cluster) {
-				// ops1 should be dequeue
-				opsSlice, _ := opsutil.GetOpsRequestSliceFromCluster(cluster)
-				g.Expect(len(opsSlice)).Should(Equal(2))
+				opsSlice, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(opsSlice).To(HaveLen(2))
+				g.Expect(opsSlice[0].Name).To(Equal(ops2.Name))
 				g.Expect(opsSlice[0].InQueue).Should(BeFalse())
+				g.Expect(opsSlice[1].Name).To(Equal(ops3.Name))
 				g.Expect(opsSlice[1].InQueue).Should(BeTrue())
 			})).Should(Succeed())
 		})
@@ -1396,6 +1395,15 @@ func TestFailedQueueHeadOnlyCancelsExplicitDependents(t *testing.T) {
 	last.Name, last.UID = "stop-after-stop", "last"
 	last.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: dependent.Name}
 	r := ownerTestReconciler(t, cluster, head, backup, dependent, last, independent)
+	// Cancellation must still work when neither prerequisite can accept another annotation.
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if op, ok := obj.(*opsv1alpha1.OpsRequest); ok && op.Annotations[constant.RelatedOpsAnnotationKey] != "" {
+				return fmt.Errorf("cannot register a waiter on %s", op.Name)
+			}
+			return cli.Update(ctx, obj, opts...)
+		},
+	})
 	step := func(op *opsv1alpha1.OpsRequest, phase opsv1alpha1.OpsPhase) {
 		t.Helper()
 		reconcileOwnerTest(t, r, op)
@@ -1443,6 +1451,45 @@ func TestFailedQueueHeadOnlyCancelsExplicitDependents(t *testing.T) {
 	advance(independent, opsv1alpha1.OpsCreatingPhase)
 	step(independent, opsv1alpha1.OpsRunningPhase)
 	g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(HaveValue(BeTrue()))
+}
+
+func TestOpsRequestWaitsOnlyForUnfinishedPrerequisites(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	cluster, stop := ownerTestObjects()
+	stop.Status.Phase = opsv1alpha1.OpsPendingPhase
+	running := stop.DeepCopy()
+	running.Name, running.UID = "backup-running", "running"
+	running.Spec.Type = opsv1alpha1.BackupType
+	running.Labels[constant.OpsRequestTypeLabelKey] = string(running.Spec.Type)
+	running.Status.Phase = opsv1alpha1.OpsRunningPhase
+	done := running.DeepCopy()
+	done.Name, done.UID = "backup-done", "done"
+	done.Status.Phase = opsv1alpha1.OpsSucceedPhase
+	stop.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: running.Name + "," + done.Name}
+	r := ownerTestReconciler(t, cluster, stop, running, done)
+	refresh := func(op *opsv1alpha1.OpsRequest) {
+		t.Helper()
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(op), op)).To(Succeed())
+	}
+
+	reconcileOwnerTest(t, r, stop)
+	reconcileOwnerTest(t, r, stop)
+	refresh(stop)
+	refresh(running)
+	refresh(done)
+	g.Expect(stop.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
+	g.Expect(running.Annotations[constant.RelatedOpsAnnotationKey]).To(Equal(stop.Name))
+	g.Expect(done.Annotations).NotTo(HaveKey(constant.RelatedOpsAnnotationKey))
+
+	running.Status.Phase = opsv1alpha1.OpsSucceedPhase
+	g.Expect(r.Status().Update(ctx, running)).To(Succeed())
+	reconcileOwnerTest(t, r, running)
+	refresh(stop)
+	g.Expect(stop.Annotations[constant.ReconcileAnnotationKey]).To(Equal(running.ResourceVersion))
+	reconcileOwnerTest(t, r, stop)
+	refresh(stop)
+	g.Expect(stop.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
 }
 
 func TestOpsRequestTimeoutBeforeActionRetry(t *testing.T) {

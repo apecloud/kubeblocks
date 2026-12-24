@@ -8,7 +8,7 @@ run-name: Create Release Branch
 jobs:
   create-branch:
     if: startsWith(github.ref_name, 'release-')
-    uses: apecloud/apecloud-cd/.github/workflows/feishui-message.yml@v0.2.25
+    uses: apecloud/apecloud-cd/.github/workflows/feishui-message.yml@v0.2.24
     with:
       TYPE: "6"
       BOT_TYPE: "specify"

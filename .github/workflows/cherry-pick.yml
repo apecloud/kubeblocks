@@ -154,7 +154,7 @@ jobs:
     if: >-
       (failure() || cancelled()) && needs.authorize.result == 'success' &&
       needs.authorize.outputs.branch != ''
-    uses: apecloud/apecloud-cd/.github/workflows/feishui-message.yml@v0.2.25
+    uses: apecloud/apecloud-cd/.github/workflows/feishui-message.yml@v0.2.24
     with:
       TYPE: "5"
       BOT_TYPE: "specify"
@@ -167,5 +167,5 @@ jobs:
     needs: authorize
     if: needs.authorize.outputs.label == 'true'
     # Keep bot-generated label events so Cherry Pick Label Check runs after edits.
-    uses: apecloud/apecloud-cd/.github/workflows/pull-request-label-pick.yml@v0.2.25
+    uses: apecloud/apecloud-cd/.github/workflows/pull-request-label-pick.yml@v0.2.24
     secrets: inherit

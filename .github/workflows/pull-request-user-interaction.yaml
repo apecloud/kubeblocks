@@ -8,7 +8,7 @@ on:
       - release-*
 
 env:
-  GITHUB_TOKEN: ${{ secrets.KUBEBLOCKS_TOKEN }}
+  GITHUB_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
   REVIEWERS: 'ruijun2002'
   REPO: 'kubeblocks'
   ISINTERACTION: ''
@@ -37,15 +37,15 @@ jobs:
                 }
               }
             }' -f org=${{ github.repository_owner }} -f repo=${{ env.REPO }} -F number=${{ github.event.pull_request.number }}  > label_data.json
-          echo 'ISINTERACTION='$(jq '.data.repository.pullRequest.closingIssuesReferences.edges[].node.labels.edges[].node | select(.name== "area/user-interaction")' label_data.json) >> $GITHUB_ENV 
-         
+          echo 'ISINTERACTION='$(jq '.data.repository.pullRequest.closingIssuesReferences.edges[].node.labels.edges[].node | select(.name== "area/user-interaction")' label_data.json) >> $GITHUB_ENV
+
 
       - name: Add labels
         if: ${{ env.ISINTERACTION != null }}
         uses: actions-cool/issues-helper@v3
         with:
           actions: 'add-labels'
-          token: ${{ secrets.KUBEBLOCKS_TOKEN }}
+          token: ${{ env.GITHUB_TOKEN }}
           issue-number: ${{ github.event.pull_request.number }}
           labels: 'area/user-interaction'
 
@@ -54,4 +54,4 @@ jobs:
         if: ${{ env.ISINTERACTION != null }}
         with:
           reviewers: ${{ env.REVIEWERS }}
-          token: ${{ secrets.KUBEBLOCKS_TOKEN }}
+          token: ${{ env.GITHUB_TOKEN }}

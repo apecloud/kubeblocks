@@ -62,7 +62,6 @@ import (
 	kboperations "github.com/apecloud/kubeblocks/pkg/operations"
 	customops "github.com/apecloud/kubeblocks/pkg/operations/custom"
 	opsutil "github.com/apecloud/kubeblocks/pkg/operations/util"
-	parameterscore "github.com/apecloud/kubeblocks/pkg/parameters/core"
 	testapps "github.com/apecloud/kubeblocks/pkg/testutil/apps"
 	testk8s "github.com/apecloud/kubeblocks/pkg/testutil/k8s"
 	testops "github.com/apecloud/kubeblocks/pkg/testutil/operations"
@@ -1219,7 +1218,7 @@ func ownerTestObjects() (*appsv1.Cluster, *opsv1alpha1.OpsRequest) {
 func ownerTestReconciler(t *testing.T, objects ...client.Object) *OpsRequestReconciler {
 	t.Helper()
 	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{batchv1.AddToScheme, corev1.AddToScheme, appsv1.AddToScheme, opsv1alpha1.AddToScheme, parametersv1alpha1.AddToScheme, workloads.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{batchv1.AddToScheme, corev1.AddToScheme, appsv1.AddToScheme, opsv1alpha1.AddToScheme, workloads.AddToScheme} {
 		if err := add(scheme); err != nil {
 			t.Fatal(err)
 		}
@@ -1373,18 +1372,14 @@ func TestOpsRequestSameOwnerStillExecutesStop(t *testing.T) {
 	}
 }
 
-func TestReconfigureRetriesMissingComponentParameter(t *testing.T) {
+func TestOpsRequestRetriesMissingDependency(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
 		cluster, ops := ownerTestObjects()
-		ops.Spec.Type = opsv1alpha1.ReconfiguringType
-		ops.Labels[constant.OpsRequestTypeLabelKey] = string(ops.Spec.Type)
+		// OpsManager reads this ConfigMap before dispatch and again on completion.
+		ops.Annotations = map[string]string{constant.DisableHAAnnotationKey: "ha"}
 		ops.Spec.TimeoutSeconds = ptr.To(int32(10))
-		ops.Spec.Reconfigures = []opsv1alpha1.Reconfigure{{
-			ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "db"},
-			Parameters:   []opsv1alpha1.ParameterPair{{Key: "max_connections", Value: ptr.To("200")}},
-		}}
 		ops.Status.Phase = opsv1alpha1.OpsPendingPhase
 		r := ownerTestReconciler(t, cluster, ops)
 		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
@@ -1400,20 +1395,32 @@ func TestReconfigureRetriesMissingComponentParameter(t *testing.T) {
 
 		reconcileOwnerTest(t, r, ops)
 		expectRetry(opsv1alpha1.OpsCreatingPhase)
-
-		// The retry can submit the change once the dependency exists.
-		cp := &parametersv1alpha1.ComponentParameter{
-			ObjectMeta: metav1.ObjectMeta{Namespace: cluster.Namespace, Name: parameterscore.GenerateComponentConfigurationName(cluster.Name, "db")},
-			Spec:       parametersv1alpha1.ComponentParameterSpec{ClusterName: cluster.Name, ComponentName: "db"},
-		}
-		g.Expect(r.Create(ctx, cp)).To(Succeed())
+		config := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+			Name: "ha", Namespace: ops.Namespace, Annotations: map[string]string{"enable": "true"},
+		}}
+		g.Expect(r.Create(ctx, config)).To(Succeed())
 		reconcileOwnerTest(t, r, ops)
-		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
-		g.Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("200")))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(HaveValue(BeTrue()))
 
-		// Losing the dependency during observation must still allow a timeout retry.
-		g.Expect(r.Delete(ctx, cp)).To(Succeed())
+		// Stop has completed, but its dependency disappeared before the final reconcile.
+		cluster.Status.Phase = appsv1.StoppedClusterPhase
+		cluster.Status.Components["db"] = appsv1.ClusterComponentStatus{
+			Phase: appsv1.StoppedComponentPhase, ObservedGeneration: cluster.Generation, UpToDate: true,
+		}
+		g.Expect(r.Status().Update(ctx, cluster)).To(Succeed())
+		its := &workloads.InstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "demo-db", Namespace: cluster.Namespace}}
+		its.Spec.Stop = ptr.To(true)
+		its.Spec.Replicas = ptr.To(int32(1))
+		its.Status.InstanceStatus = []workloads.InstanceStatus{{
+			PodName: "demo-db-0", DesiredState: workloads.InstanceDesiredStateOffline, CurrentState: workloads.InstanceCurrentStateAbsent,
+		}}
+		g.Expect(r.Create(ctx, its)).To(Succeed())
+		g.Expect(r.Delete(ctx, config)).To(Succeed())
 		expectRetry(opsv1alpha1.OpsRunningPhase)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+
 		time.Sleep(10 * time.Second)
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(r.Get(ctx, req.NamespacedName, ops)).To(Succeed())

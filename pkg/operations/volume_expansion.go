@@ -150,7 +150,7 @@ func (ve volumeExpansionOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCt
 		}
 		return replicaCount
 	}
-	patch := client.MergeFrom(opsRequest.DeepCopy())
+	patch := client.MergeFromWithOptions(opsRequest.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	if opsRequest.Status.Components == nil {
 		ve.initComponentStatus(opsRequest)
 	}

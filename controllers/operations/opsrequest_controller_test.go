@@ -32,6 +32,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -787,12 +788,16 @@ func pendingOpsReconciler(t *testing.T, ops *opsv1alpha1.OpsRequest, recorder re
 	t.Helper()
 	g := NewWithT(t)
 	scheme := runtime.NewScheme()
+	g.Expect(batchv1.AddToScheme(scheme)).To(Succeed())
 	g.Expect(corev1.AddToScheme(scheme)).To(Succeed())
 	g.Expect(appsv1.AddToScheme(scheme)).To(Succeed())
 	g.Expect(opsv1alpha1.AddToScheme(scheme)).To(Succeed())
 	g.Expect(workloads.AddToScheme(scheme)).To(Succeed())
-	cluster := testapps.NewClusterFactory(ops.Namespace, ops.Spec.ClusterName, "").AddComponent("db", "mysql").Get()
-	cluster.Spec.ComponentSpecs[0].Replicas = 1
+	factory := testapps.NewClusterFactory(ops.Namespace, ops.Spec.ClusterName, "").AddComponent("db", "mysql").SetReplicas(1)
+	if ops.Spec.Type == opsv1alpha1.VolumeExpansionType {
+		factory.AddVolumeClaimTemplate("data", testapps.NewPVCSpec("5Gi"))
+	}
+	cluster := factory.Get()
 	cluster.Status.Phase = appsv1.RunningClusterPhase
 	cluster.Status.Components = map[string]appsv1.ClusterComponentStatus{"db": {Phase: appsv1.RunningComponentPhase}}
 	compDef := testapps.NewComponentDefinitionFactory("mysql").SetDefaultSpec().GetObject()
@@ -809,11 +814,11 @@ func pendingOpsReconciler(t *testing.T, ops *opsv1alpha1.OpsRequest, recorder re
 }
 
 // Simulate an OpsRequest informer that has not caught up with the API server.
-func withStalePending(base client.WithWatch, pending *opsv1alpha1.OpsRequest) client.Client {
+func withCachedOpsRequest(base client.WithWatch, cached *opsv1alpha1.OpsRequest) client.Client {
 	return interceptor.NewClient(base, interceptor.Funcs{
 		Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if current, ok := obj.(*opsv1alpha1.OpsRequest); ok && key == client.ObjectKeyFromObject(pending) {
-				pending.DeepCopyInto(current)
+			if current, ok := obj.(*opsv1alpha1.OpsRequest); ok && key == client.ObjectKeyFromObject(cached) {
+				cached.DeepCopyInto(current)
 				return nil
 			}
 			return cli.Get(ctx, key, obj, opts...)
@@ -821,7 +826,7 @@ func withStalePending(base client.WithWatch, pending *opsv1alpha1.OpsRequest) cl
 	})
 }
 
-func TestRestartRejectsStalePending(t *testing.T) {
+func TestRestartRejectsStalePendingAndRunning(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
@@ -844,7 +849,7 @@ func TestRestartRejectsStalePending(t *testing.T) {
 
 		// A Cluster event wakes the request across a second boundary.
 		time.Sleep(time.Second)
-		r.Client = withStalePending(base, pending)
+		r.Client = withCachedOpsRequest(base, pending)
 		_, err = r.Reconcile(ctx, req)
 		current := &opsv1alpha1.OpsRequest{}
 		g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
@@ -877,6 +882,7 @@ func TestRestartRejectsStalePending(t *testing.T) {
 		g.Expect(current.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
 		g.Expect(current.Status.StartTimestamp).To(Equal(started))
 
+		running := current.DeepCopy()
 		// Restart completion on this branch requires a recreated, ready Pod.
 		labels := constant.GetCompLabels(cluster.Name, "db")
 		labels[constant.RoleLabelKey] = "primary"
@@ -892,6 +898,11 @@ func TestRestartRejectsStalePending(t *testing.T) {
 		g.Expect(current.Status.Progress).To(Equal("1/1"))
 		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
 		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+
+		// The Pod becomes unready while the OpsRequest cache still shows Running.
+		pod.Status.Conditions[0].Status = corev1.ConditionFalse
+		g.Expect(base.Status().Update(ctx, pod)).To(Succeed())
+		checkStaleProgress(t, r, base, running, current)
 	})
 }
 
@@ -908,7 +919,7 @@ func TestScalingStartRespectsPendingCancellation(t *testing.T) {
 	current := pending.DeepCopy()
 	current.Spec.Cancel = true
 	g.Expect(base.Update(ctx, current)).To(Succeed())
-	r.Client = withStalePending(base, pending)
+	r.Client = withCachedOpsRequest(base, pending)
 	_, err := r.Reconcile(ctx, req)
 	g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
 	g.Expect(current.Status.LastConfiguration.Components).To(BeEmpty())
@@ -922,4 +933,62 @@ func TestScalingStartRespectsPendingCancellation(t *testing.T) {
 	g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
 	g.Expect(cluster.Spec.ComponentSpecs[0].Replicas).To(Equal(int32(1)))
 	g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+}
+
+func TestVolumeExpansionRejectsStaleProgress(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	ops := testops.NewOpsRequestObj("expand", "default", "demo", opsv1alpha1.VolumeExpansionType)
+	size := resource.MustParse("5Gi")
+	ops.Spec.VolumeExpansionList = []opsv1alpha1.VolumeExpansion{{
+		ComponentOps:         opsv1alpha1.ComponentOps{ComponentName: "db"},
+		VolumeClaimTemplates: []opsv1alpha1.OpsRequestVolumeClaimTemplate{{Name: "data", Storage: size}},
+	}}
+	r, base, cluster := pendingOpsReconciler(t, ops, record.NewFakeRecorder(20))
+	ops.Status.Phase = opsv1alpha1.OpsRunningPhase
+	ops.Status.StartTimestamp = metav1.Now()
+	g.Expect(base.Status().Update(ctx, ops)).To(Succeed())
+	opsutil.SetOpsRequestToCluster(cluster, []opsv1alpha1.OpsRecorder{{Name: ops.Name, Type: ops.Spec.Type}})
+	g.Expect(base.Update(ctx, cluster)).To(Succeed())
+
+	labels := constant.GetCompLabels(cluster.Name, "db")
+	labels[constant.VolumeClaimTemplateNameLabelKey] = "data"
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "data-demo-db-0", Namespace: cluster.Namespace, Labels: labels},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound, Capacity: corev1.ResourceList{corev1.ResourceStorage: size}},
+	}
+	pvc.Spec.Resources.Requests = corev1.ResourceList{corev1.ResourceStorage: size}
+	g.Expect(base.Create(ctx, pvc)).To(Succeed())
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+	running := ops.DeepCopy()
+	_, err := r.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(base.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+	g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsSucceedPhase))
+	g.Expect(ops.Status.Progress).To(Equal("1/1"))
+
+	// A later expansion changes the PVC before the OpsRequest cache catches up.
+	pvc.Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse("8Gi")
+	g.Expect(base.Update(ctx, pvc)).To(Succeed())
+	checkStaleProgress(t, r, base, running, ops)
+}
+
+func checkStaleProgress(t *testing.T, r *OpsRequestReconciler, base client.WithWatch, running, completed *opsv1alpha1.OpsRequest) {
+	t.Helper()
+	g := NewWithT(t)
+	ctx := t.Context()
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(running)}
+	r.Client = withCachedOpsRequest(base, running)
+	_, err := r.Reconcile(ctx, req)
+	current := &opsv1alpha1.OpsRequest{}
+	g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
+	g.Expect(current.Status.Progress).To(Equal("1/1"))
+	g.Expect(current.Status).To(Equal(completed.Status))
+	g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "stale progress returned %v", err)
+
+	r.Client = base
+	_, err = r.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
+	g.Expect(current.Status).To(Equal(completed.Status))
 }

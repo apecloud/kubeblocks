@@ -250,7 +250,7 @@ func (c componentOpsHelper) reconcileActionWithComponentOps(reqCtx intctrlutil.R
 	}
 	// if no specified components, we should check the all components phase of cluster.
 	oldOpsRequest := opsRequest.DeepCopy()
-	patch := client.MergeFrom(oldOpsRequest)
+	patch := client.MergeFromWithOptions(oldOpsRequest, client.MergeFromWithOptimisticLock{})
 	if opsRequest.Status.Components == nil {
 		opsRequest.Status.Components = map[string]opsv1alpha1.OpsRequestComponentStatus{}
 	}

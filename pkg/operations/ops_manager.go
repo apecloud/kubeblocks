@@ -60,6 +60,9 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 	if opsBehaviour, ok = opsMgr.OpsMap[opsRequest.Spec.Type]; !ok || opsBehaviour.OpsHandler == nil {
 		return &ctrl.Result{}, PatchOpsHandlerNotSupported(reqCtx.Ctx, cli, opsRes)
 	}
+	if _, expired := opsTimeout(opsRequest); opsRequest.Status.Phase == opsv1alpha1.OpsCreatingPhase && expired {
+		return &ctrl.Result{}, abortExpiredOpsBeforeDispatch(reqCtx, cli, opsRes)
+	}
 	if err = opsMgr.initRuntime(reqCtx, cli, opsRes); err != nil {
 		return nil, err
 	}
@@ -162,6 +165,10 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 	if opsBehaviour, ok = opsMgr.OpsMap[opsRes.OpsRequest.Spec.Type]; !ok || opsBehaviour.OpsHandler == nil {
 		return 0, PatchOpsHandlerNotSupported(reqCtx.Ctx, cli, opsRes)
 	}
+	// ReconcileAction can dispatch new work. Keep cancellation's existing result ordering.
+	if _, expired := opsTimeout(opsRequest); opsRequest.Status.Phase == opsv1alpha1.OpsRunningPhase && expired {
+		return 0, abortExpiredOpsBeforeDispatch(reqCtx, cli, opsRes)
+	}
 	if err = opsMgr.initRuntime(reqCtx, cli, opsRes); err != nil {
 		return 0, err
 	}
@@ -261,28 +268,53 @@ func (opsMgr *OpsManager) validateDependOnSuccessfulOps(reqCtx intctrlutil.Reque
 	return true, nil
 }
 
-// handleOpsIsRunningTimedOut handles if the opsRequest is timed out.
+// opsTimeout returns zero and false when the request has no deadline.
+func opsTimeout(ops *opsv1alpha1.OpsRequest) (remaining time.Duration, expired bool) {
+	if ops.Spec.TimeoutSeconds == nil || *ops.Spec.TimeoutSeconds == 0 {
+		return 0, false
+	}
+	remaining = time.Until(ops.Status.StartTimestamp.Add(time.Duration(*ops.Spec.TimeoutSeconds) * time.Second))
+	return remaining, remaining <= 0
+}
+
+const opsTimeoutMessage = "Aborted due to exceeding the specified timeout period (timeoutSeconds)"
+
+func abortExpiredOpsBeforeDispatch(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
+	// Keep the candidate private so the controller cannot flush a rejected timeout on error.
+	original := opsRes.OpsRequest
+	candidate := *opsRes
+	candidate.OpsRequest = original.DeepCopy()
+	condition := opsv1alpha1.NewAbortedCondition(opsTimeoutMessage)
+	candidate.OpsRequest.SetStatusCondition(*condition)
+	candidate.OpsRequest.Status.Phase = opsv1alpha1.OpsAbortedPhase
+	candidate.OpsRequest.Status.CompletionTimestamp = metav1.Now()
+
+	// A delayed wake-up may still see a request that has already completed.
+	patch := client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})
+	if err := cli.Status().Patch(reqCtx.Ctx, candidate.OpsRequest, patch); err != nil {
+		return err
+	}
+	recordOpsEvents(&candidate, []*metav1.Condition{condition})
+	if err := DequeueOpsRequestInClusterAnnotation(reqCtx.Ctx, cli, &candidate); err != nil {
+		return err
+	}
+	*original = *candidate.OpsRequest
+	return nil
+}
+
 func (opsMgr *OpsManager) checkAndHandleOpsTimeout(reqCtx intctrlutil.RequestCtx,
 	cli client.Client,
 	opsRes *OpsResource,
 	requeueAfter time.Duration) (time.Duration, error) {
-	timeoutSeconds := opsRes.OpsRequest.Spec.TimeoutSeconds
-	if timeoutSeconds == nil || *timeoutSeconds == 0 {
-		return requeueAfter, nil
-	}
-	timeoutPoint := opsRes.OpsRequest.Status.StartTimestamp.Add(time.Duration(*timeoutSeconds) * time.Second)
-	if !time.Now().Before(timeoutPoint) {
+	remaining, expired := opsTimeout(opsRes.OpsRequest)
+	if expired {
 		return 0, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsAbortedPhase,
-			opsv1alpha1.NewAbortedCondition("Aborted due to exceeding the specified timeout period (timeoutSeconds)"))
+			opsv1alpha1.NewAbortedCondition(opsTimeoutMessage))
 	}
-	timeoutRequeueAfter := time.Until(timeoutPoint)
-	if requeueAfter != 0 {
-		if timeoutRequeueAfter < requeueAfter {
-			return timeoutRequeueAfter, nil
-		}
-		return requeueAfter, nil
+	if remaining > 0 && (requeueAfter == 0 || remaining < requeueAfter) {
+		return remaining, nil
 	}
-	return timeoutRequeueAfter, nil
+	return requeueAfter, nil
 }
 
 func GetOpsManager() *OpsManager {

@@ -1,0 +1,175 @@
+name: E2E Test KubeBlocks
+
+on:
+  workflow_dispatch:
+    inputs:
+      VERSION:
+        description: 'kubeblocks release version'
+        required: true
+        default: ''
+      PRE_VERSION:
+        description: 'kubeblocks previous version of upgrade'
+        required: false
+        default: ''
+      TEST_TYPE:
+        description: 'test type (e.g.  mysql|postgresql|redis|mongodb)'
+        required: false
+        default: ''
+      CLOUD_PROVIDER:
+        description: 'cloud provider'
+        required: true
+        default: 'vke'
+        type: choice
+        options:
+          - vke
+          - eks
+      CLUSTER_VERSION:
+        description: 'k8s cluster version'
+        required: false
+        default: "1.37"
+        type: choice
+        options:
+          - "1.37"
+          - "1.36"
+          - "1.35"
+          - "1.34"
+          - "1.33"
+      INSTANCE_TYPE:
+        description: 'node instance types (e.g. amd64/arm64)'
+        required: false
+        default: 'amd64'
+        type: choice
+        options:
+          - amd64
+          - arm64
+      ARGS:
+        description: 'e2e test args'
+        required: false
+        default: ''
+      CLUSTER_MODE:
+        description: Kubernetes cluster mode
+        type: choice
+        default: existing
+        options:
+          - existing
+          - terraform
+      EXISTING_CLUSTER_ID:
+        description: Existing cluster for a single run
+        type: choice
+        default: cluster-1
+        options:
+          - cluster-1
+          - cluster-2
+          - cluster-3
+          - cluster-4
+      RELEASE_BRANCH:
+        description: 'Leave empty for a single run or enter main for release groups'
+        type: string
+        required: false
+        default: ''
+      DRY_RUN:
+        description: Only generate and preview test matrix
+        type: boolean
+        default: false
+
+run-name: KB e2e:${{ inputs.PRE_VERSION }} to ${{ inputs.VERSION }} ${{ inputs.CLUSTER_MODE }} ${{ inputs.RELEASE_BRANCH && 'release' || 'single' }} ${{ inputs.DRY_RUN && 'preview' || inputs.TEST_TYPE }}
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ !inputs.DRY_RUN && inputs.CLUSTER_MODE == 'existing' && inputs.RELEASE_BRANCH != '' && format('kb-e2e-branch-{0}', inputs.RELEASE_BRANCH) || format('kb-e2e-run-{0}', github.run_id) }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      release-version: ${{ steps.version.outputs.release-version }}
+      cluster-region: ${{ steps.version.outputs.cluster-region }}
+      groups: ${{ steps.plan.outputs.groups }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check release version
+        id: version
+        env:
+          VERSION: ${{ inputs.VERSION }}
+          GH_TOKEN: ${{ github.token }}
+          REGION: >-
+            ${{ inputs.CLOUD_PROVIDER == 'eks' && vars.REGION_AWS_EKS ||
+                inputs.CLOUD_PROVIDER == 'vke' && vars.REGION_VOLCENGINE_VKE ||
+                inputs.CLOUD_PROVIDER == 'gke' && vars.REGION_GCP_GKE ||
+                inputs.CLOUD_PROVIDER == 'aks' && vars.REGION_AZURE_AKS ||
+                inputs.CLOUD_PROVIDER == 'aks-cn' && vars.REGION_AZURE_CN_AKS || '' }}
+        run: |
+          release=$(bash .github/utils/utils.sh --type 18 --tag-name "$VERSION")
+          if [[ -z "$release" ]]; then
+            echo 'Release version not found' >&2
+            exit 1
+          fi
+          echo "release-version=$release" >> "$GITHUB_OUTPUT"
+          echo "cluster-region=$REGION" >> "$GITHUB_OUTPUT"
+      - name: Prepare e2e groups
+        id: plan
+        env:
+          CLUSTER_MODE: ${{ inputs.CLUSTER_MODE }}
+          RELEASE_BRANCH: ${{ inputs.RELEASE_BRANCH }}
+          EXISTING_CLUSTER_ID: ${{ inputs.EXISTING_CLUSTER_ID }}
+          TEST_TYPE: ${{ inputs.TEST_TYPE }}
+        run: python3 .github/utils/e2e_groups.py >> "$GITHUB_OUTPUT"
+
+  preview:
+    if: inputs.DRY_RUN
+    needs: prepare
+    strategy: &groups
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.groups) }}
+    uses: apecloud/apecloud-cd/.github/workflows/kubeblocks-test-k8s.yml@v0.2.24
+    with: &kubeblocks
+      APECD_REF: v0.2.24
+      entry-version: '2'
+      dry-run: ${{ inputs.DRY_RUN }}
+      cluster-mode: ${{ inputs.CLUSTER_MODE }}
+      existing-cluster-id: ${{ matrix.cluster-id }}
+      group-prefix: ${{ matrix.prefix }}
+      CLOUD_PROVIDER: ${{ inputs.CLOUD_PROVIDER }}
+      KB_VERSION: ${{ needs.prepare.outputs.release-version }}
+      KB_PRE_VERSION: ${{ inputs.PRE_VERSION }}
+      CLUSTER_VERSION: ${{ inputs.CLUSTER_VERSION }}
+      INSTANCE_TYPE: ${{ inputs.INSTANCE_TYPE }}
+      REGION: ${{ needs.prepare.outputs.cluster-region }}
+      ARGS: ${{ inputs.ARGS }}
+      TEST_TYPE: ${{ matrix.test-type }}
+
+  run-groups:
+    name: ${{ matrix.group }} / ${{ matrix.cluster-id }}
+    if: ${{ !inputs.DRY_RUN && inputs.CLUSTER_MODE == 'existing' }}
+    needs: prepare
+    permissions: &execution-permissions
+      actions: read
+      contents: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.prepare.outputs.groups) }}
+    concurrency:
+      group: kb-e2e-existing-${{ matrix.cluster-id }}
+      cancel-in-progress: false
+      queue: max
+    uses: apecloud/apecloud-cd/.github/workflows/kubeblocks-test-k8s.yml@v0.2.24
+    with: *kubeblocks
+    secrets: inherit
+
+  terraform:
+    if: ${{ !inputs.DRY_RUN && inputs.CLUSTER_MODE == 'terraform' }}
+    needs: prepare
+    permissions: *execution-permissions
+    strategy: *groups
+    uses: apecloud/apecloud-cd/.github/workflows/kubeblocks-test-k8s.yml@v0.2.24
+    with: *kubeblocks
+    secrets: inherit

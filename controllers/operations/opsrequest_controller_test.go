@@ -939,6 +939,59 @@ func TestScalingStartRespectsPendingCancellation(t *testing.T) {
 	g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
 }
 
+func TestOpsRequestRetriesMissingDependency(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		ops := testops.NewOpsRequestObj("stop", "default", "demo", opsv1alpha1.StopType)
+		ops.Annotations = map[string]string{constant.DisableHAAnnotationKey: "ha"}
+		ops.Spec.TimeoutSeconds = pointer.Int32(10)
+		r, base, cluster := pendingOpsReconciler(t, ops, record.NewFakeRecorder(20))
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+		expectRetry := func(phase opsv1alpha1.OpsPhase) {
+			t.Helper()
+			result, err := r.Reconcile(ctx, req)
+			if !apierrors.IsNotFound(err) {
+				t.Errorf("%s lost dependency error: result=%v err=%v", phase, result, err)
+			}
+			g.Expect(base.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(phase))
+		}
+
+		// OpsManager needs the ConfigMap before dispatching Stop.
+		_, err := r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+		expectRetry(opsv1alpha1.OpsCreatingPhase)
+		g.Expect(base.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+			Name: "ha", Namespace: ops.Namespace, Annotations: map[string]string{"enable": "true"},
+		}})).To(Succeed())
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(HaveValue(BeTrue()))
+
+		// Stop cannot observe progress while the InstanceSet is missing.
+		expectRetry(opsv1alpha1.OpsRunningPhase)
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+		time.Sleep(10 * time.Second)
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(base.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+
+		// A retry after deletion of the request itself should stop.
+		g.Expect(base.Delete(ctx, ops)).To(Succeed())
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(apierrors.IsNotFound(base.Get(ctx, req.NamespacedName, ops))).To(BeTrue())
+		result, err := r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result.IsZero()).To(BeTrue())
+	})
+}
+
 func TestStopTimeoutBeforeActionRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := NewWithT(t)

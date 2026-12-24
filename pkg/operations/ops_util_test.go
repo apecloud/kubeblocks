@@ -21,15 +21,19 @@ package operations
 
 import (
 	"fmt"
+	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/pointer"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	opsv1alpha1 "github.com/apecloud/kubeblocks/apis/operations/v1alpha1"
@@ -535,3 +539,25 @@ var _ = Describe("OpsUtil functions", func() {
 		})
 	})
 })
+
+func TestPatchRunningStatusRejectsStaleResult(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	scheme := runtime.NewScheme()
+	g.Expect(opsv1alpha1.AddToScheme(scheme)).To(Succeed())
+	ops := &opsv1alpha1.OpsRequest{ObjectMeta: metav1.ObjectMeta{Name: "running", Namespace: "default"}}
+	ops.Status.Phase = opsv1alpha1.OpsRunningPhase
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ops).WithObjects(ops).Build()
+	key := client.ObjectKeyFromObject(ops)
+	g.Expect(cli.Get(ctx, key, ops)).To(Succeed())
+	before := ops.DeepCopy()
+	ops.Status.Progress = "2/3"
+	g.Expect(PatchOpsStatusWithOpsDeepCopy(ctx, cli, &OpsResource{OpsRequest: ops}, before, ops.Status.Phase)).To(Succeed())
+
+	stale := before.DeepCopy()
+	stale.Status.Progress = "1/3"
+	err := PatchOpsStatusWithOpsDeepCopy(ctx, cli, &OpsResource{OpsRequest: stale}, before, stale.Status.Phase)
+	g.Expect(cli.Get(ctx, key, ops)).To(Succeed())
+	g.Expect(ops.Status.Progress).To(Equal("2/3"))
+	g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "stale result returned %v", err)
+}

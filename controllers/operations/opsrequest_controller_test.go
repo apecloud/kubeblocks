@@ -1463,9 +1463,11 @@ func TestReconfigureSubmission(t *testing.T) {
 		db, peer := parameter("db", 1), parameter("peer", 1)
 		r, _, ops := start(t, db, peer)
 		base := r.Client.(client.WithWatch)
+		statusWrites := 0
 		r.Client = interceptor.NewClient(base, interceptor.Funcs{
 			SubResourcePatch: func(ctx context.Context, cli client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-				if request, ok := obj.(*opsv1alpha1.OpsRequest); ok && len(request.Status.Components) > 0 {
+				if request, ok := obj.(*opsv1alpha1.OpsRequest); ok {
+					statusWrites++
 					g.Expect(request.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
 					g.Expect(request.Status.Components["db"].Reason).To(Equal("ParametersSubmitted"))
 					g.Expect(request.Status.Components["peer"].Reason).To(Equal("ParametersSubmitted"))
@@ -1474,6 +1476,7 @@ func TestReconfigureSubmission(t *testing.T) {
 			},
 		})
 		reconcileOwnerTest(t, r, ops)
+		g.Expect(statusWrites).To(Equal(1))
 		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
 		g.Expect(ops.Status.Components).To(HaveLen(2))
@@ -1865,9 +1868,6 @@ func TestReconfigureSubmission(t *testing.T) {
 				cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: removed})
 				cluster.Generation++
 				g.Expect(base.Update(ctx, cluster)).To(Succeed())
-				r.Client = withCachedOpsRequest(base, ops)
-				_, err = r.Reconcile(ctx, req)
-				g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
 			}
 			r.Client = base
 			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())

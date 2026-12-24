@@ -176,13 +176,12 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 			return requeueAfter, err
 		}
 	}
-	if opsRequestPhase, requeueAfter, err = opsBehaviour.OpsHandler.ReconcileAction(reqCtx, cli, opsRes); err != nil &&
-		!isOpsRequestFailedPhase(opsRequestPhase) && opsRequestPhase != opsv1alpha1.OpsAbortedPhase {
+	opsRequestPhase, requeueAfter, err = opsBehaviour.OpsHandler.ReconcileAction(reqCtx, cli, opsRes)
+	if err != nil && opsRequestPhase != opsv1alpha1.OpsFailedPhase && opsRequestPhase != opsv1alpha1.OpsAbortedPhase {
 		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal) {
 			return requeueAfter, opsMgr.handleOpsCompleted(reqCtx, cli, opsRes, opsv1alpha1.OpsFailedPhase,
 				opsv1alpha1.NewCancelFailedCondition(opsRequest, err), opsv1alpha1.NewFailedCondition(opsRequest, err))
 		}
-		// if the opsRequest phase is not failed, skipped
 		return requeueAfter, err
 	}
 	switch opsRequestPhase {

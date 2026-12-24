@@ -94,19 +94,14 @@ func (r *reconfigureAction) SaveLastConfiguration(reqCtx intctrlutil.RequestCtx,
 }
 
 func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Client, resource *OpsResource) error {
-	if len(resource.OpsRequest.Spec.Reconfigures) == 0 || len(resource.OpsRequest.Status.LastConfiguration.Components) == 0 {
-		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, `invalid reconfigure request: %s`, resource.OpsRequest.GetName())
+	ops := resource.OpsRequest
+	if len(ops.Spec.Reconfigures) == 0 || len(ops.Status.LastConfiguration.Components) == 0 {
+		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, `invalid reconfigure request: %s`, ops.Name)
 	}
-	reconfigures := resource.OpsRequest.Spec.Reconfigures
-	for _, reconfigure := range reconfigures {
+	for _, reconfigure := range ops.Spec.Reconfigures {
 		if err := validateReconfigure(reconfigure); err != nil {
 			return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "invalid reconfigure request for component %s: %v", reconfigure.ComponentName, err)
 		}
-	}
-	// A stale Creating event must not restart submissions after the batch has finished.
-	ops := resource.OpsRequest
-	if err := PatchOpsStatus(reqCtx.Ctx, cli, resource, ops.Status.Phase); err != nil {
-		return err
 	}
 	names, targets, err := r.loadTargets(reqCtx.Ctx, cli, resource)
 	if err != nil {
@@ -268,7 +263,7 @@ func prepareSubmissions(ops *opsv1alpha1.OpsRequest, names []string, targets map
 			setParameterResult(&ops.Status, name, parameterConflict, message)
 			continue
 		}
-		if hasSubmissionResult(ops.Status.Components[name]) {
+		if reason := ops.Status.Components[name].Reason; reason == parametersSubmitted || reason == parameterConflict {
 			continue
 		}
 		current := target.values(cp.Spec.Desired)
@@ -323,8 +318,8 @@ func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Clie
 		return targetAborted, result.Message, nil
 	}
 	snapshot := ops.Status.LastConfiguration.Components[name].Parameters
-	if snapshot == nil || !hasSubmissionResult(result) {
-		return targetWaiting, "", nil
+	if snapshot == nil {
+		return targetFailed, "missing previous parameter settings", nil
 	}
 	cp := target.parameter
 	if cp == nil {
@@ -527,15 +522,6 @@ const (
 	parameterConflict         = "ParameterConflict"
 	parameterValidationFailed = "ParameterValidationFailed"
 )
-
-func hasSubmissionResult(status opsv1alpha1.OpsRequestComponentStatus) bool {
-	switch status.Reason {
-	case parametersSubmitted, parameterConflict, parameterValidationFailed:
-		return true
-	default:
-		return false
-	}
-}
 
 func saveParameterResult(ctx context.Context, cli client.Client, resource *OpsResource, name, reason, message string) error {
 	ops := resource.OpsRequest

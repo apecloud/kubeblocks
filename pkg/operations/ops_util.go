@@ -175,11 +175,6 @@ func patchOpsRequestToCreating(reqCtx intctrlutil.RequestCtx,
 	return nil
 }
 
-// isOpsRequestFailedPhase checks the OpsRequest phase is Failed
-func isOpsRequestFailedPhase(opsRequestPhase opsv1alpha1.OpsPhase) bool {
-	return opsRequestPhase == opsv1alpha1.OpsFailedPhase
-}
-
 // validateOpsWaitingPhase validates whether the current cluster phase is expected, and whether the waiting time exceeds the limit.
 // only requests with `Pending` phase will be validated.
 func validateOpsNeedWaitingClusterPhase(cluster *appsv1.Cluster, ops *opsv1alpha1.OpsRequest, opsBehaviour OpsBehaviour) error {

@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
+	kbappsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
@@ -70,6 +71,15 @@ func (r *statusReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 	if isTerminating(pod) {
 		setPodUnavailableStatus(inst, workloads.InstanceCurrentStateTerminating, pod.Name, getPodRevision(pod))
 		return kubebuilderx.Continue, nil
+	}
+
+	role := r.observedRoleOfPod(inst, pod)
+	invalidated := false
+	if !stopped && !model.IsReconciliationPaused(inst) && ptr.Deref(inst.Spec.InstanceUpdateStrategyType, "") != kbappsv1.OnDeleteStrategyType {
+		invalidated, err = instanceconfig.InvalidateRoleDelivery(pod, inst.Spec.Configs, inst.Status.Role, role, inst.Spec.PodUpdatePolicy)
+		if err != nil {
+			return kubebuilderx.Continue, err
+		}
 	}
 
 	ready, available, updated := false, false, false
@@ -119,7 +129,7 @@ func (r *statusReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 	inst.Status.UpToDate = updated && inst.Status.UpToDate
 	inst.Status.Ready = ready
 	inst.Status.Available = available
-	inst.Status.Role = r.observedRoleOfPod(inst, pod)
+	inst.Status.Role = role
 	inst.Status.VolumeExpansion = r.hasRunningVolumeExpansion(tree, inst)
 	configs, err := instanceconfig.FromPod(pod)
 	if err != nil {
@@ -127,6 +137,10 @@ func (r *statusReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 	}
 	inst.Status.Configs = instanceconfig.WithErrors(inst.Spec.Configs, configs, inst.Status.Configs)
 
+	// Commit the withdrawn hashes before the update reconciler can invoke Exec.
+	if invalidated {
+		return kubebuilderx.RetryAfter(0), nil
+	}
 	if !stopped && inst.Spec.MinReadySeconds > 0 && !available {
 		if ready {
 			return kubebuilderx.RetryAfter(time.Second), nil

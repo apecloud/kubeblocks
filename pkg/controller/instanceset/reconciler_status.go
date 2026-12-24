@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	kbappsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
@@ -75,6 +76,11 @@ func (r *statusReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 		return kubebuilderx.Continue, err
 	}
 	nameToTemplateMap, err := instancetemplate.BuildInstanceTemplateExtMap(its, tree)
+	if err != nil {
+		return kubebuilderx.Continue, err
+	}
+
+	invalidated, err := invalidateRoleDeliveries(its, podList, nameToTemplateMap)
 	if err != nil {
 		return kubebuilderx.Continue, err
 	}
@@ -214,6 +220,10 @@ func (r *statusReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 		return kubebuilderx.Continue, err
 	}
 
+	// Commit the withdrawn hashes before the update reconciler can invoke Exec.
+	if invalidated {
+		return kubebuilderx.RetryAfter(0), nil
+	}
 	if !stopping && its.Spec.MinReadySeconds > 0 && availableReplicas != readyReplicas {
 		return kubebuilderx.ContinueWithRetryAfter(time.Second), nil
 	}
@@ -552,6 +562,38 @@ func setInstanceStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet
 	return nil
 }
 
+func invalidateRoleDeliveries(its *workloads.InstanceSet, pods []*corev1.Pod, templates map[string]*instancetemplate.InstanceTemplateExt) (bool, error) {
+	strategy := its.Spec.InstanceUpdateStrategy
+	if len(its.Spec.Roles) == 0 || isStopRequested(its) || model.IsReconciliationPaused(its) || (strategy != nil && strategy.Type == kbappsv1.OnDeleteStrategyType) {
+		return false, nil
+	}
+	roles := composeRoleMap(*its)
+	invalidated := false
+	for _, pod := range pods {
+		template := templates[pod.Name]
+		if template == nil || isTerminating(pod) || len(template.Configs) == 0 {
+			continue
+		}
+		previous := its.FindInstanceStatus(pod.Name)
+		if previous == nil {
+			continue
+		}
+		changed, err := instanceconfig.InvalidateRoleDelivery(pod, template.Configs, previous.Role, observedPodRole(pod, roles), its.Spec.PodUpdatePolicy)
+		if err != nil {
+			return false, err
+		}
+		invalidated = invalidated || changed
+	}
+	return invalidated, nil
+}
+
+func observedPodRole(pod *corev1.Pod, roles map[string]workloads.ReplicaRole) string {
+	if intctrlutil.PodIsReadyWithLabel(*pod) {
+		return roles[getRoleName(pod)].Name
+	}
+	return ""
+}
+
 func observePodRuntime(its *workloads.InstanceSet, pod *corev1.Pod, roles map[string]workloads.ReplicaRole) (instancestatus.Observation, error) {
 	observation := instancestatus.Observation{
 		InstanceName: pod.Name,
@@ -566,11 +608,7 @@ func observePodRuntime(its *workloads.InstanceSet, pod *corev1.Pod, roles map[st
 	observation.Ready = isImageMatched(pod) && intctrlutil.IsPodReady(pod)
 	observation.Available = observation.Ready && intctrlutil.IsPodAvailable(pod, its.Spec.MinReadySeconds)
 	observation.Failed = instancePodFailed(pod)
-	if intctrlutil.PodIsReadyWithLabel(*pod) {
-		if role, ok := roles[getRoleName(pod)]; ok {
-			observation.Role = role.Name
-		}
-	}
+	observation.Role = observedPodRole(pod, roles)
 	configs, err := instanceconfig.FromPod(pod)
 	if err != nil && !isStopRequested(its) {
 		return observation, err

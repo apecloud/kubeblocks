@@ -21,6 +21,7 @@ package lifecycle
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -40,6 +41,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	kbacli "github.com/apecloud/kubeblocks/pkg/kbagent/client"
 	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
+	"github.com/apecloud/kubeblocks/pkg/kbagent/service"
 )
 
 type mockReader struct {
@@ -161,6 +163,102 @@ var _ = Describe("lifecycle", func() {
 
 		kbacli.UnsetMockClient()
 	})
+
+	It("extracts only the diagnostic without changing the action error", func() {
+		result := &reconfigureError{error: ErrActionFailed, diagnostic: "sql_mode: rejected"}
+		wrapped := fmt.Errorf("internal detail: %w", result)
+		Expect(errors.Is(wrapped, ErrActionFailed)).To(BeTrue())
+		Expect(ReconfigureDiagnostic(wrapped)).To(Equal("sql_mode: rejected"))
+		Expect(ReconfigureDiagnostic(nil)).To(BeEmpty())
+		Expect(ReconfigureDiagnostic(fmt.Errorf("raw: %w", ErrActionFailed))).To(BeEmpty())
+		Expect(ReconfigureDiagnostic(newActionAggregateError([]error{result, ErrActionTimedOut}))).To(BeEmpty())
+	})
+
+	DescribeTable("does not publish raw agent errors", func(name string, spec *appsv1.Action, kind string, want error) {
+		pods[0].Name = "demo-0"
+		lifecycleActions.Reconfigure = spec
+		lfa, err := New(namespace, clusterName, compName, lifecycleActions, nil, nil, pods)
+		Expect(err).NotTo(HaveOccurred())
+		mockKBAgentClient(func(r *kbacli.MockClientMockRecorder) {
+			r.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{
+				Error: kind, Message: "exit code: 1, stderr: private: failed",
+			}, nil).Times(1)
+		})
+		opts := &Options{TargetPodName: pods[0].Name}
+		if name == "" {
+			err = lfa.Reconfigure(ctx, nil, opts, nil)
+		} else {
+			err = lfa.UserDefined(ctx, nil, opts, name, spec, nil)
+		}
+		Expect(errors.Is(err, want)).To(BeTrue())
+		Expect(ReconfigureDiagnostic(err)).To(BeEmpty())
+	},
+		Entry("ordinary Exec", "backup", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "failed", ErrActionFailed),
+		Entry("HTTP", "", &appsv1.Action{HTTP: &appsv1.HTTPAction{}}, "failed", ErrActionFailed),
+		Entry("gRPC", "reconfigure-cmpd-file", &appsv1.Action{GRPC: &appsv1.GRPCAction{}}, "failed", ErrActionFailed),
+		Entry("internal", "", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "internalError", ErrActionInternalError),
+		Entry("unrecognized", "", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "unexpected", proto.ErrUnknown),
+		Entry("in progress", "", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "inProgress", ErrActionInProgress),
+		Entry("precondition", "", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "preconditionFailed", ErrPreconditionFailed),
+	)
+
+	It("ignores a response when the client reports a transport error", func() {
+		lifecycleActions.Reconfigure = customAction
+		lfa, err := New(namespace, clusterName, compName, lifecycleActions, nil, nil, pods)
+		Expect(err).NotTo(HaveOccurred())
+		mockKBAgentClient(func(r *kbacli.MockClientMockRecorder) {
+			r.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{
+				Error: "failed", Message: "incomplete",
+			}, errors.New("private endpoint")).Times(1)
+		})
+		err = lfa.Reconfigure(ctx, nil, nil, nil)
+		Expect(err).To(HaveOccurred())
+		Expect(errors.Is(err, ErrActionFailed)).To(BeFalse())
+		Expect(ReconfigureDiagnostic(err)).To(BeEmpty())
+	})
+
+	DescribeTable("preserves the Exec outcome and only the agent diagnostic through JSON",
+		func(name, script string, want error, diagnostic string) {
+			pods[0].Name = "demo-0"
+			customAction.Exec.Command = []string{"sh", "-c", script, "--"}
+			lifecycleActions.Reconfigure = customAction
+			lfa, err := New(namespace, clusterName, compName, lifecycleActions, nil, nil, pods)
+			Expect(err).NotTo(HaveOccurred())
+			wireName := "reconfigure"
+			if name != "" {
+				wireName = UDFActionName(name)
+			}
+			services, err := service.New(logger, []proto.Action{{
+				Name: wireName, Exec: &proto.ExecAction{Commands: customAction.Exec.Command}, TimeoutSeconds: 1,
+			}}, nil, nil)
+			Expect(err).NotTo(HaveOccurred())
+			mockKBAgentClient(func(r *kbacli.MockClientMockRecorder) {
+				r.Action(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+					payload, err := json.Marshal(req)
+					Expect(err).NotTo(HaveOccurred())
+					data, err := services[0].HandleRequest(ctx, payload)
+					Expect(err).NotTo(HaveOccurred())
+					var rsp proto.ActionResponse
+					Expect(json.Unmarshal(data, &rsp)).To(Succeed())
+					return rsp, nil
+				}).Times(1)
+			})
+			opts := &Options{TargetPodName: pods[0].Name}
+			if name == "" {
+				err = lfa.Reconfigure(ctx, nil, opts, nil)
+			} else {
+				opts.Arguments = [][]string{{"sql_mode", "private"}}
+				err = lfa.UserDefined(ctx, nil, opts, name, customAction, nil)
+			}
+			Expect(errors.Is(err, want)).To(BeTrue())
+			Expect(ReconfigureDiagnostic(fmt.Errorf("internal: %w", err))).To(Equal(diagnostic))
+		},
+		Entry("lifecycle failure", "", "echo rejected >&2; exit 112", ErrActionFailed, "rejected"),
+		Entry("template failure", "reconfigure-cmpd-file", "echo 'sql_mode: refused' >&2; exit 119", ErrActionFailed, "sql_mode: refused"),
+		Entry("unknown despite message", "reconfigure-cmpd-file", "echo rejected >&2; exit 1", proto.ErrUnknown, "rejected"),
+		Entry("timeout", "reconfigure-cmpd-file", "echo pending >&2; sleep 10", ErrActionTimedOut, "pending"),
+		Entry("custom override", "reconfigure-user-file", "echo rejected >&2; exit 112", ErrActionFailed, "rejected"),
+	)
 
 	Context("new", func() {
 		It("nil pod", func() {

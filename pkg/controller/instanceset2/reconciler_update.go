@@ -32,6 +32,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
+	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
@@ -191,6 +192,9 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 		newInst := desiredInstanceMap[inst.Name]
 		mergedInst := copyAndMergeInstance(inst, newInst)
 		if mergedInst != nil {
+			if res, err := instanceconfig.CheckInstanceReloadTargets(inst, newInst, oldInstanceList); err != nil || res != kubebuilderx.Continue {
+				return res, err
+			}
 			err = tree.Update(mergedInst)
 			if err != nil {
 				return kubebuilderx.Continue, err

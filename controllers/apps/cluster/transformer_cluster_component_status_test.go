@@ -128,6 +128,12 @@ var _ = Describe("cluster component status transformer", func() {
 
 		ordinary.Annotations[constant.KubeBlocksGenerationKey] = "4"
 		first.Status.Conditions[0].Reason = "WorkloadNotUpdated"
+		Expect(transformer.Transform(transCtx, dag)).To(Succeed())
+		Expect(cluster.Status.Shardings["sharding1"].Message).To(Equal(map[string]string{
+			"Component/" + first.Name:  "missing image",
+			"Component/" + second.Name: "reload sharding1-1",
+		}))
+
 		second.Generation++
 		Expect(transformer.Transform(transCtx, dag)).To(Succeed())
 		Expect(cluster.Status.Components["comp1"].Message).To(Equal(ordinary.Status.Message))

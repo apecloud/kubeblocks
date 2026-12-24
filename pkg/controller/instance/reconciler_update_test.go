@@ -45,6 +45,7 @@ func TestInstanceConfigUpdateRouting(t *testing.T) {
 	for _, tc := range []struct {
 		name                                        string
 		changeSource, addMount, restart, injectedCM bool
+		selector                                    kbappsv1.TargetPodSelector
 		reloadErr                                   error
 	}{
 		{name: "source switch", changeSource: true},
@@ -52,12 +53,14 @@ func TestInstanceConfigUpdateRouting(t *testing.T) {
 		{name: "same mount reload"},
 		{name: "same mount reload before restart", restart: true},
 		{name: "failed reload leaves hash absent", reloadErr: lifecycle.ErrActionFailed},
+		{name: "failed Any reload targets this instance", selector: kbappsv1.AnyReplica, reloadErr: lifecycle.ErrActionFailed},
 		{name: "injected old-only ConfigMap", injectedCM: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inst, pod, tree, spy := newInstanceConfigUpdateFixture(t)
 			inst.Spec.Configs[0].ConfigHash = ptr.To("desired-hash")
 			inst.Spec.Configs[0].Restart = ptr.To(tc.restart)
+			inst.Spec.Configs[0].Reconfigure.Exec.TargetPodSelector = tc.selector
 			spy.reloadErr = tc.reloadErr
 			if tc.changeSource {
 				inst.Spec.Template.Spec.Volumes[0].ConfigMap.Name = "desired-config"
@@ -77,7 +80,7 @@ func TestInstanceConfigUpdateRouting(t *testing.T) {
 			if _, err := NewUpdateReconciler().Reconcile(tree); err != nil {
 				t.Fatal(err)
 			}
-			if !mountChanged && !tc.restart {
+			if !mountChanged {
 				if len(spy.configs) != 0 {
 					t.Fatal("action ran before invalidation")
 				}
@@ -91,6 +94,9 @@ func TestInstanceConfigUpdateRouting(t *testing.T) {
 			}
 			if !reflect.DeepEqual(spy.configs, wantCalls) {
 				t.Fatalf("reloads = %v, want %v", spy.configs, wantCalls)
+			}
+			if tc.selector == kbappsv1.AnyReplica && (spy.opts == nil || spy.opts.TargetPodName != pod.Name) {
+				t.Fatalf("expected Exec on %s, got options %+v", pod.Name, spy.opts)
 			}
 			pods := tree.List(&corev1.Pod{})
 			if mountChanged || tc.restart {
@@ -233,11 +239,13 @@ func TestInstanceMixedConfigUpdateRouting(t *testing.T) {
 type instanceConfigUpdateSpy struct {
 	lifecycle.Lifecycle
 	configs         []string
+	opts            *lifecycle.Options
 	switchoverCalls int
 	reloadErr       error
 }
 
-func (s *instanceConfigUpdateSpy) Reconfigure(_ context.Context, _ client.Reader, _ *lifecycle.Options, parameters map[string]string) error {
+func (s *instanceConfigUpdateSpy) Reconfigure(_ context.Context, _ client.Reader, opts *lifecycle.Options, parameters map[string]string) error {
+	s.opts = opts
 	s.configs = append(s.configs, parameters["id"])
 	return s.reloadErr
 }

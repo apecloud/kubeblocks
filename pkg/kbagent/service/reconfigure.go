@@ -24,11 +24,13 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 
 	"github.com/pkg/errors"
 
 	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
+	"github.com/apecloud/kubeblocks/pkg/kbagent/util"
 )
 
 const (
@@ -36,6 +38,47 @@ const (
 	configFilesRemoved = "KB_CONFIG_FILES_REMOVED"
 	configFilesUpdated = "KB_CONFIG_FILES_UPDATED"
 )
+
+func isReconfigureExec(action *proto.Action) bool {
+	return action.Exec != nil && util.IsReconfigureAction(action.Name)
+}
+
+type reconfigureExecError struct {
+	cause   error
+	message string
+}
+
+func (e *reconfigureExecError) Error() string { return e.message }
+func (e *reconfigureExecError) Unwrap() error { return e.cause }
+
+// Only a normal exit in the reserved range confirms rejection. In particular,
+// an ExitError after a signal has exit code -1, and a start error has no code.
+func reconfigureExecFailure(err error, stderr string) error {
+	cause := proto.ErrUnknown
+	fallback := "Action outcome is unknown"
+	var exit *exec.ExitError
+	switch {
+	case errors.Is(err, proto.ErrTimedOut), errors.Is(err, context.DeadlineExceeded):
+		cause = proto.ErrTimedOut
+		fallback = "Action timed out"
+	case errors.As(err, &exit) && exit.ExitCode() >= 112 && exit.ExitCode() <= 119:
+		cause = proto.ErrFailed
+		fallback = "Action rejected"
+	}
+
+	// Only the action knows which arguments are safe to name in stderr.
+	// Even template actions can receive arbitrary runtime arguments.
+	message := strings.TrimSpace(stderr)
+	if message == "" {
+		message = fallback
+	}
+	const limit = 1024
+	message = strings.ToValidUTF8(message, "\uFFFD")
+	if len(message) > limit {
+		message = strings.ToValidUTF8(message[:limit-3], "") + "..."
+	}
+	return &reconfigureExecError{cause: cause, message: message}
+}
 
 func checkReconfigure(_ context.Context, req *proto.ActionRequest) error {
 	if req.Action != "reconfigure" && !strings.HasPrefix(req.Action, "udf-reconfigure") {

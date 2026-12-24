@@ -20,9 +20,11 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package rollout
 
 import (
+	"maps"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	appsv1alpha1 "github.com/apecloud/kubeblocks/apis/apps/v1alpha1"
@@ -179,5 +181,66 @@ func TestReplaceShardingInstanceTemplatesAlwaysProvidesDefaultForFreshRollout(t 
 	}
 	if tpls[""] == nil {
 		t.Fatalf("expected a default template entry for the current rollout, got nil — this is the regression that panics teardown")
+	}
+}
+
+func TestReplaceInstanceTemplatesApplyCanaryMeta(t *testing.T) {
+	rollout := &appsv1alpha1.Rollout{}
+	rollout.UID = types.UID("12345678-1234-1234-1234-1234567890ab")
+	strategy := appsv1alpha1.RolloutStrategy{Replace: &appsv1alpha1.RolloutStrategyReplace{}}
+	instanceMeta := &appsv1alpha1.RolloutInstanceMeta{
+		Canary: &appsv1alpha1.InstanceMeta{
+			Labels:      map[string]string{"track": "canary"},
+			Annotations: map[string]string{"owner": "rollout"},
+		},
+	}
+	spec := appsv1.ClusterComponentSpec{
+		Replicas:            2,
+		FlatInstanceOrdinal: true,
+		Instances: []appsv1.InstanceTemplate{{
+			Name:        "aaa",
+			Replicas:    ptr.To[int32](1),
+			Labels:      map[string]string{"track": "stable", "zone": "a"},
+			Annotations: map[string]string{"zone": "a"},
+		}},
+	}
+
+	for name, buildTemplates := range map[string]func() (map[string]*appsv1.InstanceTemplate, bool, error){
+		"component": func() (map[string]*appsv1.InstanceTemplate, bool, error) {
+			return replaceCompInstanceTemplates(rollout,
+				appsv1alpha1.RolloutComponent{Strategy: strategy, InstanceMeta: instanceMeta}, &spec)
+		},
+		"sharding": func() (map[string]*appsv1.InstanceTemplate, bool, error) {
+			return replaceShardingInstanceTemplates(rollout,
+				appsv1alpha1.RolloutSharding{Strategy: strategy, InstanceMeta: instanceMeta}, &appsv1.ClusterSharding{Template: spec})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tpls, _, err := buildTemplates()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			for tplName, want := range map[string]struct{ labels, annotations map[string]string }{
+				"": {
+					labels:      map[string]string{"track": "canary"},
+					annotations: map[string]string{"owner": "rollout", instanceTemplateCreatedByAnnotationKey: "yes"},
+				},
+				"aaa": {
+					labels:      map[string]string{"track": "canary", "zone": "a"},
+					annotations: map[string]string{"owner": "rollout", "zone": "a", instanceTemplateCreatedByAnnotationKey: "yes"},
+				},
+			} {
+				tpl := tpls[tplName]
+				if tpl == nil {
+					t.Fatalf("expected a template for %q", tplName)
+				}
+				if !maps.Equal(tpl.Labels, want.labels) {
+					t.Fatalf("template %q: expected labels %v, got %v", tplName, want.labels, tpl.Labels)
+				}
+				if !maps.Equal(tpl.Annotations, want.annotations) {
+					t.Fatalf("template %q: expected annotations %v, got %v", tplName, want.annotations, tpl.Annotations)
+				}
+			}
+		})
 	}
 }

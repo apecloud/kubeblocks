@@ -445,7 +445,7 @@ func (r *restoreJobBuilder) build() *batchv1.Job {
 	r.InjectManagerContainer(&job.Spec.Template.Spec)
 
 	// 4. inject datasafed if needed
-	if r.buildWithRepo {
+	if r.buildWithRepo && r.backupRepo != nil {
 		mountPath := "/backupdata"
 		kopiaRepoPath := r.backupSet.Backup.Status.KopiaRepoPath
 		encryptionConfig := r.backupSet.Backup.Status.EncryptionConfig

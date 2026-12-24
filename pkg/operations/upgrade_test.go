@@ -582,15 +582,10 @@ var _ = Describe("Upgrade OpsRequest", func() {
 		_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 		Expect(err).ShouldNot(HaveOccurred())
 		Expect(opsRes.OpsRequest.Status.Phase).Should(Equal(opsv1alpha1.OpsCreatingPhase))
-		targetComponents := opsRes.OpsRequest.Status.Components
 		mockComponentIsOperating(opsRes.Cluster, appsv1.UpdatingComponentPhase, defaultCompName)
 		opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
 		opsRes.OpsRequest.Status.ClusterGeneration = opsRes.Cluster.Generation
-		Eventually(testapps.GetAndChangeObjStatus(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest), func(ops *opsv1alpha1.OpsRequest) {
-			ops.Status.Phase = opsv1alpha1.OpsRunningPhase
-			ops.Status.ClusterGeneration = opsRes.Cluster.Generation
-			ops.Status.Components = targetComponents
-		})).Should(Succeed())
+		Expect(k8sClient.Status().Update(reqCtx.Ctx, opsRes.OpsRequest)).To(Succeed())
 	}
 
 	mockClusterRunning := func(clusterObject *appsv1.Cluster) {

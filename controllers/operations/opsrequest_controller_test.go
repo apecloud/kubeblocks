@@ -1495,18 +1495,6 @@ func TestReconfigureSubmission(t *testing.T) {
 		})
 	}
 
-	withCachedRequest := func(base client.WithWatch, cached *opsv1alpha1.OpsRequest) client.Client {
-		return interceptor.NewClient(base, interceptor.Funcs{
-			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if request, ok := obj.(*opsv1alpha1.OpsRequest); ok && key == client.ObjectKeyFromObject(cached) {
-					cached.DeepCopyInto(request)
-					return nil
-				}
-				return cli.Get(ctx, key, obj, opts...)
-			},
-		})
-	}
-
 	t.Run("a stale Running event cannot replace a recorded rejection after rollback", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
@@ -1535,7 +1523,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		db.Status = parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: db.Generation, Phase: parametersv1alpha1.CFinishedPhase}
 		g.Expect(base.Status().Update(ctx, db)).To(Succeed())
 
-		r.Client = withCachedRequest(base, cached)
+		r.Client = withCachedOpsRequest(base, cached)
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 		g.Expect(err == nil || apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
 		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
@@ -1586,7 +1574,7 @@ func TestReconfigureSubmission(t *testing.T) {
 			// The peer finishes before the stale Running event is processed.
 			peer.Status.ObservedGeneration = peer.Generation
 			g.Expect(base.Status().Update(ctx, peer)).To(Succeed())
-			r.Client = withCachedRequest(base, cached)
+			r.Client = withCachedOpsRequest(base, cached)
 			time.Sleep(time.Second)
 			_, err := r.Reconcile(ctx, req)
 			g.Expect(err == nil || apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
@@ -1830,7 +1818,7 @@ func TestReconfigureSubmission(t *testing.T) {
 				cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: removed})
 				cluster.Generation++
 				g.Expect(base.Update(ctx, cluster)).To(Succeed())
-				r.Client = withCachedRequest(base, ops)
+				r.Client = withCachedOpsRequest(base, ops)
 				_, err = r.Reconcile(ctx, req)
 				g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
 			}
@@ -1861,7 +1849,7 @@ func TestReconfigureSubmission(t *testing.T) {
 			time.Sleep(2 * time.Second)
 
 			base := r.Client.(client.WithWatch)
-			r.Client = withCachedRequest(base, creating)
+			r.Client = withCachedOpsRequest(base, creating)
 			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)})
 			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
 			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
@@ -1915,6 +1903,18 @@ func TestReconfigureSubmission(t *testing.T) {
 	})
 }
 
+func withCachedOpsRequest(base client.WithWatch, cached *opsv1alpha1.OpsRequest) client.Client {
+	return interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if request, ok := obj.(*opsv1alpha1.OpsRequest); ok && key == client.ObjectKeyFromObject(cached) {
+				cached.DeepCopyInto(request)
+				return nil
+			}
+			return cli.Get(ctx, key, obj, opts...)
+		},
+	})
+}
+
 func TestRestartRejectsStalePending(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := NewWithT(t)
@@ -1945,15 +1945,7 @@ func TestRestartRejectsStalePending(t *testing.T) {
 
 		// The Cluster watch wakes the request before the OpsRequest cache observes Creating.
 		time.Sleep(time.Second)
-		r.Client = interceptor.NewClient(base, interceptor.Funcs{
-			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if current, ok := obj.(*opsv1alpha1.OpsRequest); ok && key == req.NamespacedName {
-					pending.DeepCopyInto(current)
-					return nil
-				}
-				return cli.Get(ctx, key, obj, opts...)
-			},
-		})
+		r.Client = withCachedOpsRequest(base, pending)
 		_, err := r.Reconcile(ctx, req)
 		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "stale Pending returned %v", err)
 		g.Expect(recorder.Events).NotTo(Receive())
@@ -2119,6 +2111,9 @@ func TestVolumeExpansionControllerWakesAndRetriesCurrentProgress(t *testing.T) {
 	if !reflect.DeepEqual(r.parseRunningOpsRequests(ctx, cluster), wantRequest) || !reflect.DeepEqual(r.parseRunningOpsRequestsForInstanceSet(ctx, its), wantRequest) {
 		t.Fatal("Cluster/ITS event failed to wake running VolumeExpansion")
 	}
+	g := NewWithT(t)
+	cached := &opsv1alpha1.OpsRequest{}
+	g.Expect(base.Get(ctx, wantRequest[0].NamespacedName, cached)).To(Succeed())
 	result, err := r.Reconcile(ctx, wantRequest[0])
 	if err != nil || result.RequeueAfter != time.Minute {
 		t.Fatalf("waiting result=%#v error=%v", result, err)
@@ -2158,4 +2153,18 @@ func TestVolumeExpansionControllerWakesAndRetriesCurrentProgress(t *testing.T) {
 	if len(details) != 1 || details[0].ObjectKey != "Pod/owner-selected" || details[0].Status != opsv1alpha1.SucceedProgressStatus || details[0].EndTime.IsZero() {
 		t.Fatalf("incomplete persisted progress: %#v", details)
 	}
+
+	// The InstanceSet changes before the OpsRequest cache observes completion.
+	its.Status.InstanceStatus[0].UpToDate = false
+	g.Expect(base.Status().Update(ctx, its)).To(Succeed())
+	r.Client = withCachedOpsRequest(base, cached)
+	_, err = r.Reconcile(ctx, wantRequest[0])
+	current := &opsv1alpha1.OpsRequest{}
+	g.Expect(base.Get(ctx, wantRequest[0].NamespacedName, current)).To(Succeed())
+	g.Expect(current.Status).To(Equal(ops.Status))
+	g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "stale progress returned %v", err)
+	r.Client = base
+	reconcileOwnerTest(t, r, ops)
+	g.Expect(base.Get(ctx, wantRequest[0].NamespacedName, current)).To(Succeed())
+	g.Expect(current.Status).To(Equal(ops.Status))
 }

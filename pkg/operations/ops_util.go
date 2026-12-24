@@ -247,16 +247,16 @@ func abortEarlierOpsRequestWithSameKind(reqCtx intctrlutil.RequestCtx,
 	if err != nil {
 		return err
 	}
-	// get the running opsRequest before this opsRequest to running.
+	// Only earlier slot holders can be superseded. A later request may be
+	// waiting for this action and may not have returned its slot yet.
 	var earlierRunningOpsSlice []opsv1alpha1.OpsRecorder
-	for i := range opsRequestSlice {
-		if !slices.Contains(sameKinds, opsRequestSlice[i].Type) {
-			continue
-		}
-		if opsRequestSlice[i].Name == opsRes.OpsRequest.Name {
+	for _, record := range opsRequestSlice {
+		if record.Name == opsRes.OpsRequest.Name {
 			break
 		}
-		earlierRunningOpsSlice = append(earlierRunningOpsSlice, opsRequestSlice[i])
+		if !record.InQueue && slices.Contains(sameKinds, record.Type) {
+			earlierRunningOpsSlice = append(earlierRunningOpsSlice, record)
+		}
 	}
 	if len(earlierRunningOpsSlice) == 0 {
 		return nil

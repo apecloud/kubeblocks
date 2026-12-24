@@ -356,7 +356,7 @@ var _ = Describe("OpsUtil functions", func() {
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
 		})
 
-		It("Test swapOpsWithDependentBefore when force ops enqueued before dependent ops", func() {
+		It("returns the slot when a forced request precedes its prerequisites", func() {
 			By("init operations resources ")
 			opsRes, _, _ := initOperationsResources(compDefName, clusterName)
 			testapps.MockInstanceSetComponent(&testCtx, clusterName, defaultCompName)
@@ -417,14 +417,14 @@ var _ = Describe("OpsUtil functions", func() {
 				opsutil.SetOpsRequestToCluster(cluster, []opsv1alpha1.OpsRecorder{ops3Recorder, ops1Recorder, ops2Recorder})
 			})).Should(Succeed())
 
-			By("verify ops1 is after ops2 in the slice")
+			By("verify the forced request initially precedes both prerequisites")
 			opsRequestSlice, _ = opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)
 			Expect(len(opsRequestSlice)).Should(Equal(3))
 			Expect(opsRequestSlice[0].Name).Should(Equal(ops3.Name))
 			Expect(opsRequestSlice[1].Name).Should(Equal(ops1.Name))
 			Expect(opsRequestSlice[2].Name).Should(Equal(ops2.Name))
 
-			By("simulate ops3 reconciliation that triggers swap")
+			By("reconcile the forced request")
 			opsRes.OpsRequest = ops3
 			ops3.Status.Phase = opsv1alpha1.OpsPendingPhase
 
@@ -434,24 +434,21 @@ var _ = Describe("OpsUtil functions", func() {
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(opsRecorder).ShouldNot(BeNil())
 
-			By("verify ops1 and ops2 have been swapped")
+			By("verify both prerequisites are ahead of the forced request")
 			opsRequestSlice, _ = opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)
 			Expect(len(opsRequestSlice)).Should(Equal(3))
 			Expect(opsRequestSlice[0].Name).Should(Equal(ops1.Name))
 			Expect(opsRequestSlice[1].Name).Should(Equal(ops2.Name))
 			Expect(opsRequestSlice[2].Name).Should(Equal(ops3.Name))
 
-			By("verify ops3 has released the queue lock after being swapped behind its dependent opsRequests")
+			By("verify ops3 has released the queue lock after moving behind its dependent opsRequests")
 			Expect(opsRequestSlice[2].InQueue).Should(BeTrue())
 			Expect(opsRecorder.InQueue).Should(BeTrue())
 
 			By("expect ops1 can be handled now, instead of waiting for the queue lock held by ops3")
 			opsRes.OpsRequest = ops1
-			// the first reconciliation promotes ops1 to the queue head, and the next one starts it.
-			for i := 0; i < 2; i++ {
-				_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
-				Expect(err).ShouldNot(HaveOccurred())
-			}
+			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
+			Expect(err).ShouldNot(HaveOccurred())
 			Expect(opsRes.OpsRequest.Status.Phase).Should(Equal(opsv1alpha1.OpsCreatingPhase))
 			opsRequestSlice, _ = opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)
 			Expect(opsRequestSlice[0].Name).Should(Equal(ops1.Name))

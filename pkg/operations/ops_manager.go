@@ -113,14 +113,17 @@ func (opsMgr *OpsManager) doPreConditionAndTransPhaseToCreating(reqCtx intctrlut
 	opsRes *OpsResource,
 	opsBehaviour OpsBehaviour) error {
 	if opsBehaviour.QueueByCluster || opsBehaviour.QueueBySelf {
-		// if ToClusterPhase is not empty, enqueue OpsRequest to the cluster Annotation.
-		opsRecorde, err := enqueueOpsRequestToClusterAnnotation(reqCtx.Ctx, cli, opsRes, opsBehaviour)
+		record, err := enqueueOpsRequestToClusterAnnotation(reqCtx.Ctx, cli, opsRes, opsBehaviour)
 		if err != nil {
 			return err
 		}
-		if opsRecorde != nil && opsRecorde.InQueue {
-			// if the opsRequest is in the queue, return
+		if record != nil && record.InQueue {
 			return nil
+		}
+	} else if len(SuccessfulOpsDependencies(opsRes.OpsRequest)) != 0 {
+		deps, err := pendingDependencies(reqCtx.Ctx, cli, opsRes, nil)
+		if err != nil || deps[opsRes.OpsRequest.Name].blocked {
+			return err
 		}
 	}
 	// validate if the dependent ops have been successful
@@ -229,12 +232,7 @@ func (opsMgr *OpsManager) handleOpsCompleted(reqCtx intctrlutil.RequestCtx,
 func (opsMgr *OpsManager) validateDependOnSuccessfulOps(reqCtx intctrlutil.RequestCtx,
 	cli client.Client,
 	opsRes *OpsResource) (bool, error) {
-	dependentOpsStr := opsRes.OpsRequest.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey]
-	if dependentOpsStr == "" {
-		return true, nil
-	}
-	opsNames := strings.Split(dependentOpsStr, ",")
-	for _, opsName := range opsNames {
+	for _, opsName := range SuccessfulOpsDependencies(opsRes.OpsRequest) {
 		ops := &opsv1alpha1.OpsRequest{}
 		if err := cli.Get(reqCtx.Ctx, client.ObjectKey{Name: opsName, Namespace: opsRes.OpsRequest.Namespace}, ops); err != nil {
 			if apierrors.IsNotFound(err) {

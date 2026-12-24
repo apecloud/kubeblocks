@@ -23,7 +23,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -31,7 +30,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	opsv1alpha1 "github.com/apecloud/kubeblocks/apis/operations/v1alpha1"
-	"github.com/apecloud/kubeblocks/pkg/constant"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	opsutil "github.com/apecloud/kubeblocks/pkg/operations/util"
 )
@@ -90,163 +88,71 @@ func DequeueOpsRequestInClusterAnnotation(ctx context.Context, cli client.Client
 	return opsutil.UpdateClusterOpsAnnotations(ctx, cli, opsRes.Cluster, opsRequestSlice)
 }
 
-// enqueueOpsRequestToClusterAnnotation adds the OpsRequest Annotation to Cluster.metadata.Annotations to acquire the lock.
-func enqueueOpsRequestToClusterAnnotation(ctx context.Context, cli client.Client, opsRes *OpsResource, opsBehaviour OpsBehaviour) (*opsv1alpha1.OpsRecorder, error) {
-	var (
-		opsRequestSlice []opsv1alpha1.OpsRecorder
-		err             error
-	)
-	if !opsBehaviour.QueueByCluster && !opsBehaviour.QueueBySelf {
+// Only the Pending request being reconciled may acquire or return its slot.
+// Reordering moves complete records, including any grants still held by others.
+func enqueueOpsRequestToClusterAnnotation(ctx context.Context, cli client.Client, res *OpsResource, behaviour OpsBehaviour) (*opsv1alpha1.OpsRecorder, error) {
+	op := res.OpsRequest
+	if !op.DeletionTimestamp.IsZero() {
 		return nil, nil
 	}
-	// if the running opsRequest is deleted, do not enqueue the opsRequest to cluster annotation.
-	if !opsRes.OpsRequest.DeletionTimestamp.IsZero() {
-		return nil, nil
-	}
-	if opsRequestSlice, err = opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster); err != nil {
+	queue, err := opsutil.GetOpsRequestSliceFromCluster(res.Cluster)
+	if err != nil {
 		return nil, err
 	}
-
-	index, opsRecorder := GetOpsRecorderFromSlice(opsRequestSlice, opsRes.OpsRequest.Name)
-	currentIndex := index
-	if currentIndex == -1 {
-		currentIndex = len(opsRequestSlice)
-	}
-	inQueue := func() bool {
-		if hasStopQueueConflict(opsRequestSlice, currentIndex, opsRes.OpsRequest.Spec.Type, opsBehaviour.QueueWithStop) {
-			return true
-		}
-		if opsRes.OpsRequest.Force() && !opsRes.OpsRequest.Spec.EnqueueOnForce {
-			return false
-		}
-		return existOtherRunningOps(opsRequestSlice, opsRes.OpsRequest, opsBehaviour)
-	}
-
-	switch index {
-	case -1:
-		// if not exists but reach the queue limit size, throw an error
-		if len(opsRequestSlice) >= opsRequestQueueLimitSize {
+	before := slices.Clone(queue)
+	index, _ := GetOpsRecorderFromSlice(queue, op.Name)
+	if index < 0 {
+		if len(queue) >= opsRequestQueueLimitSize {
 			return nil, intctrlutil.NewFatalError(fmt.Sprintf("The opsRequest queue is limited to a size of %d", opsRequestQueueLimitSize))
 		}
-		// if not exists, enqueue
-		if opsRequestSlice == nil {
-			opsRequestSlice = make([]opsv1alpha1.OpsRecorder, 0)
-		}
-		opsRecorder = opsv1alpha1.OpsRecorder{
-			Name:        opsRes.OpsRequest.Name,
-			Type:        opsRes.OpsRequest.Spec.Type,
-			QueueBySelf: opsBehaviour.QueueBySelf,
-			// check if the opsRequest should be in the queue.
-			InQueue: inQueue(),
-		}
-		opsRequestSlice = append(opsRequestSlice, opsRecorder)
-	default:
-		var doSwap bool
-		opsRequestSlice, doSwap = swapOpsWithDependentBefore(opsRequestSlice, index, opsRes)
-		// check if dependent ops are after current ops in the slice, if so swap positions and update the queue in the cluster annotation.
-		if doSwap {
-			// the opsRequest has been moved behind its dependent opsRequests and put back into the queue by
-			// swapOpsWithDependentBefore, so it can not be handled now.
-			_, opsRecorder = GetOpsRecorderFromSlice(opsRequestSlice, opsRes.OpsRequest.Name)
-			return &opsRecorder, opsutil.UpdateClusterOpsAnnotations(ctx, cli, opsRes.Cluster, opsRequestSlice)
-		}
-		if !opsRecorder.InQueue {
-			// the opsRequest is already running.
-			return &opsRecorder, nil
-		}
-		if hasStopQueueConflict(opsRequestSlice, index, opsRes.OpsRequest.Spec.Type, opsBehaviour.QueueWithStop) {
-			return &opsRecorder, nil
-		}
-		if !opsRes.OpsRequest.Spec.Force && existOtherRunningOps(opsRequestSlice, opsRes.OpsRequest, opsBehaviour) {
-			// if exists other running opsRequest, return.
-			return &opsRecorder, nil
-		}
-		// mark to handle the next opsRequest
-		opsRequestSlice[index].InQueue = false
+		queue = append(queue, opsv1alpha1.OpsRecorder{
+			Name: op.Name, Type: op.Spec.Type, QueueBySelf: behaviour.QueueBySelf, InQueue: true,
+		})
 	}
-	return &opsRecorder, opsutil.UpdateClusterOpsAnnotations(ctx, cli, opsRes.Cluster, opsRequestSlice)
+
+	deps, err := pendingDependencies(ctx, cli, res, queue)
+	if err != nil {
+		return nil, err
+	}
+	orderQueue(queue, deps)
+	index, current := GetOpsRecorderFromSlice(queue, op.Name)
+	switch {
+	case deps[op.Name].blocked || len(deps[op.Name].before) != 0:
+		// A prerequisite may have joined the queue after we acquired the slot.
+		current.InQueue = true
+	case current.InQueue:
+		current.InQueue = !canAcquire(queue, index, op.Force() && !op.Spec.EnqueueOnForce)
+	}
+	queue[index] = current
+	if !slices.Equal(queue, before) {
+		if err := opsutil.UpdateClusterOpsAnnotations(ctx, cli, res.Cluster, queue); err != nil {
+			return nil, err
+		}
+	}
+	return &current, nil
 }
 
-func hasStopQueueConflict(queue []opsv1alpha1.OpsRecorder, index int, opsType opsv1alpha1.OpsType, queueWithStop bool) bool {
-	if opsType != opsv1alpha1.StopType && !queueWithStop {
-		return false
-	}
-	for i := 0; i < index; i++ {
-		if opsType == opsv1alpha1.StopType {
-			if behaviour, ok := GetOpsManager().OpsMap[queue[i].Type]; ok && behaviour.QueueWithStop {
-				return true
-			}
+func canAcquire(queue []opsv1alpha1.OpsRecorder, index int, force bool) bool {
+	current := queue[index]
+	for i, other := range queue {
+		// Grants are binding even when a dependency edit moved the holder
+		// behind us. Among waiters, only earlier conflicting requests win.
+		if i == index || (i > index && other.InQueue) {
 			continue
 		}
-		if queue[i].Type == opsv1alpha1.StopType {
-			return true
+		if stopConflict(current.Type, other.Type) {
+			return false
+		}
+		if !force && (current.Type == other.Type || (!current.QueueBySelf && !other.QueueBySelf)) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
-func swapOpsWithDependentBefore(opsRequestSlice []opsv1alpha1.OpsRecorder, currentIndex int, opsRes *OpsResource) ([]opsv1alpha1.OpsRecorder, bool) {
-	dependentOpsStr := opsRes.OpsRequest.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey]
-	if dependentOpsStr == "" {
-		return opsRequestSlice, false
+func stopConflict(a, b opsv1alpha1.OpsType) bool {
+	if b == opsv1alpha1.StopType {
+		a, b = b, a
 	}
-	dependentSet := make(map[string]struct{})
-	for _, name := range strings.Split(dependentOpsStr, ",") {
-		dependentSet[name] = struct{}{}
-	}
-	var doSwap bool
-	for i := currentIndex + 1; i < len(opsRequestSlice); i++ {
-		if _, ok := dependentSet[opsRequestSlice[i].Name]; ok {
-			opsRequestSlice[currentIndex], opsRequestSlice[i] = opsRequestSlice[i], opsRequestSlice[currentIndex]
-			currentIndex = i
-			doSwap = true
-		}
-	}
-	if doSwap {
-		// the opsRequest has been moved behind its dependent opsRequests, and the opsRequests before it
-		// are waiting for the queue lock. It must be put back into the queue (InQueue=true) instead of
-		// keeping holding the queue lock, otherwise the opsRequests before it can never be handled
-		// while it is waiting for them to succeed, which deadlocks the queue.
-		opsRequestSlice[currentIndex].InQueue = true
-	}
-	return opsRequestSlice, doSwap
-}
-
-// existOtherRunningOps checks if exists other running opsRequest.
-func existOtherRunningOps(opsRecorderSlice []opsv1alpha1.OpsRecorder, opsRequest *opsv1alpha1.OpsRequest, opsBehaviour OpsBehaviour) bool {
-	// the dependent opsRequests of the current one are still in the queue, so it can not acquire
-	// the queue lock now, otherwise it holds the lock while waiting for the opsRequests in front
-	// of it, and the queue is deadlocked.
-	if anyDependentOpsInQueue(opsRecorderSlice, opsRequest) {
-		return true
-	}
-	for i := range opsRecorderSlice {
-		if opsBehaviour.QueueByCluster && opsRecorderSlice[i].QueueBySelf {
-			continue
-		}
-		if opsBehaviour.QueueBySelf && opsRecorderSlice[i].Type != opsRequest.Spec.Type {
-			continue
-		}
-		if !opsRecorderSlice[i].InQueue {
-			return true
-		}
-	}
-	return false
-}
-
-// anyDependentOpsInQueue checks whether any dependent opsRequest of the current one is still in the
-// queue. An opsRequest is removed from the queue once it is completed, so an opsRequest in the queue
-// means it has not succeeded yet.
-func anyDependentOpsInQueue(opsRecorderSlice []opsv1alpha1.OpsRecorder, opsRequest *opsv1alpha1.OpsRequest) bool {
-	dependentOpsStr := opsRequest.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey]
-	if dependentOpsStr == "" {
-		return false
-	}
-	dependentOps := strings.Split(dependentOpsStr, ",")
-	for i := range opsRecorderSlice {
-		if slices.Contains(dependentOps, opsRecorderSlice[i].Name) {
-			return true
-		}
-	}
-	return false
+	return a == opsv1alpha1.StopType && GetOpsManager().OpsMap[b].QueueWithStop
 }

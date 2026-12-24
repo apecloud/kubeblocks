@@ -23,12 +23,15 @@ import (
 	"context"
 	"testing"
 
+	. "github.com/onsi/gomega"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	opsv1alpha1 "github.com/apecloud/kubeblocks/apis/operations/v1alpha1"
+	"github.com/apecloud/kubeblocks/pkg/constant"
 	opsutil "github.com/apecloud/kubeblocks/pkg/operations/util"
 )
 
@@ -106,16 +109,16 @@ func TestStopQueueConflictIsScopedToVolumeExpansion(t *testing.T) {
 	other := opsv1alpha1.OpsRecorder{Name: "expose", Type: opsv1alpha1.ExposeType, QueueBySelf: true}
 	stop := opsv1alpha1.OpsRecorder{Name: "stop", Type: opsv1alpha1.StopType}
 
-	if !hasStopQueueConflict([]opsv1alpha1.OpsRecorder{ve}, 1, opsv1alpha1.StopType, false) {
+	if !stopConflict(opsv1alpha1.StopType, ve.Type) {
 		t.Fatal("Stop did not conflict with a preceding VolumeExpansion")
 	}
-	if hasStopQueueConflict([]opsv1alpha1.OpsRecorder{other}, 1, opsv1alpha1.StopType, false) {
+	if stopConflict(opsv1alpha1.StopType, other.Type) {
 		t.Fatal("Stop unexpectedly conflicted with another QueueBySelf operation")
 	}
-	if !hasStopQueueConflict([]opsv1alpha1.OpsRecorder{stop}, 1, opsv1alpha1.VolumeExpansionType, true) {
+	if !stopConflict(opsv1alpha1.VolumeExpansionType, stop.Type) {
 		t.Fatal("VolumeExpansion did not conflict with a preceding Stop")
 	}
-	if hasStopQueueConflict([]opsv1alpha1.OpsRecorder{stop}, 1, opsv1alpha1.ExposeType, false) {
+	if stopConflict(opsv1alpha1.ExposeType, stop.Type) {
 		t.Fatal("another operation unexpectedly conflicted with Stop")
 	}
 }
@@ -134,4 +137,90 @@ func queueStopTestScheme(t *testing.T) *runtime.Scheme {
 
 func queueStopTestCluster() *appsv1.Cluster {
 	return &appsv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: "default"}}
+}
+
+func TestOpsQueueStableOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		deps map[string]string
+		want string
+	}{
+		{"fifo", nil, "abcd"},
+		{"earliest eligible first", map[string]string{"a": "c"}, "bcad"},
+		{"diamond", map[string]string{"a": "b,c,b", "b": "d", "c": "d"}, "dbca"},
+		{"cycle with dependent", map[string]string{"a": "b", "b": "c", "c": "b"}, "dabc"},
+		{"self", map[string]string{"a": "a"}, "bcda"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			cluster := queueStopTestCluster()
+			builder := fake.NewClientBuilder().WithScheme(queueStopTestScheme(t))
+			var queue []opsv1alpha1.OpsRecorder
+			var current *opsv1alpha1.OpsRequest
+			for _, name := range []string{"a", "b", "c", "d"} {
+				op := &opsv1alpha1.OpsRequest{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: cluster.Namespace, Annotations: map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: tc.deps[name]}},
+					Spec:       opsv1alpha1.OpsRequestSpec{Type: opsv1alpha1.RestartType, ClusterName: cluster.Name},
+					Status:     opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsPendingPhase},
+				}
+				queue = append(queue, opsv1alpha1.OpsRecorder{Name: name, Type: op.Spec.Type, InQueue: true})
+				builder.WithObjects(op)
+				if name == "c" {
+					current = op
+				}
+			}
+			opsutil.SetOpsRequestToCluster(cluster, queue)
+			cli := builder.WithObjects(cluster).Build()
+			reconcile := func() {
+				slot, err := enqueueOpsRequestToClusterAnnotation(t.Context(), cli, &OpsResource{Cluster: cluster, OpsRequest: current}, GetOpsManager().OpsMap[current.Spec.Type])
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(slot.InQueue).To(BeTrue(), "C must not jump the earlier eligible request")
+			}
+			reconcile()
+			rv := cluster.ResourceVersion
+			reconcile()
+			g.Expect(cluster.ResourceVersion).To(Equal(rv))
+			got, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+			g.Expect(err).NotTo(HaveOccurred())
+			var order string
+			for _, r := range got {
+				order += r.Name
+				g.Expect(r.InQueue).To(BeTrue())
+			}
+			g.Expect(order).To(Equal(tc.want))
+		})
+	}
+}
+
+func TestOpsQueueConcurrentScopes(t *testing.T) {
+	cluster := queueStopTestCluster()
+	cli := fake.NewClientBuilder().WithScheme(queueStopTestScheme(t)).WithObjects(cluster).Build()
+	for _, tc := range []struct {
+		name                        string
+		kind                        opsv1alpha1.OpsType
+		force, enqueueOnForce, wait bool
+	}{
+		{"restart", opsv1alpha1.RestartType, false, false, false},
+		{"volume", opsv1alpha1.VolumeExpansionType, false, false, false},
+		{"expose", opsv1alpha1.ExposeType, false, false, false},
+		{"next-expose", opsv1alpha1.ExposeType, false, false, true},
+		{"start", opsv1alpha1.StartType, true, false, true},
+		{"forced-queue", opsv1alpha1.RestartType, true, true, true},
+		{"forced-restart", opsv1alpha1.RestartType, true, false, false},
+		{"forced-stop", opsv1alpha1.StopType, true, false, true},
+		{"forced-volume", opsv1alpha1.VolumeExpansionType, true, false, true},
+	} {
+		g := NewWithT(t)
+		op := &opsv1alpha1.OpsRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: cluster.Namespace},
+			Spec:       opsv1alpha1.OpsRequestSpec{Type: tc.kind, ClusterName: cluster.Name, Force: tc.force, EnqueueOnForce: tc.enqueueOnForce},
+			Status:     opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsPendingPhase},
+		}
+		g.Expect(cli.Create(t.Context(), op)).To(Succeed())
+		for range 2 {
+			slot, err := enqueueOpsRequestToClusterAnnotation(t.Context(), cli, &OpsResource{Cluster: cluster, OpsRequest: op}, GetOpsManager().OpsMap[tc.kind])
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(slot.InQueue).To(Equal(tc.wait), tc.name)
+		}
+	}
 }

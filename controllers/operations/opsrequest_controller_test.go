@@ -1383,13 +1383,19 @@ func TestFailedQueueHeadOnlyCancelsExplicitDependents(t *testing.T) {
 	head.Spec.Type = opsv1alpha1.RestartType
 	head.Labels[constant.OpsRequestTypeLabelKey] = string(head.Spec.Type)
 	head.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "aux"}}
+	// Backup runs outside the Cluster queue. Waiting for it must not hide a failed Restart.
+	backup := independent.DeepCopy()
+	backup.Name, backup.UID = "backup-db", "backup"
+	backup.Spec.Type = opsv1alpha1.BackupType
+	backup.Labels[constant.OpsRequestTypeLabelKey] = string(backup.Spec.Type)
+	backup.Status.Phase = opsv1alpha1.OpsRunningPhase
 	dependent := independent.DeepCopy()
 	dependent.Name, dependent.UID = "stop-after-restart", "dependent"
-	dependent.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: head.Name}
+	dependent.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: backup.Name + "," + head.Name}
 	last := independent.DeepCopy()
 	last.Name, last.UID = "stop-after-stop", "last"
 	last.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: dependent.Name}
-	r := ownerTestReconciler(t, cluster, head, dependent, last, independent)
+	r := ownerTestReconciler(t, cluster, head, backup, dependent, last, independent)
 	step := func(op *opsv1alpha1.OpsRequest, phase opsv1alpha1.OpsPhase) {
 		t.Helper()
 		reconcileOwnerTest(t, r, op)

@@ -226,7 +226,7 @@ func (opsMgr *OpsManager) handleOpsCompleted(reqCtx intctrlutil.RequestCtx,
 	return PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsRequestPhase, completedCondition)
 }
 
-// validateDependOnOps validates if the dependent ops have been successful
+// validateDependOnSuccessfulOps checks whether all prerequisites have succeeded.
 func (opsMgr *OpsManager) validateDependOnSuccessfulOps(reqCtx intctrlutil.RequestCtx,
 	cli client.Client,
 	opsRes *OpsResource) (bool, error) {
@@ -235,6 +235,7 @@ func (opsMgr *OpsManager) validateDependOnSuccessfulOps(reqCtx intctrlutil.Reque
 		return true, nil
 	}
 	opsNames := strings.Split(dependentOpsStr, ",")
+	allSucceeded := true
 	for _, opsName := range opsNames {
 		ops := &opsv1alpha1.OpsRequest{}
 		if err := cli.Get(reqCtx.Ctx, client.ObjectKey{Name: opsName, Namespace: opsRes.OpsRequest.Namespace}, ops); err != nil {
@@ -269,10 +270,11 @@ func (opsMgr *OpsManager) validateDependOnSuccessfulOps(reqCtx intctrlutil.Reque
 			return false, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsCancelledPhase, condition)
 		}
 		if ops.Status.Phase != opsv1alpha1.OpsSucceedPhase {
-			return false, nil
+			// A later prerequisite may already have failed.
+			allSucceeded = false
 		}
 	}
-	return true, nil
+	return allSucceeded, nil
 }
 
 // opsTimeout returns zero and false when the request has no deadline.

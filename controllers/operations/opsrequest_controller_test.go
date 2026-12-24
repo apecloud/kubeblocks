@@ -1028,6 +1028,12 @@ var _ = Describe("OpsRequest Controller", func() {
 				request.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] = ops1.Name
 			})).Should(Succeed())
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops2))).Should(Equal(opsv1alpha1.OpsPendingPhase))
+			Eventually(testapps.CheckObj(&testCtx, clusterKey, func(g Gomega, cluster *appsv1.Cluster) {
+				queue, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(queue).To(HaveLen(2))
+				g.Expect(queue[1].Name).To(Equal(ops2.Name))
+			})).Should(Succeed())
 
 			By("create third restart ops")
 			ops3 := createRestartOps(clusterObj.Name, 3)
@@ -1044,6 +1050,9 @@ var _ = Describe("OpsRequest Controller", func() {
 			})).Should(Succeed())
 
 			By("mock ops1 phase to Succeed")
+			// Restart uses a second-resolution timestamp. Give ops2 a distinct restart target.
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ops1), ops1)).To(Succeed())
+			time.Sleep(time.Until(ops1.Status.StartTimestamp.Add(time.Second)))
 			mockCompRunning(replicas, true)
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops1))).Should(Equal(opsv1alpha1.OpsSucceedPhase))
 

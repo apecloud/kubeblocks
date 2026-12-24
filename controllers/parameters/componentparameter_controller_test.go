@@ -59,15 +59,23 @@ import (
 type componentParameterPatchClient struct {
 	client.Client
 	beforePatch func() error
+	afterPatch  func() error
 }
 
 func (c componentParameterPatchClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-	if _, ok := obj.(*parametersv1alpha1.ComponentParameter); ok {
+	_, parameter := obj.(*parametersv1alpha1.ComponentParameter)
+	if parameter && c.beforePatch != nil {
 		if err := c.beforePatch(); err != nil {
 			return err
 		}
 	}
-	return c.Client.Patch(ctx, obj, patch, opts...)
+	if err := c.Client.Patch(ctx, obj, patch, opts...); err != nil {
+		return err
+	}
+	if parameter && c.afterPatch != nil {
+		return c.afterPatch()
+	}
+	return nil
 }
 
 var _ = Describe("ComponentParameter Controller", func() {
@@ -708,8 +716,6 @@ var _ = Describe("ComponentParameter Controller", func() {
 			submitWithConcurrentChange := func(key client.ObjectKey, update func(*parametersv1alpha1.ComponentParameter), interrupt error) error {
 				GinkgoHelper()
 				advance(key, opsv1alpha1.OpsCreatingPhase)
-				_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-				Expect(err).NotTo(HaveOccurred())
 				reconciler.Client = componentParameterPatchClient{
 					Client: k8sClient,
 					beforePatch: func() error {
@@ -717,7 +723,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 						return interrupt
 					},
 				}
-				_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+				_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 				reconciler.Client = k8sClient
 				return err
 			}
@@ -789,9 +795,40 @@ var _ = Describe("ComponentParameter Controller", func() {
 				apply("general_log", "1")
 			})
 
-			It("preserves unconfirmed writes and allows rejected keys to be reset one at a time", func() {
+			It("recovers a rejected submission after losing the write response", func() {
+				apply("max_connections", "2000")
+				key := newRequest("lost-response", set(defaultCompName, "max_connections", "0"))
+				advance(key, opsv1alpha1.OpsCreatingPhase)
+				lost := errors.New("lost parameter patch response")
+				reconciler.Client = componentParameterPatchClient{
+					Client:     k8sClient,
+					afterPatch: func() error { return lost },
+				}
+				_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+				reconciler.Client = k8sClient
+				Expect(err).To(MatchError(lost))
+				request := &opsv1alpha1.OpsRequest{}
+				Expect(k8sClient.Get(ctx, key, request)).To(Succeed())
+				Expect(request.Status.Components).NotTo(HaveKey(defaultCompName))
+				cpKey := parameterKey(defaultCompName)
+				Eventually(testapps.CheckObj(&testCtx, cpKey, func(g Gomega, current *parametersv1alpha1.ComponentParameter) {
+					g.Expect(current.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("0")))
+					g.Expect(current.Status.ObservedGeneration).To(Equal(current.Generation))
+					g.Expect(current.Status.Validation).NotTo(BeNil())
+				})).Should(Succeed())
+
+				failed := advance(key, opsv1alpha1.OpsFailedPhase)
+				Expect(failed.Status.Components[defaultCompName].Reason).To(Equal("ParameterValidationFailed"))
+				Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
+				Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("2000")))
+				apply("general_log", "1")
+			})
+
+			It("preserves partial matches and allows rejected keys to be reset one at a time", func() {
 				originalHash := apply("general_log", "1")
-				interrupted := newRequest("interrupted-before-write", set(defaultCompName, "max_connectionz", "1"))
+				change := set(defaultCompName, "max_connectionz", "1")
+				change.Parameters = append(change.Parameters, opsv1alpha1.ParameterPair{Key: "general_log", Value: cfgutil.ToPointer("0")})
+				interrupted := newRequest("interrupted-before-write", change)
 				interruptBeforeSubmit(interrupted, func(cp *parametersv1alpha1.ComponentParameter) {
 					cp.Spec.Desired.Assignments["max_connectionz"] = cfgutil.ToPointer("1")
 					cp.Spec.Desired.Assignments["max_connectionzz"] = cfgutil.ToPointer("1")
@@ -803,8 +840,8 @@ var _ = Describe("ComponentParameter Controller", func() {
 				})).Should(Succeed())
 				interruptedRequest := advance(interrupted, opsv1alpha1.OpsAbortedPhase)
 				interruptedResult := interruptedRequest.Status.Components[defaultCompName]
-				Expect(interruptedResult.Reason).To(Equal("ParameterSubmissionUnconfirmed"))
-				Expect(interruptedRequest.Status.LastConfiguration.Components[defaultCompName].Parameters).To(Equal(&opsv1alpha1.LastParameters{}))
+				Expect(interruptedResult.Reason).To(Equal("ParameterConflict"))
+				Expect(interruptedRequest.Status.LastConfiguration.Components[defaultCompName].Parameters.Assignments).To(HaveKeyWithValue("general_log", cfgutil.ToPointer("1")))
 
 				By("rejecting an unrelated update before it writes new overrides")
 				blocked := newRequest("blocked-by-existing-error", set(defaultCompName, "general_log", "0"))

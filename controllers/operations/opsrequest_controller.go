@@ -57,8 +57,9 @@ import (
 // OpsRequestReconciler reconciles a OpsRequest object
 type OpsRequestReconciler struct {
 	client.Client
-	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
+	apiReader client.Reader
+	Scheme    *runtime.Scheme
+	Recorder  record.EventRecorder
 }
 
 // +kubebuilder:rbac:groups=operations.kubeblocks.io,resources=opsrequests,verbs=get;list;watch;create;update;patch;delete
@@ -78,7 +79,7 @@ func (r *OpsRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	reqCtx.Log.Info("reconcile", "opsRequest", req.NamespacedName)
 	opsCtrlHandler := &opsControllerHandler{}
-	return opsCtrlHandler.Handle(reqCtx, &operations.OpsResource{Recorder: r.Recorder},
+	return opsCtrlHandler.Handle(reqCtx, &operations.OpsResource{Recorder: r.Recorder, PreemptionReader: r.apiReader},
 		r.fetchOpsRequest,
 		r.fetchCluster,
 		r.handleDeletion,
@@ -90,6 +91,7 @@ func (r *OpsRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *OpsRequestReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.apiReader = mgr.GetAPIReader()
 	return intctrlutil.NewControllerManagedBy(mgr).
 		For(&opsv1alpha1.OpsRequest{}).
 		WithOptions(controller.Options{
@@ -179,6 +181,11 @@ func (r *OpsRequestReconciler) fetchCluster(reqCtx intctrlutil.RequestCtx, opsRe
 
 // handleOpsRequestByPhase handles the OpsRequest by its phase.
 func (r *OpsRequestReconciler) handleOpsRequestByPhase(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
+	if handled, err := operations.ReconcilePreemption(reqCtx.Ctx, r.Client, opsRes); err != nil {
+		return nil, err
+	} else if handled {
+		return &ctrl.Result{RequeueAfter: time.Second}, nil
+	}
 	switch opsRes.OpsRequest.Status.Phase {
 	case "":
 		// update status.phase to pending
@@ -282,6 +289,11 @@ func (r *OpsRequestReconciler) reconcileStatusDuringRunningOrCanceling(reqCtx in
 	opsRequest := opsRes.OpsRequest
 	// wait for OpsRequest.status.phase to Succeed
 	if requeueAfter, err := operations.GetOpsManager().Reconcile(reqCtx, r.Client, opsRes); err != nil {
+		// An interrupted completion may already have dequeued the receiver.
+		// Missing HA configuration has no watch to drive its next retry.
+		if apierrors.IsNotFound(err) && opsRes.HasPreemptionRequest() {
+			return intctrlutil.ResultToP(intctrlutil.RequeueAfter(time.Second, reqCtx.Log, err.Error()))
+		}
 		if !apierrors.IsConflict(err) {
 			r.Recorder.Eventf(opsRequest, corev1.EventTypeWarning, reasonOpsReconcileStatusFailed, "Failed to reconcile the status of OpsRequest: %s", err.Error())
 		}
@@ -349,7 +361,12 @@ func (r *OpsRequestReconciler) doOpsRequestAction(reqCtx intctrlutil.RequestCtx,
 	}
 	opsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
 	opsRequest.Status.ClusterGeneration = opsRes.Cluster.Generation
-	if err = r.Client.Status().Patch(reqCtx.Ctx, opsRequest, client.MergeFrom(opsDeepCopy)); err != nil {
+	patch := client.MergeFrom(opsDeepCopy)
+	if opsRes.UsesCooperativePreemption() {
+		// An incoming request during Action must be observed before advancing.
+		patch = client.MergeFromWithOptions(opsDeepCopy, client.MergeFromWithOptimisticLock{})
+	}
+	if err = r.Client.Status().Patch(reqCtx.Ctx, opsRequest, patch); err != nil {
 		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
 	}
 	return intctrlutil.ResultToP(intctrlutil.Reconciled())

@@ -21,6 +21,7 @@ package constant
 
 // labels
 const (
+	PreemptRequestPrefix        = "operations.kubeblocks.io/preempt-request-"
 	OpsRequestTypeLabelKey      = "operations.kubeblocks.io/ops-type"
 	OpsRequestNameLabelKey      = "operations.kubeblocks.io/ops-name"
 	OpsRequestNamespaceLabelKey = "operations.kubeblocks.io/ops-namespace"
@@ -28,6 +29,7 @@ const (
 
 // annotations
 const (
+	PreemptAckPrefix                   = "operations.kubeblocks.io/preempt-ack-"
 	QueueEndTimeAnnotationKey          = "operations.kubeblocks.io/queue-end-time"
 	DisableHAAnnotationKey             = "operations.kubeblocks.io/disable-ha"
 	RelatedOpsAnnotationKey            = "operations.kubeblocks.io/related-ops"

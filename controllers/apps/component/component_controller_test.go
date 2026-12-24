@@ -627,6 +627,33 @@ var _ = Describe("Component Controller", func() {
 		})).Should(Succeed())
 	}
 
+	testCompDeletionWithUnownedWorkload := func(compName, compDefName string) {
+		By("mock a workload that is not owned by the component")
+		its := testapps.MockInstanceSetComponent(&testCtx, clusterKey.Name, compName)
+		itsKey := client.ObjectKeyFromObject(its)
+		Eventually(testapps.GetAndChangeObj(&testCtx, itsKey, func(its *workloads.InstanceSet) {
+			its.Finalizers = []string{"kubeblocks.io/test"}
+		})).Should(Succeed())
+
+		createCompObj(compName, compDefName, nil)
+
+		By("delete the component")
+		testapps.DeleteObject(&testCtx, compKey, &kbappsv1.Component{})
+		Eventually(testapps.CheckObj(&testCtx, itsKey, func(g Gomega, its *workloads.InstanceSet) {
+			g.Expect(its.DeletionTimestamp.IsZero()).Should(BeFalse())
+			g.Expect(its.OwnerReferences).Should(BeEmpty())
+		})).Should(Succeed())
+
+		By("check the component waits for the workload")
+		Consistently(testapps.CheckObjExists(&testCtx, compKey, &kbappsv1.Component{}, true), 2*time.Second).Should(Succeed())
+
+		By("check the component is deleted after the workload is gone")
+		Eventually(testapps.GetAndChangeObj(&testCtx, itsKey, func(its *workloads.InstanceSet) {
+			its.Finalizers = nil
+		})).Should(Succeed())
+		Eventually(testapps.CheckObjExists(&testCtx, compKey, &kbappsv1.Component{}, false)).Should(Succeed())
+	}
+
 	testCompService := func(compName, compDefName string) {
 		createCompObj(compName, compDefName, nil)
 
@@ -1822,6 +1849,10 @@ var _ = Describe("Component Controller", func() {
 
 		It("component finalizers and labels", func() {
 			testCompFinalizerNLabel(defaultCompName, compDefObj.Name)
+		})
+
+		It("deletes the component whose workload has no owner", func() {
+			testCompDeletionWithUnownedWorkload(defaultCompName, compDefObj.Name)
 		})
 
 		It("with component zero replicas", func() {

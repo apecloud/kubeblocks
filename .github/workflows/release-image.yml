@@ -174,7 +174,7 @@ jobs:
   send-message:
     needs: [ release-message ]
     if: ${{ always() && github.event.action == 'published' }}
-    uses: apecloud/apecloud-cd/.github/workflows/feishui-message.yml@v0.1.38
+    uses: apecloud/apecloud-cd/.github/workflows/feishui-message.yml@v0.2.25
     with:
       TYPE: "2"
       CONTENT: "release image ${{ needs.release-message.outputs.release-version }} ${{ needs.release-message.outputs.content-result }}"

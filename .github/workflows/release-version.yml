@@ -16,7 +16,7 @@ env:
 
 jobs:
   release-message:
-    uses: apecloud/apecloud-cd/.github/workflows/feishui-message.yml@v0.1.38
+    uses: apecloud/apecloud-cd/.github/workflows/feishui-message.yml@v0.2.25
     with:
       TYPE: "1"
       VERSION: "${{ inputs.release_version }}"
@@ -112,7 +112,7 @@ jobs:
   send-message-version-check:
     needs: [ release-addons-version-check ]
     if: ${{ (failure() || cancelled()) && needs.release-addons-version-check.outputs.stable-release == '1' }}
-    uses: apecloud/apecloud-cd/.github/workflows/feishui-message.yml@v0.1.96
+    uses: apecloud/apecloud-cd/.github/workflows/feishui-message.yml@v0.2.25
     with:
       TYPE: "2"
       CONTENT: "No stable addon versions found, release error"
@@ -231,7 +231,7 @@ jobs:
   send-message:
     needs: [ release-version, release-addons-version ]
     if: ${{ failure() || cancelled() }}
-    uses: apecloud/apecloud-cd/.github/workflows/feishui-message.yml@v0.1.38
+    uses: apecloud/apecloud-cd/.github/workflows/feishui-message.yml@v0.2.25
     with:
       TYPE: "2"
       CONTENT: "release ${{ inputs.release_version }} error"

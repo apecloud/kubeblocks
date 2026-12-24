@@ -4,13 +4,48 @@ on:
   issue_comment:
     types: [created]
 
+permissions:
+  contents: read
+
 env:
-  GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
   GO_VERSION: "1.25"
 
 jobs:
+  authorize:
+    # Allow apecloud-bot to post automatic /cherry-pick commands after merge.
+    if: >-
+      github.event.issue.pull_request &&
+      (github.event.comment.body == '/nopick' || startsWith(github.event.comment.body, '/pick') ||
+       (startsWith(github.event.comment.body, '/cherry-pick') &&
+        (contains(fromJSON('["OWNER", "MEMBER"]'), github.event.comment.author_association) ||
+         (github.event.comment.user.id == 118251204 && github.event.comment.user.login == 'apecloud-bot'))))
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      branch: ${{ steps.parse.outputs.branch }}
+      label: ${{ steps.parse.outputs.label }}
+    steps:
+      - name: Validate the entire comment before granting access to credentials
+        id: parse
+        env:
+          BODY: ${{ github.event.comment.body }}
+        run: |
+          # Release branches include named targets as well as version numbers.
+          suffix='[a-zA-Z0-9_-]+([.][a-zA-Z0-9_-]+)*'
+          cherry_pick="^/cherry-pick[[:blank:]]+(release-${suffix})$"
+          target="((release|pick)-${suffix}|[0-9]+[.][0-9]+)"
+          pick="^/pick([[:blank:]]+${target}([[:blank:],|/]+${target})*)?$"
+          if [[ "$BODY" == /nopick || "$BODY" =~ $pick ]]; then
+            echo 'label=true' >> "$GITHUB_OUTPUT"
+          elif [[ "$BODY" =~ $cherry_pick ]]; then
+            echo "branch=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          fi
+
   trigger-mode:
-    if: github.event.issue.pull_request != '' && contains(github.event.comment.body, '/cherry-pick')
+    needs: authorize
+    if: needs.authorize.outputs.branch != ''
+    env:
+      GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
     runs-on: ubuntu-latest
     outputs:
       trigger-mode: ${{ steps.get_trigger_mode.outputs.trigger_mode }}
@@ -27,10 +62,9 @@ jobs:
 
       - name: Get trigger mode
         id: get_trigger_mode
+        env:
+          TARGET_BRANCH: ${{ needs.authorize.outputs.branch }}
         run: |
-          TARGET_BRANCH=$(jq -r ".comment.body" "$GITHUB_EVENT_PATH" | awk '{ print $2 }'  | tr -d '[:space:]')
-          echo "TARGET_BRANCH:$TARGET_BRANCH"
-          
           TRIGGER_MODE=`bash .github/utils/utils.sh --type 6 \
               --branch-name "${TARGET_BRANCH}" \
               --base-branch "origin/${TARGET_BRANCH}"`
@@ -42,6 +76,8 @@ jobs:
     needs: [ trigger-mode ]
     if: contains(needs.trigger-mode.outputs.trigger-mode, '[test]')
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
     timeout-minutes: ${{ (matrix.ops == 'lint' && 6) || 5 }}
     strategy:
       fail-fast: true
@@ -89,9 +125,9 @@ jobs:
 
   cherry-pick:
     needs: [ trigger-mode, cherry-pick-pre-check ]
-    if: always() && github.event.issue.pull_request != '' 
-      && contains(github.event.comment.body, '/cherry-pick') 
-      && needs.trigger-mode.result == 'success'
+    if: always() && needs.trigger-mode.result == 'success'
+    env:
+      GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
     runs-on: ubuntu-latest
     steps:
       - name: Check cherry-pick pre-check failure
@@ -114,18 +150,22 @@ jobs:
           GITHUB_TOKEN: ${{ env.GH_TOKEN }}
 
   pick-meassge:
-    needs: [ cherry-pick ]
-    if: ${{ failure() || cancelled() }}
-    uses: apecloud/apecloud-cd/.github/workflows/feishui-message.yml@v0.1.88
+    needs: [ authorize, cherry-pick ]
+    if: >-
+      (failure() || cancelled()) && needs.authorize.result == 'success' &&
+      needs.authorize.outputs.branch != ''
+    uses: apecloud/apecloud-cd/.github/workflows/feishui-message.yml@v0.2.25
     with:
       TYPE: "5"
       BOT_TYPE: "specify"
       BOT_WEBHOOK: "${{ vars.CHERRY_PICK_BOT_WEBHOOK }}"
-      CONTENT: " ${{ github.repository }} ${{ github.event.comment.body }} error"
+      CONTENT: "${{ github.repository }} /cherry-pick ${{ needs.authorize.outputs.branch }} error"
       PR_NUMBER: "${{ github.event.issue.number }}"
     secrets: inherit
 
   label-pick:
-    if: ${{ github.event.issue.pull_request != '' && (contains(github.event.comment.body, '/pick') || contains(github.event.comment.body, '/nopick')) && ! contains(github.event.comment.body, 'Auto Cherry-pick Instructions') }}
-    uses: apecloud/apecloud-cd/.github/workflows/pull-request-label-pick.yml@v0.1.88
+    needs: authorize
+    if: needs.authorize.outputs.label == 'true'
+    # Keep bot-generated label events so Cherry Pick Label Check runs after edits.
+    uses: apecloud/apecloud-cd/.github/workflows/pull-request-label-pick.yml@v0.2.25
     secrets: inherit

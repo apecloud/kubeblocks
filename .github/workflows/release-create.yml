@@ -50,7 +50,7 @@ jobs:
   send-message:
     needs: [ release-create ]
     if: ${{ failure() || cancelled() }}
-    uses: apecloud/apecloud-cd/.github/workflows/feishui-message.yml@v0.1.38
+    uses: apecloud/apecloud-cd/.github/workflows/feishui-message.yml@v0.2.24
     with:
       TYPE: "2"
       CONTENT: "create release ${{ needs.release-create.outputs.rel-version }} error"

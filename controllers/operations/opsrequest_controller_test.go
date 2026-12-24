@@ -1367,6 +1367,44 @@ func TestOpsRequestSameOwnerStillExecutesStop(t *testing.T) {
 	}
 }
 
+func TestOpsRequestTimeoutBeforeActionRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		cluster, ops := ownerTestObjects()
+		ops.Status.Phase = opsv1alpha1.OpsPendingPhase
+		ops.Spec.TimeoutSeconds = ptr.To(int32(10))
+		r := ownerTestReconciler(t, cluster, ops)
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+
+		// The first Stop attempt fails before the Cluster accepts the change.
+		base := r.Client.(client.WithWatch)
+		writeErr := errors.New("cluster write unavailable")
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
+			Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+				return writeErr
+			},
+		})
+		_, err := r.Reconcile(ctx, req)
+		g.Expect(err).To(MatchError(writeErr))
+		r.Client = base
+		time.Sleep(10 * time.Second)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+		g.Expect(ops.Status.CompletionTimestamp.IsZero()).To(BeFalse())
+		g.Expect(meta.IsStatusConditionTrue(ops.Status.Conditions, opsv1alpha1.ConditionTypeAborted)).To(BeTrue())
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(BeNil())
+		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+	})
+}
+
 func TestOpsRequestRunningDeletionStillWaitsForCompletion(t *testing.T) {
 	cluster, ops := ownerTestObjects()
 	cluster.Spec.ComponentSpecs[0].Stop = ptr.To(true)

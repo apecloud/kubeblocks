@@ -243,16 +243,14 @@ var _ = Describe("OpsUtil functions", func() {
 			opsSlice, _ = opsutil.GetOpsRequestSliceFromCluster(cluster)
 			Expect(len(opsSlice)).Should(Equal(2))
 
-			By("keeping the next scaling request and the separate Expose queue when the head fails")
+			By("keeping the next scaling request and the separate Expose queue when removing the head")
 			opsSlice = append(opsSlice,
 				opsv1alpha1.OpsRecorder{Name: "expose-active", Type: opsv1alpha1.ExposeType, QueueBySelf: true},
 				opsv1alpha1.OpsRecorder{Name: "expose-waiting", Type: opsv1alpha1.ExposeType, QueueBySelf: true, InQueue: true},
 			)
 			Expect(opsutil.UpdateClusterOpsAnnotations(ctx, k8sClient, cluster, opsSlice)).To(Succeed())
-			opsRes.Cluster = cluster
-			ops1.Status.Phase = opsv1alpha1.OpsFailedPhase
-			opsRes.OpsRequest = ops1
-			Expect(DequeueOpsRequestInClusterAnnotation(ctx, k8sClient, opsRes)).To(Succeed())
+			Expect(RemoveFromQueue(ctx, k8sClient, cluster, ops1.Name)).To(Succeed())
+			Expect(RemoveFromQueue(ctx, k8sClient, cluster, ops1.Name)).To(Succeed())
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
 			remaining, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
 			Expect(err).NotTo(HaveOccurred())

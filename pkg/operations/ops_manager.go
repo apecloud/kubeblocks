@@ -20,6 +20,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package operations
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -259,7 +260,13 @@ func (opsMgr *OpsManager) validateDependOnSuccessfulOps(reqCtx intctrlutil.Reque
 			}
 		}
 		if slices.Contains([]opsv1alpha1.OpsPhase{opsv1alpha1.OpsFailedPhase, opsv1alpha1.OpsCancelledPhase, opsv1alpha1.OpsAbortedPhase}, ops.Status.Phase) {
-			return false, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsCancelledPhase)
+			condition := &metav1.Condition{
+				Type:    opsv1alpha1.ConditionTypeCancelled,
+				Status:  metav1.ConditionTrue,
+				Reason:  opsv1alpha1.ReasonOpsCancelByController,
+				Message: fmt.Sprintf("Required OpsRequest %q ended in phase %s", ops.Name, ops.Status.Phase),
+			}
+			return false, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsCancelledPhase, condition)
 		}
 		if ops.Status.Phase != opsv1alpha1.OpsSucceedPhase {
 			return false, nil
@@ -295,7 +302,7 @@ func abortExpiredOpsBeforeDispatch(reqCtx intctrlutil.RequestCtx, cli client.Cli
 		return err
 	}
 	recordOpsEvents(&candidate, []*metav1.Condition{condition})
-	if err := DequeueOpsRequestInClusterAnnotation(reqCtx.Ctx, cli, &candidate); err != nil {
+	if err := RemoveFromQueue(reqCtx.Ctx, cli, opsRes.Cluster, original.Name); err != nil {
 		return err
 	}
 	*original = *candidate.OpsRequest

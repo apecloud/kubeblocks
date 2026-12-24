@@ -21,12 +21,14 @@ package operations
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	opsv1alpha1 "github.com/apecloud/kubeblocks/apis/operations/v1alpha1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
@@ -35,18 +37,18 @@ import (
 
 const opsRequestQueueLimitSize = 20
 
-// DequeueOpsRequestInClusterAnnotation removes only the current request.
-// Waiting requests evaluate their own explicit dependencies before starting.
-func DequeueOpsRequestInClusterAnnotation(ctx context.Context, cli client.Client, opsRes *OpsResource) error {
-	queue, err := opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)
+var ErrInvalidQueue = errors.New("invalid OpsRequest queue")
+
+func RemoveFromQueue(ctx context.Context, cli client.Client, cluster *appsv1.Cluster, name string) error {
+	queue, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrInvalidQueue, err)
 	}
-	index, _ := GetOpsRecorderFromSlice(queue, opsRes.OpsRequest.Name)
+	index, _ := GetOpsRecorderFromSlice(queue, name)
 	if index == -1 {
 		return nil
 	}
-	return opsutil.UpdateClusterOpsAnnotations(ctx, cli, opsRes.Cluster, slices.Delete(queue, index, index+1))
+	return opsutil.UpdateClusterOpsAnnotations(ctx, cli, cluster, slices.Delete(queue, index, index+1))
 }
 
 // enqueueOpsRequestToClusterAnnotation adds the OpsRequest Annotation to Cluster.metadata.Annotations to acquire the lock.

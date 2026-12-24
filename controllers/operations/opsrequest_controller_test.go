@@ -392,13 +392,18 @@ var _ = Describe("OpsRequest Controller", func() {
 			}
 			opsutil.SetOpsRequestToCluster(secondCluster, []opsv1alpha1.OpsRecorder{{Name: deletedOpsName, Type: opsv1alpha1.RestartType}})
 			relatedOps := testops.NewOpsRequestObj("related-ops", helperNamespace, helperClusterName, opsv1alpha1.RestartType)
-			reconciler := newOpsRequestReconciler(firstCluster, secondCluster, relatedOps)
+			invalid := &appsv1.Cluster{ObjectMeta: metav1.ObjectMeta{
+				Name: "invalid", Namespace: helperNamespace,
+				Annotations: map[string]string{constant.OpsRequestAnnotationKey: "invalid"},
+			}}
+			reconciler := newOpsRequestReconciler(firstCluster, invalid, secondCluster, relatedOps)
 
 			reqCtx := ctrlutil.RequestCtx{
 				Ctx: ctx,
 				Req: reconcile.Request{NamespacedName: types.NamespacedName{Namespace: helperNamespace, Name: deletedOpsName}},
 			}
-			Expect(reconciler.handleOpsReqDeletedDuringRunning(reqCtx)).Should(Succeed())
+			_, err := reconciler.Reconcile(ctx, reqCtx.Req)
+			Expect(err).NotTo(HaveOccurred())
 
 			fetchedCluster := &appsv1.Cluster{}
 			Expect(reconciler.Client.Get(ctx, client.ObjectKeyFromObject(firstCluster), fetchedCluster)).Should(Succeed())
@@ -1416,8 +1421,18 @@ func TestFailedQueueHeadOnlyCancelsExplicitDependents(t *testing.T) {
 		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
 		step(op, phase)
 	}
-	advance(dependent, opsv1alpha1.OpsCancelledPhase)
-	advance(last, opsv1alpha1.OpsCancelledPhase)
+	checkCancelled := func(op, prerequisite *opsv1alpha1.OpsRequest) {
+		t.Helper()
+		advance(op, opsv1alpha1.OpsCancelledPhase)
+		condition := meta.FindStatusCondition(op.Status.Conditions, opsv1alpha1.ConditionTypeCancelled)
+		g.Expect(condition).NotTo(BeNil(), op.Name)
+		g.Expect(condition.Status).To(Equal(metav1.ConditionTrue))
+		g.Expect(condition.Reason).To(Equal(opsv1alpha1.ReasonOpsCancelByController))
+		g.Expect(condition.Message).To(ContainSubstring(prerequisite.Name))
+		g.Expect(condition.Message).To(ContainSubstring(string(prerequisite.Status.Phase)))
+	}
+	checkCancelled(dependent, head)
+	checkCancelled(last, dependent)
 	g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(BeNil())
 	advance(independent, opsv1alpha1.OpsCreatingPhase)
 	step(independent, opsv1alpha1.OpsRunningPhase)

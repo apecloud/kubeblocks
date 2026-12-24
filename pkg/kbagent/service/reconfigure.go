@@ -53,7 +53,7 @@ func (e *reconfigureExecError) Unwrap() error { return e.cause }
 
 // Only a normal exit in the reserved range confirms rejection. In particular,
 // an ExitError after a signal has exit code -1, and a start error has no code.
-func reconfigureExecFailure(action *proto.Action, args []string, err error, stderr string) error {
+func reconfigureExecFailure(err error, stderr string) error {
 	cause := proto.ErrUnknown
 	fallback := "Action outcome is unknown"
 	var exit *exec.ExitError
@@ -66,17 +66,11 @@ func reconfigureExecFailure(action *proto.Action, args []string, err error, stde
 		fallback = "Action rejected"
 	}
 
-	// The addon owns stderr redaction. Never include command details, stdout,
-	// parameter values or a raw execution error in the diagnostic.
+	// Only the action knows which arguments are safe to name in stderr.
+	// Even template actions can receive arbitrary runtime arguments.
 	message := strings.TrimSpace(stderr)
 	if message == "" {
 		message = fallback
-	}
-	// Only the parameter template defines [key] and [key, value]. Other
-	// reconfigure actions can take arbitrary arguments.
-	if strings.HasPrefix(action.Name, "udf-reconfigure-cmpd-") &&
-		(len(args) == 1 || len(args) == 2) && args[0] != "" {
-		message = args[0] + ": " + message
 	}
 	const limit = 1024
 	message = strings.ToValidUTF8(message, "\uFFFD")

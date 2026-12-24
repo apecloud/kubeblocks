@@ -518,6 +518,9 @@ var _ = Describe("ComponentParameter Controller", func() {
 					request := &opsv1alpha1.OpsRequest{}
 					g.Expect(k8sClient.Get(ctx, key, request)).To(Succeed())
 					g.Expect(request.Status.Phase).To(Equal(phase), "conditions: %v", request.Status.Conditions)
+					if phase == opsv1alpha1.OpsRunningPhase {
+						g.Expect(request.Status.Components[defaultCompName].Reason).To(Equal("ParametersSubmitted"))
+					}
 				}).Should(Succeed())
 			}
 			waitForValues := func(expected map[string]any) string {
@@ -636,6 +639,9 @@ var _ = Describe("ComponentParameter Controller", func() {
 					g.Expect(err).NotTo(HaveOccurred())
 					g.Expect(k8sClient.Get(ctx, key, request)).To(Succeed())
 					g.Expect(request.Status.Phase).To(Equal(phase), "conditions: %v", request.Status.Conditions)
+					if phase == opsv1alpha1.OpsRunningPhase {
+						g.Expect(request.Status.Components[defaultCompName].Reason).To(Equal("ParametersSubmitted"))
+					}
 				}).Should(Succeed())
 				return request
 			}
@@ -702,6 +708,8 @@ var _ = Describe("ComponentParameter Controller", func() {
 			submitWithConcurrentChange := func(key client.ObjectKey, update func(*parametersv1alpha1.ComponentParameter), interrupt error) error {
 				GinkgoHelper()
 				advance(key, opsv1alpha1.OpsCreatingPhase)
+				_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+				Expect(err).NotTo(HaveOccurred())
 				reconciler.Client = componentParameterPatchClient{
 					Client: k8sClient,
 					beforePatch: func() error {
@@ -709,7 +717,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 						return interrupt
 					},
 				}
-				_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+				_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 				reconciler.Client = k8sClient
 				return err
 			}

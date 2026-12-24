@@ -92,6 +92,19 @@ func (r *reconfigureAction) SaveLastConfiguration(reqCtx intctrlutil.RequestCtx,
 	return nil
 }
 
+func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Client, resource *OpsResource) error {
+	if len(resource.OpsRequest.Spec.Reconfigures) == 0 || len(resource.OpsRequest.Status.LastConfiguration.Components) == 0 {
+		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, `invalid reconfigure request: %s`, resource.OpsRequest.GetName())
+	}
+	reconfigures := resource.OpsRequest.Spec.Reconfigures
+	for _, reconfigure := range reconfigures {
+		if err := validateReconfigure(reconfigure); err != nil {
+			return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "invalid reconfigure request for component %s: %v", reconfigure.ComponentName, err)
+		}
+	}
+	return nil
+}
+
 func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli client.Client, resource *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error) {
 	phase, msg, err := r.reconcileTargets(reqCtx, cli, resource)
 	if err != nil {
@@ -107,129 +120,62 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 	}
 }
 
-func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Client, resource *OpsResource) error {
-	if len(resource.OpsRequest.Spec.Reconfigures) == 0 || len(resource.OpsRequest.Status.LastConfiguration.Components) == 0 {
-		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, `invalid reconfigure request: %s`, resource.OpsRequest.GetName())
-	}
-	reconfigures := resource.OpsRequest.Spec.Reconfigures
-	for _, reconfigure := range reconfigures {
-		if err := validateReconfigure(reconfigure); err != nil {
-			return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "invalid reconfigure request for component %s: %v", reconfigure.ComponentName, err)
-		}
-	}
-
-	err := r.submitTargets(reqCtx.Ctx, cli, resource)
-	if err == nil || len(resource.OpsRequest.Status.Components) == 0 {
-		return err
-	}
-	// Recover confirmed submissions even when another target is waiting or the deadline has expired.
-	if errors.Is(err, errOpsTimedOut) || intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeNeedWaiting) {
-		if _, _, reconcileErr := r.reconcileTargets(reqCtx, cli, resource); reconcileErr != nil {
-			return reconcileErr
-		}
-	}
-	return err
-}
-
-func (r *reconfigureAction) submitTargets(ctx context.Context, cli client.Client, resource *OpsResource) error {
-	ops := resource.OpsRequest
-	// Ignore a stale Creating event after the controller has stopped submission.
-	if err := checkReconfigureVersion(ctx, cli, ops); err != nil {
-		return err
-	}
-	if _, err := opsTimeRemaining(ops); err != nil {
-		return err
-	}
-	targets, _, err := r.resolveTargets(ctx, cli, resource)
-	if err != nil {
-		return err
-	}
-	// Only the targets recorded when this request started have previous values to restore.
-	previous := ops.Status.LastConfiguration.Components
-	names := slices.Sorted(maps.Keys(previous))
-	pending := make(map[string]*parametersv1alpha1.ComponentParameter)
-	var waiting error
-	for _, name := range names {
-		target, found := targets[name]
-		if !found {
-			stopSubmissionsAfterTargetRemoval(&ops.Status, name, fmt.Sprintf("component %s is no longer targeted", name))
-			return nil
-		}
-		cp, err := r.getRunningComponentParameter(ctx, cli, resource.Cluster.Namespace, resource.Cluster.Name, name)
-		if apierrors.IsNotFound(err) {
-			stopSubmissionsAfterTargetRemoval(&ops.Status, name, fmt.Sprintf("component %s parameter configuration no longer exists", name))
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if waiting != nil || hasSubmissionResult(ops.Status.Components[name]) {
-			continue
-		}
-		if cp.Generation != cp.Status.ObservedGeneration && reflect.DeepEqual(target.values(cp.Spec.Desired), previous[name].Parameters) {
-			// Check that the remaining targets still exist before waiting.
-			waiting = intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting,
-				"waiting for parameter validation on component %s before submitting changes", name)
-		}
-		pending[name] = cp
-	}
-	if waiting != nil {
-		return waiting
-	}
-
-	var before *opsv1alpha1.OpsRequest
-	for _, name := range names {
-		cp := pending[name]
-		if cp == nil {
-			continue
-		}
-		delete(pending, name)
-		if len(pending) > 0 && before == nil {
-			before = ops.DeepCopy()
-		}
-		if err := r.submitTarget(ctx, cli, ops, name, targets[name], cp); err != nil {
-			return err
-		}
-		// The controller saves the last result with Running. Record an earlier
-		// submission before another write can interrupt the batch.
-		if len(pending) > 0 && ops.Status.Components[name].Reason == parametersSubmitted {
-			if err := PatchOpsStatusWithOpsDeepCopy(ctx, cli, resource, before, ops.Status.Phase); err != nil {
-				return err
-			}
-			before = nil
-		}
-	}
-	return nil
-}
-
 func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli client.Client, resource *OpsResource) (opsv1alpha1.OpsPhase, string, error) {
-	tracked := resource.OpsRequest.Status.LastConfiguration.Components
+	ops := resource.OpsRequest
+	tracked := ops.Status.LastConfiguration.Components
 	if len(tracked) == 0 {
 		return opsv1alpha1.OpsFailedPhase, "missing previous parameter settings", nil
 	}
 
-	canRollback, err := hasReconfigureQueueEntry(resource)
+	names := slices.Sorted(maps.Keys(tracked))
+	pending := slices.ContainsFunc(names, func(name string) bool {
+		return !hasSubmissionResult(ops.Status.Components[name])
+	})
+	inQueue, err := hasReconfigureQueueEntry(resource)
 	if err != nil {
 		return "", "", err
 	}
-	if !canRollback {
-		// A cached Running request may already have a terminal status.
+	if pending || !inQueue {
+		// A stale request must not resume stopped submissions or replace a terminal result.
 		if err := checkReconfigureVersion(reqCtx.Ctx, cli, resource.OpsRequest); err != nil {
 			return "", "", err
 		}
 	}
 
+	if pending {
+		if !ops.DeletionTimestamp.IsZero() {
+			return opsv1alpha1.OpsAbortedPhase, "parameter submission stopped because the request is being deleted", nil
+		}
+		if !inQueue {
+			return opsv1alpha1.OpsRunningPhase, "", nil
+		}
+	}
 	targets, _, err := r.resolveTargets(reqCtx.Ctx, cli, resource)
 	if err != nil {
 		return "", "", err
 	}
+	if pending {
+		waitForObservation, err := r.submitTargets(reqCtx.Ctx, cli, resource, names, targets)
+		if err != nil {
+			return "", "", err
+		}
+		if waitForObservation {
+			return opsv1alpha1.OpsRunningPhase, "", nil
+		}
+	}
+	return r.collectResults(reqCtx.Ctx, cli, resource, names, targets, inQueue)
+}
+
+func (r *reconfigureAction) collectResults(ctx context.Context, cli client.Client, resource *OpsResource,
+	names []string, targets map[string]reconfigureTarget, canRollback bool) (opsv1alpha1.OpsPhase, string, error) {
 	var failures, conflicts, blocked []string
 	waiting := false
-	for _, name := range slices.Sorted(maps.Keys(tracked)) {
+	for _, name := range names {
 		state := targetAborted
 		message := fmt.Sprintf("component %s is no longer targeted", name)
 		if target, found := targets[name]; found {
-			state, message, err = r.reconcileTarget(reqCtx.Ctx, cli, resource, name, target, canRollback)
+			var err error
+			state, message, err = r.reconcileTarget(ctx, cli, resource, name, target, canRollback)
 			if err != nil {
 				return "", "", err
 			}
@@ -244,7 +190,7 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 		case targetAborted:
 			result := resource.OpsRequest.Status.Components[name]
 			if result.Reason != parameterConflict && result.Reason != parameterSubmissionUnconfirmed {
-				if err := saveParameterResult(reqCtx.Ctx, cli, resource, name, parameterConflict, message); err != nil {
+				if err := saveParameterResult(ctx, cli, resource, name, parameterConflict, message); err != nil {
 					return "", "", err
 				}
 			}
@@ -273,20 +219,71 @@ const (
 	targetSucceeded reconfigureTargetState = "Succeeded"
 )
 
-func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest,
+// submitTargets checks all targets before the first write. While a target is waiting,
+// previously confirmed submissions can still be reconciled.
+func (r *reconfigureAction) submitTargets(ctx context.Context, cli client.Client, resource *OpsResource,
+	names []string, targets map[string]reconfigureTarget) (bool, error) {
+	ops := resource.OpsRequest
+	pending := make(map[string]*parametersv1alpha1.ComponentParameter)
+	waiting := false
+	for _, name := range names {
+		target, found := targets[name]
+		if !found {
+			return false, stopSubmissionsAfterTargetRemoval(ctx, cli, resource, name, fmt.Sprintf("component %s is no longer targeted", name))
+		}
+		cp, err := r.getRunningComponentParameter(ctx, cli, resource.Cluster.Namespace, resource.Cluster.Name, name)
+		if apierrors.IsNotFound(err) {
+			return false, stopSubmissionsAfterTargetRemoval(ctx, cli, resource, name, fmt.Sprintf("component %s parameter configuration no longer exists", name))
+		}
+		if err != nil {
+			return false, err
+		}
+		if hasSubmissionResult(ops.Status.Components[name]) {
+			continue
+		}
+		previous := ops.Status.LastConfiguration.Components[name].Parameters
+		if cp.Generation != cp.Status.ObservedGeneration && reflect.DeepEqual(target.values(cp.Spec.Desired), previous) {
+			waiting = true
+		}
+		pending[name] = cp
+	}
+	if waiting {
+		return false, nil
+	}
+
+	// The manager checks the timeout after ReconcileAction. Stop new writes
+	// at the deadline, but still process rejections visible in this reconcile.
+	beforeDeadline := func() bool {
+		seconds := ops.Spec.TimeoutSeconds
+		return seconds == nil || *seconds == 0 || time.Now().Before(ops.Status.StartTimestamp.Add(time.Duration(*seconds)*time.Second))
+	}
+	for _, name := range names {
+		cp := pending[name]
+		if cp == nil {
+			continue
+		}
+		if !beforeDeadline() {
+			return false, nil
+		}
+		if err := r.submitTarget(ctx, cli, resource, name, targets[name], cp); err != nil {
+			return false, err
+		}
+	}
+	return beforeDeadline(), nil
+}
+
+func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client, resource *OpsResource,
 	name string, target reconfigureTarget, cp *parametersv1alpha1.ComponentParameter) error {
-	snapshot := ops.Status.LastConfiguration.Components[name].Parameters
+	snapshot := resource.OpsRequest.Status.LastConfiguration.Components[name].Parameters
 	current := target.values(cp.Spec.Desired)
 	if !reflect.DeepEqual(current, snapshot) {
 		expected := target.submittedValues()
 		if matching, _ := matchingParameterChanges(current, expected, snapshot, target.keys); len(matching) > 0 {
-			setParameterResult(&ops.Status, name, parameterSubmissionUnconfirmed,
+			return saveParameterResult(ctx, cli, resource, name, parameterSubmissionUnconfirmed,
 				"Could not confirm whether this request submitted the parameter changes.")
-		} else {
-			setParameterResult(&ops.Status, name, parameterConflict,
-				fmt.Sprintf("could not confirm parameter submission for component %s after its configuration changed", name))
 		}
-		return nil
+		return saveParameterResult(ctx, cli, resource, name, parameterConflict,
+			fmt.Sprintf("could not confirm parameter submission for component %s after its configuration changed", name))
 	}
 	validation := cp.Status.Validation
 	// A reset can clear a rejected override or recover from merged-configuration validation.
@@ -296,19 +293,13 @@ func (r *reconfigureAction) submitTarget(ctx context.Context, cli client.Client,
 		if cp.Status.Message != "" {
 			message += ": " + cp.Status.Message
 		}
-		setParameterResult(&ops.Status, name, parameterConflict, message)
-		return nil
-	}
-	// Earlier submissions may have consumed the remaining time.
-	if _, err := opsTimeRemaining(ops); err != nil {
-		return err
+		return saveParameterResult(ctx, cli, resource, name, parameterConflict, message)
 	}
 	desired := target.applyTo(cp.Spec.Desired)
 	if err := patchReconfigureDesired(ctx, cli, cp, desired); err != nil {
 		return err
 	}
-	setParameterResult(&ops.Status, name, parametersSubmitted, "")
-	return nil
+	return saveParameterResult(ctx, cli, resource, name, parametersSubmitted, "")
 }
 
 // Check the cached request against the API server without changing its status.
@@ -419,7 +410,10 @@ func (t reconfigureTarget) parameterResult(status *parametersv1alpha1.ComponentP
 	}
 }
 
-func stopSubmissionsAfterTargetRemoval(status *opsv1alpha1.OpsRequestStatus, name, message string) {
+func stopSubmissionsAfterTargetRemoval(ctx context.Context, cli client.Client, resource *OpsResource, name, message string) error {
+	ops := resource.OpsRequest
+	before := ops.DeepCopy()
+	status := &ops.Status
 	setParameterResult(status, name, parameterConflict, message)
 	for name := range status.LastConfiguration.Components {
 		if !hasSubmissionResult(status.Components[name]) {
@@ -427,6 +421,7 @@ func stopSubmissionsAfterTargetRemoval(status *opsv1alpha1.OpsRequestStatus, nam
 				"Submission could not be confirmed before a target was removed.")
 		}
 	}
+	return PatchOpsStatusWithOpsDeepCopy(ctx, cli, resource, before, ops.Status.Phase)
 }
 
 func validateReconfigure(reconfigure opsv1alpha1.Reconfigure) error {

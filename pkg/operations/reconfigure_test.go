@@ -265,6 +265,8 @@ parameter: {
 			Expect(err).ShouldNot(HaveOccurred())
 			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
 			Expect(k8sClient.Status().Patch(ctx, opsRes.OpsRequest, client.MergeFrom(before))).To(Succeed())
+			_, err = GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
+			Expect(err).ShouldNot(HaveOccurred())
 			Eventually(testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(componentParameter), func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
 				g.Expect(cp.Spec.Desired).ShouldNot(BeNil())
 				g.Expect(cp.Spec.Desired.Assignments).Should(HaveKeyWithValue("maxmemory-samples", pointer.String("0")))
@@ -581,11 +583,22 @@ func TestReconfigureDoesNotSubmitBeforeObservingCurrentParameterValidation(t *te
 	resource := &OpsResource{OpsRequest: ops, Cluster: cluster, Recorder: record.NewFakeRecorder(10)}
 	reqCtx := intctrlutil.RequestCtx{Ctx: ctx}
 	action := &reconfigureAction{}
-	if err := patchOpsRequestToCreating(reqCtx, cli, resource, action); err != nil {
-		t.Fatal(err)
+	start := func(t *testing.T, resource *OpsResource) {
+		t.Helper()
+		opsutil.SetOpsRequestToCluster(cluster, []opsv1alpha1.OpsRecorder{{Name: resource.OpsRequest.Name}})
+		if err := patchOpsRequestToCreating(reqCtx, cli, resource, action); err != nil {
+			t.Fatal(err)
+		}
+		if err := action.Action(reqCtx, cli, resource); err != nil {
+			t.Fatal(err)
+		}
+		if err := PatchOpsStatus(ctx, cli, resource, opsv1alpha1.OpsRunningPhase); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := action.Action(reqCtx, cli, resource); !intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeNeedWaiting) {
-		t.Fatalf("submission error = %v, want waiting for validation", err)
+	start(t, resource)
+	if phase, _, err := action.ReconcileAction(reqCtx, cli, resource); err != nil || phase != opsv1alpha1.OpsRunningPhase {
+		t.Fatalf("waiting for validation: phase = %q, error = %v", phase, err)
 	}
 	if err := cli.Get(ctx, client.ObjectKeyFromObject(db), db); err != nil {
 		t.Fatal(err)
@@ -610,12 +623,7 @@ func TestReconfigureDoesNotSubmitBeforeObservingCurrentParameterValidation(t *te
 		t.Fatal(err)
 	}
 
-	beforeAction := resource.OpsRequest.DeepCopy()
-	if err := action.Action(reqCtx, cli, resource); err != nil {
-		t.Fatal(err)
-	}
-	resource.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
-	if err := cli.Status().Patch(ctx, resource.OpsRequest, client.MergeFrom(beforeAction)); err != nil {
+	if _, _, err := action.ReconcileAction(reqCtx, cli, resource); err != nil {
 		t.Fatal(err)
 	}
 	phase, _, err := action.ReconcileAction(reqCtx, cli, resource)
@@ -654,11 +662,8 @@ func TestReconfigureDoesNotSubmitBeforeObservingCurrentParameterValidation(t *te
 				t.Fatal(err)
 			}
 			resource := &OpsResource{OpsRequest: request, Cluster: cluster, Recorder: record.NewFakeRecorder(10)}
-			if err := patchOpsRequestToCreating(reqCtx, cli, resource, action); err != nil {
-				t.Fatal(err)
-			}
-			beforeAction := resource.OpsRequest.DeepCopy()
-			if err := action.Action(reqCtx, cli, resource); err != nil {
+			start(t, resource)
+			if _, _, err := action.ReconcileAction(reqCtx, cli, resource); err != nil {
 				t.Fatal(err)
 			}
 			if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
@@ -669,10 +674,6 @@ func TestReconfigureDoesNotSubmitBeforeObservingCurrentParameterValidation(t *te
 					t.Fatalf("reset retained desired overrides: %#v", desired)
 				}
 				return
-			}
-			resource.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
-			if err := cli.Status().Patch(ctx, resource.OpsRequest, client.MergeFrom(beforeAction)); err != nil {
-				t.Fatal(err)
 			}
 			phase, _, err := action.ReconcileAction(reqCtx, cli, resource)
 			if phase != opsv1alpha1.OpsAbortedPhase || err == nil || !strings.Contains(err.Error(), cp.Status.Message) {

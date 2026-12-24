@@ -79,11 +79,11 @@ func PatchOpsStatusWithOpsDeepCopy(ctx context.Context,
 		}
 	}
 	opsRequest.Status.Phase = phase
-	if phase == opsv1alpha1.OpsCreatingPhase {
-		if opsRequest.Status.StartTimestamp.IsZero() {
-			opsRequest.Status.StartTimestamp = metav1.Now()
-		}
-		// A stale Pending reconcile must not replace the committed start time or configuration.
+	if phase == opsv1alpha1.OpsCreatingPhase && opsRequest.Status.StartTimestamp.IsZero() {
+		opsRequest.Status.StartTimestamp = metav1.Now()
+	}
+	if phase == opsv1alpha1.OpsCreatingPhase || phase == opsv1alpha1.OpsRunningPhase {
+		// A stale reconcile must not replace the saved configuration or execution results.
 		patch := client.MergeFromWithOptions(opsRequestDeepCopy, client.MergeFromWithOptimisticLock{})
 		if err := cli.Status().Patch(ctx, opsRequest, patch); err != nil {
 			return err

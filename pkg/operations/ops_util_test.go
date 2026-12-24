@@ -153,11 +153,9 @@ var _ = Describe("OpsUtil functions", func() {
 				clusterName, opsv1alpha1.RestartType)
 			ops.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: defaultCompName}}
 			opsRes.OpsRequest = testops.CreateOpsRequest(ctx, testCtx, ops)
-			Expect(testapps.ChangeObjStatus(&testCtx, opsRes.OpsRequest, func() {
-				opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsCreatingPhase
-				opsRes.OpsRequest.Status.StartTimestamp = metav1.Time{Time: time.Now()}
-			})).Should(Succeed())
-			By("create ha configmap and do horizontalScaling with disable ha")
+			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsPendingPhase
+			runAction(intctrlutil.RequestCtx{Ctx: testCtx.Ctx}, opsRes, opsv1alpha1.OpsCreatingPhase)
+			By("create ha configmap and do restart with disable ha")
 			haConfigName := "ha-config"
 			haConfig := &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{

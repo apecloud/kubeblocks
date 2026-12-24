@@ -588,11 +588,28 @@ var _ = Describe("Stop OpsRequest", func() {
 			})).Should(Succeed())
 			runAction(reqCtx, opsRes, opsv1alpha1.OpsPendingPhase)
 
-			By("create 'Stop' opsRequest for all components")
-			createStopOpsRequest(opsRes, defaultCompName)
-			stopHandler := StopOpsHandler{}
-			err := stopHandler.Action(reqCtx, k8sClient, opsRes)
-			Expect(err).ShouldNot(HaveOccurred())
+			By("force Stop on the first component and wait for Restart to exit")
+			stop := testops.NewOpsRequestObj("stop-"+randomStr, testCtx.DefaultNamespace, clusterName, opsv1alpha1.StopType)
+			stop.Spec.Force = true
+			stop.Spec.StopList = []opsv1alpha1.ComponentOps{{ComponentName: defaultCompName}}
+			opsRes.OpsRequest = testops.CreateOpsRequest(ctx, testCtx, stop)
+			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsPendingPhase
+			runAction(reqCtx, opsRes, opsv1alpha1.OpsCreatingPhase)
+			for range 10 {
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(stop), opsRes.OpsRequest)).To(Succeed())
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(opsRes.Cluster), opsRes.Cluster)).To(Succeed())
+				result, err := GetOpsManager().Do(reqCtx, k8sClient, opsRes)
+				Expect(err).NotTo(HaveOccurred())
+				if result == nil {
+					break
+				}
+				Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+				Expect(opsRes.Cluster.Spec.ComponentSpecs[0].Stop).To(BeNil())
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ops1), ops1)).To(Succeed())
+				_, err = ReconcilePreemption(ctx, k8sClient, &OpsResource{Cluster: opsRes.Cluster, OpsRequest: ops1})
+				Expect(err).NotTo(HaveOccurred())
+			}
+			Expect(opsRes.Cluster.Spec.ComponentSpecs[0].Stop).To(HaveValue(BeTrue()))
 
 			By("expect the 'Restart' opsRequest with intersection component to be Aborted")
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops1))).Should(Equal(opsv1alpha1.OpsAbortedPhase))
@@ -601,7 +618,7 @@ var _ = Describe("Stop OpsRequest", func() {
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops2))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
 
 			By("expect the 'Start' opsRequest to be Aborted")
-			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops1))).Should(Equal(opsv1alpha1.OpsAbortedPhase))
+			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops3))).Should(Equal(opsv1alpha1.OpsAbortedPhase))
 		})
 	})
 })

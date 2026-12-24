@@ -76,16 +76,18 @@ type OpsBehaviour struct {
 	// It does not change the queue relationship with other operation types.
 	QueueWithStop bool
 
+	preemption *preemptionPolicy
 	OpsHandler OpsHandler
 }
 
 type OpsResource struct {
-	OpsDef         *opsv1alpha1.OpsDefinition
-	OpsRequest     *opsv1alpha1.OpsRequest
-	Cluster        *appsv1.Cluster
-	Recorder       record.EventRecorder
-	ToClusterPhase appsv1.ClusterPhase
-	Runtimes       map[string]OpsRuntime
+	PreemptionReader client.Reader
+	OpsDef           *opsv1alpha1.OpsDefinition
+	OpsRequest       *opsv1alpha1.OpsRequest
+	Cluster          *appsv1.Cluster
+	Recorder         record.EventRecorder
+	ToClusterPhase   appsv1.ClusterPhase
+	Runtimes         map[string]OpsRuntime
 }
 
 type OpsManager struct {

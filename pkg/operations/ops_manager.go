@@ -89,10 +89,24 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 		return intctrlutil.ResultToP(intctrlutil.Reconciled())
 	}
 
-	if err = updateHAConfigIfNecessary(reqCtx, cli, opsRes.OpsRequest, "false"); err != nil {
-		return nil, err
+	// Finish preemption before disabling HA for the action.
+	switch opsRequest.Spec.Type {
+	case opsv1alpha1.RestartType:
+		err = waitForPreemption(reqCtx.Ctx, cli, opsRes)
+	case opsv1alpha1.StopType:
+		err = prepareStopPreemption(reqCtx, cli, opsRes)
 	}
-	if err = opsBehaviour.OpsHandler.Action(reqCtx, cli, opsRes); err != nil {
+	if err == nil {
+		if err = updateHAConfigIfNecessary(reqCtx, cli, opsRequest, "false"); err != nil {
+			// The controller ignores NotFound and does not watch HA ConfigMaps.
+			if apierrors.IsNotFound(err) && opsRes.UsesCooperativePreemption() {
+				return intctrlutil.ResultToP(intctrlutil.RequeueAfter(time.Second, reqCtx.Log, err.Error()))
+			}
+			return nil, err
+		}
+		err = opsBehaviour.OpsHandler.Action(reqCtx, cli, opsRes)
+	}
+	if err != nil {
 		// patch the status.phase to Failed when the error is Fatal, which means the operation is failed and there is no need to retry
 		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal) {
 			return &ctrl.Result{}, patchFatalFailErrorCondition(reqCtx.Ctx, cli, opsRes, err)
@@ -184,6 +198,13 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 		}
 		// if the opsRequest phase is not failed, skipped
 		return requeueAfter, err
+	}
+	if opsRequest.Spec.Type == opsv1alpha1.RestartType && opsRequestPhase == opsv1alpha1.OpsRunningPhase {
+		// Revalidate the requester after observing the workload. A dequeued
+		// Restart must not hold up its replacement until readiness returns.
+		if handled, err := reconcilePreemption(reqCtx.Ctx, cli, opsRes, true); handled || err != nil {
+			return time.Second, err
+		}
 	}
 	switch opsRequestPhase {
 	case opsv1alpha1.OpsSucceedPhase:

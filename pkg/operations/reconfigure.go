@@ -110,6 +110,11 @@ func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Cli
 	if err := checkSubmissionPreconditions(ops, names, targets); err != nil {
 		return err
 	}
+	// A parameter event can requeue this batch before the OpsRequest cache observes Running.
+	// Check the request version before a stale Creating retry can submit rejected changes.
+	if err := PatchOpsStatus(reqCtx.Ctx, cli, resource, ops.Status.Phase); err != nil {
+		return err
+	}
 	ready := prepareSubmissions(ops, names, targets)
 	for _, name := range ready {
 		if err := targets[name].submit(reqCtx.Ctx, cli, ops, name); err != nil {

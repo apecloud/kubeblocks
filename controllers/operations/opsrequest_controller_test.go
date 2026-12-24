@@ -1456,30 +1456,72 @@ func TestReconfigureSubmission(t *testing.T) {
 		}
 		NewWithT(t).Expect(cli.Status().Update(t.Context(), cp)).To(Succeed())
 	}
+	t.Run("a stale Creating request cannot submit a rejected change after an unrelated repair", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db := parameter("db", 1)
+		db.Spec.Desired = &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{"bad_key": ptr.To("1")}}
+		db.Status.Phase = parametersv1alpha1.CMergeFailedPhase
+		db.Status.Message = "unknown parameter bad_key"
+		r, _, ops := start(t, db)
+		base := r.Client.(client.WithWatch)
+		cached := ops.DeepCopy()
+		key := client.ObjectKeyFromObject(ops)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterConflict"))
+
+		// The repair is visible before the OpsRequest cache observes Running.
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		db.Spec.Desired = nil
+		db.Generation++
+		g.Expect(base.Update(ctx, db)).To(Succeed())
+		db.Status = parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: db.Generation, Phase: parametersv1alpha1.CFinishedPhase}
+		g.Expect(base.Status().Update(ctx, db)).To(Succeed())
+		r.Client = withCachedOpsRequest(base, cached)
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired).To(BeNil())
+		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+		r.Client = base
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterConflict"))
+	})
+
 	t.Run("publishes both submissions when entering Running", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		db, peer := parameter("db", 1), parameter("peer", 1)
+		db, peer := parameter("db", 1), parameter("peer", 2)
 		r, _, ops := start(t, db, peer)
 		base := r.Client.(client.WithWatch)
-		statusWrites := 0
+		var patches []opsv1alpha1.OpsPhase
 		r.Client = interceptor.NewClient(base, interceptor.Funcs{
 			SubResourcePatch: func(ctx context.Context, cli client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 				if request, ok := obj.(*opsv1alpha1.OpsRequest); ok {
-					statusWrites++
-					g.Expect(request.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-					g.Expect(request.Status.Components["db"].Reason).To(Equal("ParametersSubmitted"))
-					g.Expect(request.Status.Components["peer"].Reason).To(Equal("ParametersSubmitted"))
+					patches = append(patches, request.Status.Phase)
+					if request.Status.Phase == opsv1alpha1.OpsCreatingPhase {
+						g.Expect(request.Status.Components).To(BeEmpty())
+					}
 				}
 				return cli.SubResource(subresource).Patch(ctx, obj, patch, opts...)
 			},
 		})
+		result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)})
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+		g.Expect(patches).To(BeEmpty())
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
+		peer.Status.ObservedGeneration = peer.Generation
+		g.Expect(base.Status().Update(ctx, peer)).To(Succeed())
 		reconcileOwnerTest(t, r, ops)
-		g.Expect(statusWrites).To(Equal(1))
+		g.Expect(patches).To(Equal([]opsv1alpha1.OpsPhase{opsv1alpha1.OpsCreatingPhase, opsv1alpha1.OpsRunningPhase}))
 		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-		g.Expect(ops.Status.Components).To(HaveLen(2))
 		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
+			g.Expect(ops.Status.Components[cp.Spec.ComponentName].Reason).To(Equal("ParametersSubmitted"))
 			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
 			g.Expect(cp.Spec.Desired).NotTo(BeNil())
 		}
@@ -1817,6 +1859,11 @@ func TestReconfigureSubmission(t *testing.T) {
 				cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: removed})
 				cluster.Generation++
 				g.Expect(base.Update(ctx, cluster)).To(Succeed())
+				r.Client = withCachedOpsRequest(base, ops)
+				_, err = r.Reconcile(ctx, req)
+				g.Expect(base.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
+				g.Expect(peer.Spec.Desired).To(BeNil())
+				g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
 			}
 			r.Client = base
 			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())

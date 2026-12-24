@@ -31,6 +31,7 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -107,17 +108,36 @@ func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Cli
 }
 
 func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli client.Client, resource *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error) {
+	ops := resource.OpsRequest
+	// The manager dequeues before writing the terminal phase. A retry must
+	// finish the same decision even if the deadline or the targets have changed.
+	failed := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)
+	if failed != nil && hasReloadOutcome(ops) {
+		if err := checkReconfigureVersion(reqCtx.Ctx, cli, ops); err != nil {
+			return "", 0, err
+		}
+		return opsv1alpha1.OpsFailedPhase, 0, intctrlutil.NewFatalError(failed.Message)
+	}
 	phase, msg, err := r.reconcileTargets(reqCtx, cli, resource)
 	if err != nil {
 		return "", 0, err
 	}
 	switch phase {
 	case opsv1alpha1.OpsFailedPhase:
-		// Let the manager abort an expired request without cancelling its successors.
-		if !beforeReconfigureDeadline(resource.OpsRequest) && hasReloadOutcome(resource.OpsRequest) {
-			return opsv1alpha1.OpsRunningPhase, 0, nil
+		failure := intctrlutil.NewFatalError(intctrlutil.TruncateConditionMessage("reconfigure failed: " + msg))
+		if hasReloadOutcome(ops) {
+			if !beforeReconfigureDeadline(ops) {
+				return opsv1alpha1.OpsRunningPhase, 0, nil
+			}
+			// Save the full summary before failure can cancel queued requests.
+			// Leave the terminal phase and event to the manager.
+			before := ops.DeepCopy()
+			ops.SetStatusCondition(*opsv1alpha1.NewFailedCondition(ops, failure))
+			if err := PatchOpsStatusWithOpsDeepCopy(reqCtx.Ctx, cli, resource, before, ops.Status.Phase); err != nil {
+				return "", 0, err
+			}
 		}
-		return phase, 0, intctrlutil.NewFatalError(intctrlutil.TruncateConditionMessage("reconfigure failed: " + msg))
+		return phase, 0, failure
 	case opsv1alpha1.OpsAbortedPhase:
 		return phase, 0, errors.New(intctrlutil.TruncateConditionMessage(msg))
 	default:
@@ -147,17 +167,13 @@ func (r *reconfigureAction) reconcileTargets(reqCtx intctrlutil.RequestCtx, cli 
 		}
 	}
 
-	if pending {
-		if !ops.DeletionTimestamp.IsZero() {
-			return opsv1alpha1.OpsAbortedPhase, "parameter submission stopped because the request is being deleted", nil
-		}
-		if !inQueue {
-			return opsv1alpha1.OpsRunningPhase, "", nil
-		}
+	if pending && !ops.DeletionTimestamp.IsZero() {
+		return opsv1alpha1.OpsAbortedPhase, "parameter submission stopped because the request is being deleted", nil
 	}
-	// After dequeue, replay the saved results without reading a successor's targets.
-	if !inQueue && hasReloadOutcome(ops) {
-		return r.collectResults(reqCtx.Ctx, cli, resource, names, nil, false)
+	// A timeout can also be interrupted after dequeue. Let the manager
+	// finish it without reading the next request's parameter values.
+	if !inQueue && (pending || hasReloadOutcome(ops)) {
+		return opsv1alpha1.OpsRunningPhase, "", nil
 	}
 	targets, _, err := r.resolveTargets(reqCtx.Ctx, cli, resource)
 	if err != nil {
@@ -186,8 +202,6 @@ func (r *reconfigureAction) collectResults(ctx context.Context, cli client.Clien
 		var err error
 		if isReloadOutcome(result.Reason) {
 			state, message = targetFailed, result.Message
-		} else if targets == nil {
-			continue
 		} else if target, found := targets[name]; found {
 			state, message, err = r.reconcileTarget(ctx, cli, resource, name, target, canRollback)
 		}

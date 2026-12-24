@@ -576,13 +576,6 @@ func hasSubmissionResult(status opsv1alpha1.OpsRequestComponentStatus) bool {
 
 func saveParameterResult(ctx context.Context, cli client.Client, resource *OpsResource, name, reason, message string) error {
 	ops := resource.OpsRequest
-	// The framework locks Creating patches. A stale Running event must not
-	// replace a recorded rejection after the values have been restored.
-	if ops.Status.Phase == opsv1alpha1.OpsRunningPhase {
-		if err := checkReconfigureVersion(ctx, cli, ops); err != nil {
-			return err
-		}
-	}
 	before := ops.DeepCopy()
 	setParameterResult(&ops.Status, name, reason, message)
 	return PatchOpsStatusWithOpsDeepCopy(ctx, cli, resource, before, ops.Status.Phase)

@@ -188,7 +188,8 @@ parameter: {
 			before := opsRes.OpsRequest.DeepCopy()
 			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			Expect(PatchOpsStatusWithOpsDeepCopy(ctx, k8sClient, opsRes, before, opsv1alpha1.OpsRunningPhase)).To(Succeed())
+			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
+			Expect(k8sClient.Status().Patch(ctx, opsRes.OpsRequest, client.MergeFrom(before))).To(Succeed())
 			_, err = GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
 
@@ -262,7 +263,8 @@ parameter: {
 			before := opsRes.OpsRequest.DeepCopy()
 			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			Expect(PatchOpsStatusWithOpsDeepCopy(ctx, k8sClient, opsRes, before, opsv1alpha1.OpsRunningPhase)).To(Succeed())
+			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
+			Expect(k8sClient.Status().Patch(ctx, opsRes.OpsRequest, client.MergeFrom(before))).To(Succeed())
 			Eventually(testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(componentParameter), func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
 				g.Expect(cp.Spec.Desired).ShouldNot(BeNil())
 				g.Expect(cp.Spec.Desired.Assignments).Should(HaveKeyWithValue("maxmemory-samples", pointer.String("0")))
@@ -612,7 +614,8 @@ func TestReconfigureDoesNotSubmitBeforeObservingCurrentParameterValidation(t *te
 	if err := action.Action(reqCtx, cli, resource); err != nil {
 		t.Fatal(err)
 	}
-	if err := PatchOpsStatusWithOpsDeepCopy(ctx, cli, resource, beforeAction, opsv1alpha1.OpsRunningPhase); err != nil {
+	resource.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
+	if err := cli.Status().Patch(ctx, resource.OpsRequest, client.MergeFrom(beforeAction)); err != nil {
 		t.Fatal(err)
 	}
 	phase, _, err := action.ReconcileAction(reqCtx, cli, resource)
@@ -667,7 +670,8 @@ func TestReconfigureDoesNotSubmitBeforeObservingCurrentParameterValidation(t *te
 				}
 				return
 			}
-			if err := PatchOpsStatusWithOpsDeepCopy(ctx, cli, resource, beforeAction, opsv1alpha1.OpsRunningPhase); err != nil {
+			resource.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
+			if err := cli.Status().Patch(ctx, resource.OpsRequest, client.MergeFrom(beforeAction)); err != nil {
 				t.Fatal(err)
 			}
 			phase, _, err := action.ReconcileAction(reqCtx, cli, resource)

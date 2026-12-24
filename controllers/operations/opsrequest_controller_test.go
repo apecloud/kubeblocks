@@ -1495,6 +1495,49 @@ func TestReconfigureSubmission(t *testing.T) {
 		})
 	}
 
+	t.Run("rollback waits for the rejection to be saved", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db := parameter("db", 1)
+		r, _, ops := start(t, db)
+		base := r.Client.(client.WithWatch)
+		key := client.ObjectKeyFromObject(ops)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		db.Generation++
+		g.Expect(base.Update(ctx, db)).To(Succeed())
+		rejectMaxConnections(t, base, db)
+
+		// Change the request after validation, just before the result is persisted.
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, cli client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				op, ok := obj.(*opsv1alpha1.OpsRequest)
+				if ok && op.Status.Phase == opsv1alpha1.OpsRunningPhase && op.Status.Components["db"].Reason == "ParameterValidationFailed" {
+					g.Expect(cli.Get(ctx, key, ops)).To(Succeed())
+					ops.Labels["test"] = "updated"
+					g.Expect(cli.Update(ctx, ops)).To(Succeed())
+				}
+				return cli.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+			},
+		})
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParametersSubmitted"))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
+
+		r.Client = base
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterValidationFailed"))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired).To(BeNil())
+	})
+
 	t.Run("a stale Running event cannot replace a recorded rejection after rollback", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()

@@ -20,7 +20,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package operations
 
 import (
-	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -37,7 +36,6 @@ import (
 )
 
 var (
-	errOpsTimedOut = errors.New("ops request timed out")
 	opsManagerOnce sync.Once
 	opsManager     *OpsManager
 )
@@ -95,12 +93,6 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 		return nil, err
 	}
 	if err = opsBehaviour.OpsHandler.Action(reqCtx, cli, opsRes); err != nil {
-		if errors.Is(err, errOpsTimedOut) {
-			if err := updateHAConfigIfNecessary(reqCtx, cli, opsRequest, "true"); err != nil {
-				return nil, err
-			}
-			return &ctrl.Result{}, abortTimedOutOps(reqCtx, cli, opsRes)
-		}
 		// patch the status.phase to Failed when the error is Fatal, which means the operation is failed and there is no need to retry
 		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal) {
 			return &ctrl.Result{}, patchFatalFailErrorCondition(reqCtx.Ctx, cli, opsRes, err)
@@ -204,9 +196,6 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 		if err := updateHAConfigIfNecessary(reqCtx, cli, opsRes.OpsRequest, "true"); err != nil {
 			return 0, err
 		}
-		if errors.Is(err, errOpsTimedOut) {
-			return 0, abortTimedOutOps(reqCtx, cli, opsRes)
-		}
 		message := "Aborted because the Cluster spec fields managed by this OpsRequest were overwritten"
 		if err != nil {
 			message = err.Error()
@@ -275,43 +264,35 @@ func (opsMgr *OpsManager) validateDependOnSuccessfulOps(reqCtx intctrlutil.Reque
 	return true, nil
 }
 
-// opsTimeRemaining returns zero with no error when the request has no deadline.
-func opsTimeRemaining(ops *opsv1alpha1.OpsRequest) (time.Duration, error) {
-	seconds := ops.Spec.TimeoutSeconds
-	if seconds == nil || *seconds == 0 {
-		return 0, nil
-	}
-	remaining := time.Until(ops.Status.StartTimestamp.Add(time.Duration(*seconds) * time.Second))
-	if remaining <= 0 {
-		return 0, errOpsTimedOut
-	}
-	return remaining, nil
-}
-
-func abortTimedOutOps(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
-	message := "Aborted due to exceeding the specified timeout period (timeoutSeconds)"
-	if opsRes.OpsRequest.Spec.Type == opsv1alpha1.ReconfiguringType {
-		var err error
-		message, err = recordReconfigureTimeout(reqCtx.Ctx, cli, opsRes.OpsRequest, message)
-		if err != nil {
-			return err
-		}
-	}
-	return PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsAbortedPhase, opsv1alpha1.NewAbortedCondition(message))
-}
-
+// handleOpsIsRunningTimedOut handles if the opsRequest is timed out.
 func (opsMgr *OpsManager) checkAndHandleOpsTimeout(reqCtx intctrlutil.RequestCtx,
 	cli client.Client,
 	opsRes *OpsResource,
 	requeueAfter time.Duration) (time.Duration, error) {
-	remaining, err := opsTimeRemaining(opsRes.OpsRequest)
-	if err != nil {
-		return 0, abortTimedOutOps(reqCtx, cli, opsRes)
+	timeoutSeconds := opsRes.OpsRequest.Spec.TimeoutSeconds
+	if timeoutSeconds == nil || *timeoutSeconds == 0 {
+		return requeueAfter, nil
 	}
-	if remaining > 0 && (requeueAfter == 0 || remaining < requeueAfter) {
-		return remaining, nil
+	timeoutPoint := opsRes.OpsRequest.Status.StartTimestamp.Add(time.Duration(*timeoutSeconds) * time.Second)
+	if !time.Now().Before(timeoutPoint) {
+		message := "Aborted due to exceeding the specified timeout period (timeoutSeconds)"
+		if opsRes.OpsRequest.Spec.Type == opsv1alpha1.ReconfiguringType {
+			var err error
+			message, err = recordReconfigureTimeout(reqCtx.Ctx, cli, opsRes, message)
+			if err != nil {
+				return 0, err
+			}
+		}
+		return 0, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsAbortedPhase, opsv1alpha1.NewAbortedCondition(message))
 	}
-	return requeueAfter, nil
+	timeoutRequeueAfter := time.Until(timeoutPoint)
+	if requeueAfter != 0 {
+		if timeoutRequeueAfter < requeueAfter {
+			return timeoutRequeueAfter, nil
+		}
+		return requeueAfter, nil
+	}
+	return timeoutRequeueAfter, nil
 }
 
 func GetOpsManager() *OpsManager {

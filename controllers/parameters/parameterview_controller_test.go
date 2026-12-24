@@ -51,6 +51,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	"github.com/apecloud/kubeblocks/pkg/operations"
+	opsutil "github.com/apecloud/kubeblocks/pkg/operations/util"
 	"github.com/apecloud/kubeblocks/pkg/parameters"
 	parameterscore "github.com/apecloud/kubeblocks/pkg/parameters/core"
 	"github.com/apecloud/kubeblocks/pkg/parameters/openapi"
@@ -2360,7 +2361,15 @@ var _ = Describe("ParameterView Controller", func() {
 		DeferCleanup(func() { Expect(opsClient.Delete(ctx, request)).To(Succeed()) })
 		Expect(opsClient.Get(ctx, client.ObjectKeyFromObject(request), request)).To(Succeed())
 		handler := operations.GetOpsManager().OpsMap[opsv1alpha1.ReconfiguringType].OpsHandler
-		Expect(handler.Action(intctrlutil.RequestCtx{Ctx: ctx}, k8sClient, &operations.OpsResource{Cluster: cluster, OpsRequest: request})).To(Succeed())
+		resource := &operations.OpsResource{Cluster: cluster.DeepCopy(), OpsRequest: request}
+		opsutil.SetOpsRequestToCluster(resource.Cluster, []opsv1alpha1.OpsRecorder{{Name: request.Name}})
+		before := request.DeepCopy()
+		Expect(handler.SaveLastConfiguration(intctrlutil.RequestCtx{Ctx: ctx}, k8sClient, resource)).To(Succeed())
+		Expect(operations.PatchOpsStatusWithOpsDeepCopy(ctx, opsClient, resource, before, opsv1alpha1.OpsCreatingPhase)).To(Succeed())
+		Expect(handler.Action(intctrlutil.RequestCtx{Ctx: ctx}, k8sClient, resource)).To(Succeed())
+		Expect(operations.PatchOpsStatus(ctx, opsClient, resource, opsv1alpha1.OpsRunningPhase)).To(Succeed())
+		_, _, err = handler.ReconcileAction(intctrlutil.RequestCtx{Ctx: ctx}, k8sClient, resource)
+		Expect(err).NotTo(HaveOccurred())
 		const removed = `{"peer_hosts":["peer-default"],"mode":8}`
 		checkRendered(removed)
 		checkView(removed)

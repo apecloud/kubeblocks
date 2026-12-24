@@ -60,6 +60,12 @@ func IsSyncExec(action *appsv1.Action) bool {
 	return action != nil && action.Exec != nil && !action.NonBlocking
 }
 
+// IsSyncExecTarget reports whether a published target requires a template Exec result.
+func IsSyncExecTarget(tpl *appsv1.ComponentFileTemplate, target *appsv1.ClusterComponentConfig) bool {
+	return tpl != nil && IsSyncExec(tpl.Reconfigure) && target != nil && ptr.Deref(target.Reconfigure, false) &&
+		target.ReconfigureAction == nil && len(target.ReconfigureArgs) != 0
+}
+
 // FileParameters returns the reload arguments and reports static removals
 // skipped by the policy walker, including those that require only a restart.
 func (c Context) FileParameters() (parametersv1alpha1.ComponentParameters, bool) {
@@ -367,8 +373,7 @@ func ObserveTarget(ctx Context, target *appsv1.ClusterComponentConfig) Status {
 		replicas   = int32(ctx.getTargetReplicas())
 		configHash = target.ConfigHash
 	)
-	syncExec := IsSyncExec(ctx.ConfigTemplate.Reconfigure) && ptr.Deref(target.Reconfigure, false) &&
-		target.ReconfigureAction == nil && len(target.ReconfigureArgs) != 0
+	syncExec := IsSyncExecTarget(&ctx.ConfigTemplate, target)
 	// Apps preserves a mandatory template restart even for a reload-only request.
 	restart := ptr.Deref(ctx.ConfigTemplate.RestartOnFileChange, false) || ptr.Deref(target.Restart, false)
 	if syncExec && (ctx.ITS == nil || ctx.ITS.Status.ObservedGeneration != ctx.ITS.Generation ||

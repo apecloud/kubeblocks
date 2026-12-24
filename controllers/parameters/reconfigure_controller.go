@@ -31,6 +31,7 @@ import (
 
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
@@ -130,19 +131,28 @@ func (r *ReconfigureReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return intctrlutil.RequeueWithError(err, reqCtx.Log,
 			errors.Wrap(err, "failed to fetch related resources").Error())
 	}
+	var skipped *appsv1.ClusterComponentConfig
 	if isAppliedConfigs {
-		target := independentConfigurationTarget(rctx)
+		target := independentConfigurationTarget(rctx.ClusterObj, rctx.ComponentObj, config)
 		if target == nil {
 			return updateConfigPhase(r.Client, reqCtx, config, parametersv1alpha1.CFinishedPhase, configurationNoChangedMessage)
 		}
 		revision := config.Annotations[constant.ConfigurationRevision]
 		result := parseResult(config.Annotations[core.GenerateRevisionPhaseKey(revision)], revision)
 		if ptr.Equal(target.ConfigHash, computeTargetConfigHash(nil, config.Data)) && result.Revision == revision && result.Phase == parametersv1alpha1.CFinishedPhase {
-			return intctrlutil.Reconciled()
+			if result.ExecResult == reconfigure.StatusNone {
+				return intctrlutil.Reconciled()
+			}
+			skipped = target
 		}
 	}
 
 	configSpec, err := r.getConfigSpec(reqCtx, config)
+	// A file-only completion cannot confirm a synchronous action. Keep completed
+	// configurations stable when the owning ComponentParameter is gone.
+	if skipped != nil && (apierrors.IsNotFound(err) || (err == nil && !reconfigure.IsSyncExecTarget(configSpec, skipped))) {
+		return intctrlutil.Reconciled()
+	}
 	if err != nil {
 		return intctrlutil.RequeueWithError(err, reqCtx.Log,
 			errors.Wrap(err, "failed to fetch related resources").Error())
@@ -282,27 +292,26 @@ func (r *ReconfigureReconciler) sync(rctx *reconcileContext, configSpec *appsv1.
 	return r.performUpgrade(rctx, tasks)
 }
 
-func independentConfigurationTarget(rctx *reconcileContext) *appsv1.ClusterComponentConfig {
-	if rctx.ComponentObj == nil {
+func independentConfigurationTarget(cluster *appsv1.Cluster, comp *appsv1.Component, cm *corev1.ConfigMap) *appsv1.ClusterComponentConfig {
+	if comp == nil {
 		return nil
 	}
 	var configs []appsv1.ClusterComponentConfig
-	if rctx.ComponentObj.Labels[constant.KBAppShardingNameLabelKey] == "" {
-		component := rctx.ClusterObj.Spec.GetComponentByName(rctx.ComponentName)
+	if comp.Labels[constant.KBAppShardingNameLabelKey] == "" {
+		component := cluster.Spec.GetComponentByName(cm.Labels[constant.KBAppComponentLabelKey])
 		if component == nil {
 			return nil
 		}
 		configs = component.Configs
 	} else {
-		configs = rctx.ComponentObj.Spec.Configs
+		configs = comp.Spec.Configs
 	}
-	cm := rctx.configMap
 	for i := range configs {
 		config := &configs[i]
 		if ptr.Deref(config.Name, "") == cm.Labels[constant.CMConfigurationSpecProviderLabelKey] && config.ConfigHash != nil &&
 			(config.ConfigMap == nil || config.ConfigMap.Name == cm.Name) {
 			if config.ConfigMap == nil {
-				for _, actual := range rctx.ComponentObj.Spec.Configs {
+				for _, actual := range comp.Spec.Configs {
 					if ptr.Equal(actual.Name, config.Name) && actual.ConfigMap != nil && actual.ConfigMap.Name != cm.Name {
 						return nil
 					}
@@ -315,7 +324,7 @@ func independentConfigurationTarget(rctx *reconcileContext) *appsv1.ClusterCompo
 }
 
 func (r *ReconfigureReconciler) reconcileUnchangedConfig(rctx *reconcileContext, configSpec *appsv1.ComponentFileTemplate, applied bool) (ctrl.Result, error) {
-	config := independentConfigurationTarget(rctx)
+	config := independentConfigurationTarget(rctx.ClusterObj, rctx.ComponentObj, rctx.configMap)
 	if config == nil {
 		if applied {
 			return updateConfigPhase(r.Client, rctx.RequestCtx, rctx.configMap, parametersv1alpha1.CFinishedPhase, configurationNoChangedMessage)
@@ -324,6 +333,10 @@ func (r *ReconfigureReconciler) reconcileUnchangedConfig(rctx *reconcileContext,
 	}
 	task := r.buildTargetTask(reconfigure.NonePolicy, configSpec, rctx)
 	if ptr.Equal(config.ConfigHash, task.Ctx.ConfigHash) {
+		if reconfigure.IsSyncExecTarget(configSpec, config) {
+			// The target already carries the desired arguments. Only observe it.
+			return r.status(rctx, string(task.Policy), reconfigure.ObserveTarget(task.Ctx, config), nil)
+		}
 		desired := false
 		for _, cfg := range rctx.its.Spec.Configs {
 			if cfg.Name == configSpec.Name && ptr.Equal(cfg.ConfigHash, task.Ctx.ConfigHash) {
@@ -588,8 +601,8 @@ func (r *ReconfigureReconciler) templateReload(rctx *reconcileContext, tasks []r
 // An unfinished target can have applied any subset of its arguments. Resolve
 // those keys against each rendered file, even files absent from the new diff.
 func includeCurrentReload(rctx *reconcileContext, ctx reconfigure.Context, files map[string]parametersv1alpha1.ComponentParameters) (bool, error) {
-	target := independentConfigurationTarget(rctx)
-	if target == nil || !ptr.Deref(target.Reconfigure, false) || target.ReconfigureAction != nil || len(target.ReconfigureArgs) == 0 {
+	target := independentConfigurationTarget(rctx.ClusterObj, rctx.ComponentObj, rctx.configMap)
+	if !reconfigure.IsSyncExecTarget(&ctx.ConfigTemplate, target) {
 		return false, nil
 	}
 	last, err := getLastVersionConfig(rctx.configMap)

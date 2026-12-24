@@ -557,6 +557,10 @@ func (r *OpsRequestReconciler) annotateRelatedOps(reqCtx intctrlutil.RequestCtx,
 			}
 			return err
 		}
+		// Old registrations can point both ways after a dependency change.
+		if relatedOps.IsComplete() {
+			continue
+		}
 		if relatedOps.Annotations[constant.ReconcileAnnotationKey] == opsRequest.ResourceVersion {
 			continue
 		}

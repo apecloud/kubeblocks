@@ -1492,6 +1492,63 @@ func TestOpsRequestWaitsOnlyForUnfinishedPrerequisites(t *testing.T) {
 	g.Expect(stop.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
 }
 
+func TestOpsRequestNotificationsStopAfterDependencyChange(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	cluster, stop := ownerTestObjects()
+	stop.Status.Phase = opsv1alpha1.OpsPendingPhase
+	backup := stop.DeepCopy()
+	backup.Name, backup.UID = "backup", "backup"
+	backup.Spec.Type = opsv1alpha1.BackupType
+	backup.Labels[constant.OpsRequestTypeLabelKey] = string(backup.Spec.Type)
+	backup.Spec.Backup = &opsv1alpha1.Backup{BackupPolicyName: "policy", BackupMethod: "snapshot"}
+	running := backup.DeepCopy()
+	running.Name, running.UID = "running", "running"
+	running.Status.Phase = opsv1alpha1.OpsRunningPhase
+	const dependsOn = constant.OpsDependentOnSuccessfulOpsAnnoKey
+	backup.Annotations = map[string]string{dependsOn: running.Name}
+	stop.Annotations = map[string]string{dependsOn: running.Name + "," + backup.Name}
+	r := ownerTestReconciler(t, cluster, stop, backup, running)
+	refresh := func(op *opsv1alpha1.OpsRequest) {
+		t.Helper()
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(op), op)).To(Succeed())
+	}
+	step := func(op *opsv1alpha1.OpsRequest, phase opsv1alpha1.OpsPhase) {
+		t.Helper()
+		reconcileOwnerTest(t, r, op)
+		refresh(op)
+		g.Expect(op.Status.Phase).To(Equal(phase), op.Name)
+	}
+	step(backup, opsv1alpha1.OpsPendingPhase)
+	step(stop, opsv1alpha1.OpsPendingPhase)
+	refresh(backup)
+	g.Expect(backup.Annotations[constant.RelatedOpsAnnotationKey]).To(Equal(stop.Name))
+
+	// Reverse the dependency while both requests are waiting. Backup still remembers Stop.
+	stop.Annotations[dependsOn] = running.Name
+	g.Expect(r.Update(ctx, stop)).To(Succeed())
+	step(stop, opsv1alpha1.OpsPendingPhase)
+	backup.Annotations[dependsOn] = stop.Name
+	g.Expect(r.Update(ctx, backup)).To(Succeed())
+	step(backup, opsv1alpha1.OpsPendingPhase)
+	refresh(stop)
+	stop.Spec.Cancel = true
+	g.Expect(r.Update(ctx, stop)).To(Succeed())
+	step(stop, opsv1alpha1.OpsCancelledPhase)
+	step(stop, opsv1alpha1.OpsCancelledPhase)
+	refresh(backup)
+	g.Expect(backup.Annotations[constant.ReconcileAnnotationKey]).To(Equal(stop.ResourceVersion))
+	step(backup, opsv1alpha1.OpsCancelledPhase)
+
+	// Replaying either completion must not trigger another round of notifications.
+	stopVersion, backupVersion := stop.ResourceVersion, backup.ResourceVersion
+	step(backup, opsv1alpha1.OpsCancelledPhase)
+	step(stop, opsv1alpha1.OpsCancelledPhase)
+	refresh(backup)
+	g.Expect(stop.ResourceVersion).To(Equal(stopVersion))
+	g.Expect(backup.ResourceVersion).To(Equal(backupVersion))
+}
+
 func TestOpsRequestTimeoutBeforeActionRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := NewWithT(t)

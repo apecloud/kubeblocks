@@ -935,10 +935,108 @@ func TestScalingStartRespectsPendingCancellation(t *testing.T) {
 	g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
 }
 
+func TestStopTimeoutBeforeActionRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		ops := testops.NewOpsRequestObj("stop", "default", "demo", opsv1alpha1.StopType)
+		ops.Spec.TimeoutSeconds = pointer.Int32(10)
+		r, base, cluster := pendingOpsReconciler(t, ops, record.NewFakeRecorder(20))
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+		_, err := r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(base.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+
+		writeErr := errors.New("cluster write unavailable")
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
+			Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+				return writeErr
+			},
+		})
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(err).To(MatchError(writeErr))
+		time.Sleep(10 * time.Second)
+		r.Client = base
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(base.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+		g.Expect(ops.Status.CompletionTimestamp.IsZero()).To(BeFalse())
+		g.Expect(meta.IsStatusConditionTrue(ops.Status.Conditions, opsv1alpha1.ConditionTypeAborted)).To(BeTrue())
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(BeNil())
+		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+	})
+}
+
+func TestStopTimeoutRejectsStaleCreatingAndRetriesDequeue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		ops := testops.NewOpsRequestObj("stop", "default", "demo", opsv1alpha1.StopType)
+		ops.Spec.TimeoutSeconds = pointer.Int32(10)
+		r, base, cluster := pendingOpsReconciler(t, ops, record.NewFakeRecorder(20))
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+		_, err := r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+		creating := &opsv1alpha1.OpsRequest{}
+		g.Expect(base.Get(ctx, req.NamespacedName, creating)).To(Succeed())
+		g.Expect(creating.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(base.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+
+		// The controller must not flush a stale timeout when handling the conflict.
+		time.Sleep(10 * time.Second)
+		recorder := record.NewFakeRecorder(10)
+		r.Recorder = recorder
+		r.Client = withCachedOpsRequest(base, creating)
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "stale timeout returned %v", err)
+		current := &opsv1alpha1.OpsRequest{}
+		g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
+		g.Expect(current.Status).To(Equal(ops.Status))
+		g.Expect(recorder.Events).NotTo(Receive())
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+
+		// Retry queue cleanup from the committed Aborted status.
+		dequeueErr := errors.New("cluster update unavailable")
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
+			Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+				return dequeueErr
+			},
+		})
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(err).To(MatchError(dequeueErr))
+		g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
+		g.Expect(current.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+		r.Client = base
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+	})
+}
+
 func TestVolumeExpansionRejectsStaleProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { checkVolumeExpansionTimeout(t, false) })
+}
+
+func TestVolumeExpansionTimeoutBeforeCompletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { checkVolumeExpansionTimeout(t, true) })
+}
+
+func checkVolumeExpansionTimeout(t *testing.T, expired bool) {
+	t.Helper()
 	g := NewWithT(t)
 	ctx := t.Context()
 	ops := testops.NewOpsRequestObj("expand", "default", "demo", opsv1alpha1.VolumeExpansionType)
+	ops.Spec.TimeoutSeconds = pointer.Int32(10)
 	size := resource.MustParse("5Gi")
 	ops.Spec.VolumeExpansionList = []opsv1alpha1.VolumeExpansion{{
 		ComponentOps:         opsv1alpha1.ComponentOps{ComponentName: "db"},
@@ -961,15 +1059,27 @@ func TestVolumeExpansionRejectsStaleProgress(t *testing.T) {
 	g.Expect(base.Create(ctx, pvc)).To(Succeed())
 	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
 	running := ops.DeepCopy()
+	if expired {
+		time.Sleep(10 * time.Second)
+	}
 	_, err := r.Reconcile(ctx, req)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(base.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+	if expired {
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+		g.Expect(ops.Status.Progress).To(Equal(running.Status.Progress))
+		return
+	}
 	g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsSucceedPhase))
 	g.Expect(ops.Status.Progress).To(Equal("1/1"))
 
 	// A later expansion changes the PVC before the OpsRequest cache catches up.
 	pvc.Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse("8Gi")
 	g.Expect(base.Update(ctx, pvc)).To(Succeed())
+	checkStaleProgress(t, r, base, running, ops)
+
+	// The deadline can fire before the OpsRequest cache sees Succeed.
+	time.Sleep(10 * time.Second)
 	checkStaleProgress(t, r, base, running, ops)
 }
 

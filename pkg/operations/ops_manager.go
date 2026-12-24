@@ -61,7 +61,7 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 		return &ctrl.Result{}, PatchOpsHandlerNotSupported(reqCtx.Ctx, cli, opsRes)
 	}
 	if _, expired := opsTimeout(opsRequest); opsRequest.Status.Phase == opsv1alpha1.OpsCreatingPhase && expired {
-		return &ctrl.Result{}, abortTimedOutOps(reqCtx, cli, opsRes)
+		return &ctrl.Result{}, abortExpiredOpsBeforeDispatch(reqCtx, cli, opsRes)
 	}
 	if err = opsMgr.initRuntime(reqCtx, cli, opsRes); err != nil {
 		return nil, err
@@ -167,7 +167,7 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 	}
 	// ReconcileAction can dispatch new work. Keep cancellation's existing result ordering.
 	if _, expired := opsTimeout(opsRequest); opsRequest.Status.Phase == opsv1alpha1.OpsRunningPhase && expired {
-		return 0, abortTimedOutOps(reqCtx, cli, opsRes)
+		return 0, abortExpiredOpsBeforeDispatch(reqCtx, cli, opsRes)
 	}
 	if err = opsMgr.initRuntime(reqCtx, cli, opsRes); err != nil {
 		return 0, err
@@ -277,9 +277,29 @@ func opsTimeout(ops *opsv1alpha1.OpsRequest) (remaining time.Duration, expired b
 	return remaining, remaining <= 0
 }
 
-func abortTimedOutOps(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
-	return PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsAbortedPhase,
-		opsv1alpha1.NewAbortedCondition("Aborted due to exceeding the specified timeout period (timeoutSeconds)"))
+const opsTimeoutMessage = "Aborted due to exceeding the specified timeout period (timeoutSeconds)"
+
+func abortExpiredOpsBeforeDispatch(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
+	// Keep the candidate private so the controller cannot flush a rejected timeout on error.
+	original := opsRes.OpsRequest
+	candidate := *opsRes
+	candidate.OpsRequest = original.DeepCopy()
+	condition := opsv1alpha1.NewAbortedCondition(opsTimeoutMessage)
+	candidate.OpsRequest.SetStatusCondition(*condition)
+	candidate.OpsRequest.Status.Phase = opsv1alpha1.OpsAbortedPhase
+	candidate.OpsRequest.Status.CompletionTimestamp = metav1.Now()
+
+	// A delayed wake-up may still see a request that has already completed.
+	patch := client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})
+	if err := cli.Status().Patch(reqCtx.Ctx, candidate.OpsRequest, patch); err != nil {
+		return err
+	}
+	recordOpsEvents(&candidate, []*metav1.Condition{condition})
+	if err := DequeueOpsRequestInClusterAnnotation(reqCtx.Ctx, cli, &candidate); err != nil {
+		return err
+	}
+	*original = *candidate.OpsRequest
+	return nil
 }
 
 func (opsMgr *OpsManager) checkAndHandleOpsTimeout(reqCtx intctrlutil.RequestCtx,
@@ -288,7 +308,8 @@ func (opsMgr *OpsManager) checkAndHandleOpsTimeout(reqCtx intctrlutil.RequestCtx
 	requeueAfter time.Duration) (time.Duration, error) {
 	remaining, expired := opsTimeout(opsRes.OpsRequest)
 	if expired {
-		return 0, abortTimedOutOps(reqCtx, cli, opsRes)
+		return 0, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsAbortedPhase,
+			opsv1alpha1.NewAbortedCondition(opsTimeoutMessage))
 	}
 	if remaining > 0 && (requeueAfter == 0 || remaining < requeueAfter) {
 		return remaining, nil

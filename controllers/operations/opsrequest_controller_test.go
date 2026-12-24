@@ -1405,6 +1405,58 @@ func TestOpsRequestTimeoutBeforeActionRetry(t *testing.T) {
 	})
 }
 
+func TestOpsRequestTimeoutRejectsStaleCreatingAndRetriesDequeue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		cluster, ops := ownerTestObjects()
+		ops.Status.Phase = opsv1alpha1.OpsPendingPhase
+		ops.Spec.TimeoutSeconds = ptr.To(int32(10))
+		r := ownerTestReconciler(t, cluster, ops)
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+		reconcileOwnerTest(t, r, ops)
+		creating := &opsv1alpha1.OpsRequest{}
+		g.Expect(r.Get(ctx, req.NamespacedName, creating)).To(Succeed())
+		g.Expect(creating.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+
+		// A stale Creating timeout must not leak through the controller's error flush.
+		time.Sleep(10 * time.Second)
+		base := r.Client.(client.WithWatch)
+		recorder := record.NewFakeRecorder(10)
+		r.Recorder = recorder
+		r.Client = withCachedOpsRequest(base, creating)
+		_, err := r.Reconcile(ctx, req)
+		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "stale timeout returned %v", err)
+		current := &opsv1alpha1.OpsRequest{}
+		g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
+		g.Expect(current.Status).To(Equal(ops.Status))
+		g.Expect(recorder.Events).NotTo(Receive())
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+
+		// The current request can expire even if releasing the queue needs a retry.
+		dequeueErr := errors.New("cluster update unavailable")
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
+			Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+				return dequeueErr
+			},
+		})
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(err).To(MatchError(dequeueErr))
+		g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
+		g.Expect(current.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+		r.Client = base
+		reconcileOwnerTest(t, r, current)
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+	})
+}
+
 func TestOpsRequestRunningDeletionStillWaitsForCompletion(t *testing.T) {
 	cluster, ops := ownerTestObjects()
 	cluster.Spec.ComponentSpecs[0].Stop = ptr.To(true)
@@ -1597,11 +1649,16 @@ func TestHorizontalScalingPreparesConfigurationBeforeCreating(t *testing.T) {
 }
 
 func TestVolumeExpansionControllerWakesAndRetriesCurrentProgress(t *testing.T) {
+	synctest.Test(t, testVolumeExpansionControllerWakesAndRetriesCurrentProgress)
+}
+
+func testVolumeExpansionControllerWakesAndRetriesCurrentProgress(t *testing.T) {
 	ctx := context.Background()
 	cluster, ops := ownerTestObjects()
 	cluster.Spec.ComponentSpecs[0].VolumeClaimTemplates = []appsv1.PersistentVolumeClaimTemplate{{Name: "data", Spec: corev1.PersistentVolumeClaimSpec{Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("5Gi")}}}}}
 	cluster.Status.Components["db"] = appsv1.ClusterComponentStatus{ObservedGeneration: cluster.Generation, UpToDate: true, Phase: appsv1.FailedComponentPhase}
 	ops.Spec.Type = opsv1alpha1.VolumeExpansionType
+	ops.Spec.TimeoutSeconds = ptr.To(int32(60))
 	ops.Labels[constant.OpsRequestTypeLabelKey] = string(ops.Spec.Type)
 	ops.Spec.VolumeExpansionList = []opsv1alpha1.VolumeExpansion{{ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "db"}, VolumeClaimTemplates: []opsv1alpha1.OpsRequestVolumeClaimTemplate{{Name: "data", Storage: resource.MustParse("5Gi")}}}}
 	ops.Status.Phase = opsv1alpha1.OpsRunningPhase
@@ -1652,6 +1709,7 @@ func TestVolumeExpansionControllerWakesAndRetriesCurrentProgress(t *testing.T) {
 	if ops.Status.Phase != opsv1alpha1.OpsRunningPhase || ops.Status.Progress != "0/1" {
 		t.Fatalf("premature result: %#v", ops.Status)
 	}
+	waiting := ops.DeepCopy()
 	its.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse("5Gi")
 	if err := r.Update(ctx, its); err != nil {
 		t.Fatal(err)
@@ -1691,6 +1749,16 @@ func TestVolumeExpansionControllerWakesAndRetriesCurrentProgress(t *testing.T) {
 	g.Expect(base.Get(ctx, wantRequest[0].NamespacedName, current)).To(Succeed())
 	g.Expect(current.Status).To(Equal(ops.Status))
 	g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "stale progress returned %v", err)
+
+	// The original deadline can fire before the cache sees the successful expansion.
+	its.Status.InstanceStatus[0].UpToDate = true
+	g.Expect(base.Status().Update(ctx, its)).To(Succeed())
+	time.Sleep(result.RequeueAfter)
+	r.Client = withCachedOpsRequest(base, waiting)
+	_, err = r.Reconcile(ctx, wantRequest[0])
+	g.Expect(base.Get(ctx, wantRequest[0].NamespacedName, current)).To(Succeed())
+	g.Expect(current.Status).To(Equal(ops.Status))
+	g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "stale timeout returned %v", err)
 	r.Client = base
 	reconcileOwnerTest(t, r, ops)
 	g.Expect(base.Get(ctx, wantRequest[0].NamespacedName, current)).To(Succeed())

@@ -24,10 +24,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	opsv1alpha1 "github.com/apecloud/kubeblocks/apis/operations/v1alpha1"
@@ -38,56 +35,18 @@ import (
 
 const opsRequestQueueLimitSize = 20
 
-// DequeueOpsRequestInClusterAnnotation when OpsRequest.status.phase is Succeeded or Failed
-// we should remove the OpsRequest Annotation of cluster, then unlock cluster
+// DequeueOpsRequestInClusterAnnotation removes only the current request.
+// Waiting requests evaluate their own explicit dependencies before starting.
 func DequeueOpsRequestInClusterAnnotation(ctx context.Context, cli client.Client, opsRes *OpsResource) error {
-	var (
-		opsRequestSlice []opsv1alpha1.OpsRecorder
-		err             error
-	)
-	if opsRequestSlice, err = opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster); err != nil {
+	queue, err := opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)
+	if err != nil {
 		return err
 	}
-	index, _ := GetOpsRecorderFromSlice(opsRequestSlice, opsRes.OpsRequest.Name)
+	index, _ := GetOpsRecorderFromSlice(queue, opsRes.OpsRequest.Name)
 	if index == -1 {
 		return nil
 	}
-	if opsRes.OpsRequest.Status.Phase == opsv1alpha1.OpsFailedPhase && index == 0 {
-		var newOpsRequestSlice []opsv1alpha1.OpsRecorder
-		// 1. update all pending opsRequest phase to Cancelled if the head opsRequest is Failed.
-		for i := 1; i < len(opsRequestSlice); i++ {
-			if !opsRequestSlice[i].InQueue {
-				// ignore the running opsRequests.
-				newOpsRequestSlice = append(newOpsRequestSlice, opsRequestSlice[i])
-				continue
-			}
-			ops := &opsv1alpha1.OpsRequest{}
-			if err = cli.Get(ctx, client.ObjectKey{Name: opsRequestSlice[i].Name, Namespace: opsRes.OpsRequest.Namespace}, ops); err != nil {
-				if apierrors.IsNotFound(err) {
-					continue
-				}
-				return err
-			}
-			patch := client.MergeFrom(ops.DeepCopy())
-			ops.Status.Phase = opsv1alpha1.OpsCancelledPhase
-			ops.Status.CompletionTimestamp = metav1.Time{Time: time.Now()}
-			ops.SetStatusCondition(metav1.Condition{
-				Type:    opsv1alpha1.ConditionTypeCancelled,
-				Reason:  opsv1alpha1.ReasonOpsCancelByController,
-				Status:  metav1.ConditionTrue,
-				Message: fmt.Sprintf(`Cancelled by controller due to the failure of previous OpsRequest "%s"`, opsRes.OpsRequest.Name),
-			})
-			if err = cli.Status().Patch(ctx, ops, patch); err != nil && apierrors.IsNotFound(err) {
-				return err
-			}
-		}
-		// 2. cleanup opsRequest queue
-		opsRequestSlice = newOpsRequestSlice
-	} else {
-		// delete the opsRequest in Cluster.annotations
-		opsRequestSlice = slices.Delete(opsRequestSlice, index, index+1)
-	}
-	return opsutil.UpdateClusterOpsAnnotations(ctx, cli, opsRes.Cluster, opsRequestSlice)
+	return opsutil.UpdateClusterOpsAnnotations(ctx, cli, opsRes.Cluster, slices.Delete(queue, index, index+1))
 }
 
 // enqueueOpsRequestToClusterAnnotation adds the OpsRequest Annotation to Cluster.metadata.Annotations to acquire the lock.

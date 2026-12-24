@@ -1054,8 +1054,6 @@ var _ = Describe("OpsRequest Controller", func() {
 				g.Expect(opsSlice[0].InQueue).Should(BeFalse())
 				g.Expect(opsSlice[1].InQueue).Should(BeTrue())
 			})).Should(Succeed())
-
-			// TODO: test head opsRequest phase is Failed by mocking pod is Failed
 		})
 
 		XIt("test opsRequest force flag", func() {
@@ -1365,6 +1363,65 @@ func TestOpsRequestSameOwnerStillExecutesStop(t *testing.T) {
 	if !ptr.Deref(actual.Spec.ComponentSpecs[0].Stop, false) {
 		t.Fatal("Stop did not update its original Cluster")
 	}
+}
+
+func TestFailedQueueHeadOnlyCancelsExplicitDependents(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	cluster, independent := ownerTestObjects()
+	cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{
+		Name: "aux", ComponentDef: "database", Replicas: 1,
+	})
+	independent.Status.Phase = opsv1alpha1.OpsPendingPhase
+	head := independent.DeepCopy()
+	head.Name, head.UID = "restart-aux", "restart"
+	head.Spec.Type = opsv1alpha1.RestartType
+	head.Labels[constant.OpsRequestTypeLabelKey] = string(head.Spec.Type)
+	head.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "aux"}}
+	dependent := independent.DeepCopy()
+	dependent.Name, dependent.UID = "stop-after-restart", "dependent"
+	dependent.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: head.Name}
+	last := independent.DeepCopy()
+	last.Name, last.UID = "stop-after-stop", "last"
+	last.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: dependent.Name}
+	r := ownerTestReconciler(t, cluster, head, dependent, last, independent)
+	step := func(op *opsv1alpha1.OpsRequest, phase opsv1alpha1.OpsPhase) {
+		t.Helper()
+		reconcileOwnerTest(t, r, op)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(op), op)).To(Succeed())
+		g.Expect(op.Status.Phase).To(Equal(phase), op.Name)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+	}
+	step(head, opsv1alpha1.OpsCreatingPhase)
+	for _, op := range []*opsv1alpha1.OpsRequest{dependent, last, independent} {
+		step(op, opsv1alpha1.OpsPendingPhase)
+	}
+
+	// Restart fails validation on its Creating retry after the target disappears.
+	cluster.Spec.ComponentSpecs = cluster.Spec.ComponentSpecs[:1]
+	g.Expect(r.Update(ctx, cluster)).To(Succeed())
+	step(head, opsv1alpha1.OpsFailedPhase)
+	for _, op := range []*opsv1alpha1.OpsRequest{independent, dependent, last} {
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(op), op)).To(Succeed())
+		g.Expect(op.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase), op.Name)
+	}
+
+	// The first Cluster update wakes the next waiter to acquire the queue lock.
+	// Its own queue update wakes it again to check dependencies.
+	advance := func(op *opsv1alpha1.OpsRequest, phase opsv1alpha1.OpsPhase) {
+		t.Helper()
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(op)}
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+		step(op, opsv1alpha1.OpsPendingPhase)
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+		step(op, phase)
+	}
+	advance(dependent, opsv1alpha1.OpsCancelledPhase)
+	advance(last, opsv1alpha1.OpsCancelledPhase)
+	g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(BeNil())
+	advance(independent, opsv1alpha1.OpsCreatingPhase)
+	step(independent, opsv1alpha1.OpsRunningPhase)
+	g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(HaveValue(BeTrue()))
 }
 
 func TestOpsRequestTimeoutBeforeActionRetry(t *testing.T) {

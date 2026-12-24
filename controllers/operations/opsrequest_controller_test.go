@@ -1352,6 +1352,11 @@ func TestOpsRequestDeletionWithoutCluster(t *testing.T) {
 	if err := r.Get(ctx, client.ObjectKeyFromObject(ops), &opsv1alpha1.OpsRequest{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("request without its Cluster was not finalized: %v", err)
 	}
+	// A queued retry after deletion should stop.
+	result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)})
+	if err != nil || !result.IsZero() {
+		t.Fatalf("deleted request requeued: result=%v err=%v", result, err)
+	}
 }
 
 func TestOpsRequestSameOwnerStillExecutesStop(t *testing.T) {
@@ -1366,6 +1371,64 @@ func TestOpsRequestSameOwnerStillExecutesStop(t *testing.T) {
 	if !ptr.Deref(actual.Spec.ComponentSpecs[0].Stop, false) {
 		t.Fatal("Stop did not update its original Cluster")
 	}
+}
+
+func TestOpsRequestRetriesMissingDependency(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		cluster, ops := ownerTestObjects()
+		// OpsManager reads this ConfigMap before dispatch and again on completion.
+		ops.Annotations = map[string]string{constant.DisableHAAnnotationKey: "ha"}
+		ops.Spec.TimeoutSeconds = ptr.To(int32(10))
+		ops.Status.Phase = opsv1alpha1.OpsPendingPhase
+		r := ownerTestReconciler(t, cluster, ops)
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+		expectRetry := func(phase opsv1alpha1.OpsPhase) {
+			t.Helper()
+			result, err := r.Reconcile(ctx, req)
+			if !apierrors.IsNotFound(err) {
+				t.Errorf("%s lost dependency error: result=%v err=%v", phase, result, err)
+			}
+			g.Expect(r.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(phase))
+		}
+
+		reconcileOwnerTest(t, r, ops)
+		expectRetry(opsv1alpha1.OpsCreatingPhase)
+		config := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+			Name: "ha", Namespace: ops.Namespace, Annotations: map[string]string{"enable": "true"},
+		}}
+		g.Expect(r.Create(ctx, config)).To(Succeed())
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(HaveValue(BeTrue()))
+
+		// Stop has completed, but its dependency disappeared before the final reconcile.
+		cluster.Status.Phase = appsv1.StoppedClusterPhase
+		cluster.Status.Components["db"] = appsv1.ClusterComponentStatus{
+			Phase: appsv1.StoppedComponentPhase, ObservedGeneration: cluster.Generation, UpToDate: true,
+		}
+		g.Expect(r.Status().Update(ctx, cluster)).To(Succeed())
+		its := &workloads.InstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "demo-db", Namespace: cluster.Namespace}}
+		its.Spec.Stop = ptr.To(true)
+		its.Spec.Replicas = ptr.To(int32(1))
+		its.Status.InstanceStatus = []workloads.InstanceStatus{{
+			PodName: "demo-db-0", DesiredState: workloads.InstanceDesiredStateOffline, CurrentState: workloads.InstanceCurrentStateAbsent,
+		}}
+		g.Expect(r.Create(ctx, its)).To(Succeed())
+		g.Expect(r.Delete(ctx, config)).To(Succeed())
+		expectRetry(opsv1alpha1.OpsRunningPhase)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+
+		time.Sleep(10 * time.Second)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+	})
 }
 
 func TestOpsRequestTimeoutBeforeActionRetry(t *testing.T) {

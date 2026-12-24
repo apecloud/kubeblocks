@@ -247,6 +247,59 @@ var _ = Describe("probe", func() {
 				[]fileChangeWatch{{path: dir, dir: true}})).Should(BeFalse())
 		})
 
+		It("limits the reports of a continuously failing probe", func() {
+			reports := func(period, threshold int32, rounds int) []int {
+				runner := &probeRunner{latestEvent: make(chan proto.ProbeEvent, 1)}
+				probe := &proto.Probe{Action: "roleProbe", PeriodSeconds: period, FailureThreshold: threshold}
+				reported := make([]int, 0)
+				for i := 1; i <= rounds; i++ {
+					runner.failedCount++
+					runner.report(probe, nil, errors.New("connection refused"), false)
+					if len(runner.latestEvent) > 0 {
+						<-runner.latestEvent
+						reported = append(reported, i)
+					}
+				}
+				return reported
+			}
+			Expect(reports(1, 0, 40)).Should(Equal([]int{1, 16, 31}))
+			Expect(reports(1, 3, 40)).Should(Equal([]int{3, 18, 33}))
+			Expect(reports(2, 1, 20)).Should(Equal([]int{1, 8, 15}))
+			Expect(reports(60, 1, 3)).Should(Equal([]int{1, 2, 3}))
+		})
+
+		It("reports the recovery of a continuously failing probe immediately", func() {
+			ready := filepath.Join(GinkgoT().TempDir(), "ready")
+			svc, err := newActionService(logr.New(nil), []proto.Action{{
+				Name: probeName,
+				Exec: &proto.ExecAction{
+					Commands: []string{"/bin/bash", "-c", fmt.Sprintf("test -f %s && echo -n leader", ready)},
+				},
+			}})
+			Expect(err).Should(BeNil())
+			service, err := newProbeService(logr.New(nil), svc, probes)
+			Expect(err).Should(BeNil())
+
+			codes := make(chan int32, 128)
+			service.sendEventWithMessage = func(_ *logr.Logger, _ string, message string, _ bool) error {
+				event := proto.ProbeEvent{}
+				if err := json.Unmarshal([]byte(message), &event); err != nil {
+					return err
+				}
+				codes <- event.Code
+				return nil
+			}
+			startService(service)
+
+			By("the first failure is reported once")
+			Eventually(codes).Should(Receive(Equal(int32(-1))))
+			Consistently(codes, 3*time.Second).ShouldNot(Receive())
+
+			By("the recovery is reported by the next run")
+			Expect(os.WriteFile(ready, nil, 0o600)).Should(Succeed())
+			Eventually(codes, 3*time.Second).Should(Receive(Equal(int32(0))))
+		})
+
 		It("send event - API server error", func() {
 			By("create probe service")
 			service, err := newProbeService(logr.New(nil), actionSvc, probes)

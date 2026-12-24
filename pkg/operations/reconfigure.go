@@ -107,25 +107,14 @@ func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Cli
 	if err != nil {
 		return err
 	}
-	ready, err := prepareSubmissions(ops, names, targets)
-	if err != nil {
+	if err := checkSubmissionPreconditions(ops, names, targets); err != nil {
 		return err
 	}
+	ready := prepareSubmissions(ops, names, targets)
 	for _, name := range ready {
-		target := targets[name]
-		cp := target.parameter
-		if cp.Status.Phase == parametersv1alpha1.CMergeFailedPhase && !target.canReset(cp.Status.Validation) {
-			message := fmt.Sprintf("cannot submit parameters for component %s while parameter configuration is in %s", name, cp.Status.Phase)
-			if cp.Status.Message != "" {
-				message += ": " + cp.Status.Message
-			}
-			setParameterResult(&ops.Status, name, parameterConflict, message)
-			continue
-		}
-		if err := patchReconfigureDesired(reqCtx.Ctx, cli, cp, target.applyTo(cp.Spec.Desired)); err != nil {
+		if err := targets[name].submit(reqCtx.Ctx, cli, ops, name); err != nil {
 			return err
 		}
-		setParameterResult(&ops.Status, name, parametersSubmitted, "")
 	}
 	return nil
 }
@@ -246,11 +235,38 @@ func (r *reconfigureAction) loadTargets(ctx context.Context, cli client.Reader, 
 	return names, targets, loadParameters(ctx, cli, resource.Cluster, names, targets)
 }
 
+// checkSubmissionPreconditions waits only for targets that still need a write.
+// The controller discards in-memory results when Action returns NeedWaiting.
+func checkSubmissionPreconditions(ops *opsv1alpha1.OpsRequest, names []string, targets map[string]reconfigureTarget) error {
+	waiting := false
+	for _, name := range names {
+		target := targets[name]
+		cp := target.parameter
+		if cp == nil {
+			// A missing target stops the batch even if another target is still waiting.
+			return nil
+		}
+		if waiting || cp.Generation == cp.Status.ObservedGeneration || submissionRecorded(ops, name) {
+			continue
+		}
+		previous := ops.Status.LastConfiguration.Components[name].Parameters
+		waiting = reflect.DeepEqual(target.values(cp.Spec.Desired), previous)
+	}
+	if waiting {
+		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting, "waiting for ComponentParameter to observe the current settings")
+	}
+	return nil
+}
+
+func submissionRecorded(ops *opsv1alpha1.OpsRequest, name string) bool {
+	reason := ops.Status.Components[name].Reason
+	return reason == parametersSubmitted || reason == parameterConflict
+}
+
 // prepareSubmissions recovers completed writes and identifies the targets still needing a write.
-func prepareSubmissions(ops *opsv1alpha1.OpsRequest, names []string, targets map[string]reconfigureTarget) ([]string, error) {
+func prepareSubmissions(ops *opsv1alpha1.OpsRequest, names []string, targets map[string]reconfigureTarget) []string {
 	var ready []string
 	var missing string
-	waiting := false
 	for _, name := range names {
 		target, found := targets[name]
 		cp := target.parameter
@@ -263,16 +279,13 @@ func prepareSubmissions(ops *opsv1alpha1.OpsRequest, names []string, targets map
 			setParameterResult(&ops.Status, name, parameterConflict, message)
 			continue
 		}
-		if reason := ops.Status.Components[name].Reason; reason == parametersSubmitted || reason == parameterConflict {
+		if submissionRecorded(ops, name) {
 			continue
 		}
 		current := target.values(cp.Spec.Desired)
 		previous := ops.Status.LastConfiguration.Components[name].Parameters
 		switch {
 		case reflect.DeepEqual(current, previous):
-			if cp.Generation != cp.Status.ObservedGeneration {
-				waiting = true
-			}
 			ready = append(ready, name)
 		case reflect.DeepEqual(current, target.submittedValues()):
 			// The parameter patch may have succeeded before the status write failed.
@@ -287,12 +300,26 @@ func prepareSubmissions(ops *opsv1alpha1.OpsRequest, names []string, targets map
 			setParameterResult(&ops.Status, name, parameterConflict,
 				fmt.Sprintf("parameter submission for component %s stopped because target %s was removed", name, missing))
 		}
-		return nil, nil
+		return nil
 	}
-	if waiting {
-		return nil, intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting, "waiting for ComponentParameter to observe the current settings")
+	return ready
+}
+
+func (t reconfigureTarget) submit(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest, name string) error {
+	cp := t.parameter
+	if cp.Status.Phase == parametersv1alpha1.CMergeFailedPhase && !t.canReset(cp.Status.Validation) {
+		message := fmt.Sprintf("cannot submit parameters for component %s while parameter configuration is in %s", name, cp.Status.Phase)
+		if cp.Status.Message != "" {
+			message += ": " + cp.Status.Message
+		}
+		setParameterResult(&ops.Status, name, parameterConflict, message)
+		return nil
 	}
-	return ready, nil
+	if err := patchReconfigureDesired(ctx, cli, cp, t.applyTo(cp.Spec.Desired)); err != nil {
+		return err
+	}
+	setParameterResult(&ops.Status, name, parametersSubmitted, "")
+	return nil
 }
 
 // A reset can clear a rejected override or recover from merged-configuration validation.

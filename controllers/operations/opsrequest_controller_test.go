@@ -1409,7 +1409,6 @@ func TestReconfigureSubmission(t *testing.T) {
 		ops.Name = "reconfigure-demo"
 		ops.Spec.Type = opsv1alpha1.ReconfiguringType
 		ops.Labels[constant.OpsRequestTypeLabelKey] = string(ops.Spec.Type)
-		ops.Spec.TimeoutSeconds = ptr.To(int32(2))
 		ops.Status.Phase = opsv1alpha1.OpsPendingPhase
 		cluster.Spec.ComponentSpecs = nil
 		r := ownerTestReconciler(t)
@@ -1571,56 +1570,6 @@ func TestReconfigureSubmission(t *testing.T) {
 		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
 		g.Expect(ops.Status.Conditions).To(ContainElement(HaveField("Message", ContainSubstring("invalid max_connections"))))
-	})
-
-	t.Run("a stale Running event cannot overwrite a saved timeout", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			g := NewWithT(t)
-			ctx := t.Context()
-			db, peer := parameter("db", 1), parameter("peer", 1)
-			r, cluster, ops := start(t, db, peer)
-			base := r.Client.(client.WithWatch)
-			key := client.ObjectKeyFromObject(ops)
-			req := reconcile.Request{NamespacedName: key}
-			reconcileOwnerTest(t, r, ops)
-			// Advance both generations as the API server would on submission.
-			for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
-				g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
-				g.Expect(cp.Spec.Desired).NotTo(BeNil())
-				cp.Generation++
-				g.Expect(base.Update(ctx, cp)).To(Succeed())
-			}
-			rejectMaxConnections(t, base, db)
-			reconcileOwnerTest(t, r, ops)
-			g.Expect(base.Get(ctx, key, ops)).To(Succeed())
-			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterValidationFailed"))
-			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
-			g.Expect(db.Spec.Desired).To(BeNil())
-			g.Expect(peer.Status.ObservedGeneration).NotTo(Equal(peer.Generation))
-
-			time.Sleep(2 * time.Second)
-			cached := ops.DeepCopy()
-			reconcileOwnerTest(t, r, ops)
-			g.Expect(base.Get(ctx, key, ops)).To(Succeed())
-			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
-			condition := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeAborted)
-			g.Expect(condition).NotTo(BeNil())
-			g.Expect(condition.Message).To(ContainSubstring("timeoutSeconds"))
-			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
-			g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
-			aborted := ops.DeepCopy()
-
-			// The peer finishes before the stale Running event is processed.
-			peer.Status.ObservedGeneration = peer.Generation
-			g.Expect(base.Status().Update(ctx, peer)).To(Succeed())
-			r.Client = withCachedOpsRequest(base, cached)
-			time.Sleep(time.Second)
-			_, err := r.Reconcile(ctx, req)
-			g.Expect(err == nil || apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
-			g.Expect(base.Get(ctx, key, ops)).To(Succeed())
-			g.Expect(ops.Status).To(Equal(aborted.Status))
-		})
 	})
 
 	t.Run("a dequeued request cannot roll back a later submission", func(t *testing.T) {

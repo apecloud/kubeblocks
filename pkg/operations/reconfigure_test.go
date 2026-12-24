@@ -596,6 +596,22 @@ func TestReconfigureSubmissionPreconditions(t *testing.T) {
 		t.Fatalf("submitted db before all targets were observed: %#v", db.Spec.Desired)
 	}
 
+	// A previous write may already be visible, or another writer may have changed the key.
+	// Neither result should be recorded while mysql is still waiting.
+	for _, value := range []string{"0", "1"} {
+		db.Spec.Desired = &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{"general_log": ptr.To(value)}}
+		if err := cli.Update(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		previous := ops.Status.DeepCopy()
+		if err := action.Action(reqCtx, cli, resource); !intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeNeedWaiting) {
+			t.Fatalf("general_log=%s: expected to wait, got %v", value, err)
+		}
+		if !reflect.DeepEqual(*previous, ops.Status) {
+			t.Fatalf("general_log=%s: waiting changed component results: %#v", value, ops.Status.Components)
+		}
+	}
+
 	if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
 		t.Fatal(err)
 	}
@@ -614,6 +630,9 @@ func TestReconfigureSubmissionPreconditions(t *testing.T) {
 
 	if err := action.Action(reqCtx, cli, resource); err != nil {
 		t.Fatal(err)
+	}
+	if got := ops.Status.Components["db"].Reason; got != parametersSubmitted {
+		t.Fatalf("db submission after waiting: got %q, want %q", got, parametersSubmitted)
 	}
 	phase, _, err := action.ReconcileAction(reqCtx, cli, resource)
 	if phase != opsv1alpha1.OpsAbortedPhase || err == nil || !strings.Contains(err.Error(), "max_connections is invalid") {

@@ -215,48 +215,36 @@ func (r *RestoreManager) getBaseBackupActionSetForContinuous(reqCtx intctrlutil.
 		return nil, intctrlutil.NewFatalError(fmt.Sprintf(`can not found latest full or incremental backup based on backupPolicy "%s" and specified restoreTime "%s"`,
 			continuousBackup.Spec.BackupPolicyName, restoreTime))
 	}
-	if continuousBackup.GetStartTime().IsZero() {
+	startTime := continuousBackup.GetStartTime()
+	if startTime.IsZero() {
 		return notFoundLatestBackup()
 	}
-	// 1. list completed backups
-	// full backups
-	fullBackupItems, err := r.listCompletedBackups(reqCtx, cli, continuousBackup, dpv1alpha1.BackupTypeFull)
-	if err != nil {
-		return nil, err
-	}
-	// incremental backups
-	incrementalBackupItems, err := r.listCompletedBackups(reqCtx, cli, continuousBackup, dpv1alpha1.BackupTypeIncremental)
-	if err != nil {
-		return nil, err
-	}
-	backupItems := []dpv1alpha1.Backup{}
-	backupItems = append(backupItems, fullBackupItems...)
-	backupItems = append(backupItems, incrementalBackupItems...)
-	// sort by completed time in descending order
-	sort.Slice(backupItems, func(i, j int) bool {
-		i, j = j, i
-		return utils.CompareWithBackupStopTime(backupItems[i], backupItems[j])
-	})
 
-	// 2. get the latest backup object
+	// Keep the latest eligible backup across both lists, breaking ties by name.
 	var latestBackup *dpv1alpha1.Backup
-	for _, item := range backupItems {
-		backupStopTime := item.GetEndTime()
-		// latest backup rules:
-		// 1. Full or Incremental backup's stopTime must after Continuous backup's startTime.
-		//    Even if the seconds are the same, the data may not be continuous.
-		// 2. RestoreTime should after the Full or Incremental backup's stopTime.
-		if backupStopTime != nil &&
-			!restoreTime.Before(backupStopTime) &&
-			!backupStopTime.Before(continuousBackup.GetStartTime()) {
-			latestBackup = &item
-			break
+	for _, backupType := range []dpv1alpha1.BackupType{dpv1alpha1.BackupTypeFull, dpv1alpha1.BackupTypeIncremental} {
+		backups, err := r.listBackupsForRestore(reqCtx, cli, continuousBackup, backupType)
+		if err != nil {
+			return nil, err
+		}
+		for i := range backups {
+			backup := &backups[i]
+			if backup.Status.Phase != dpv1alpha1.BackupPhaseCompleted {
+				continue
+			}
+			endTime := backup.GetEndTime()
+			if endTime == nil || !isTimeInRange(endTime.Time, startTime.Time, restoreTime.Time) {
+				continue
+			}
+			if latestBackup == nil || utils.CompareWithBackupStopTime(*latestBackup, *backup) {
+				latestBackup = backup
+			}
 		}
 	}
 	if latestBackup == nil {
 		return notFoundLatestBackup()
 	}
-	// 3. get the action set
+
 	backupMethod := latestBackup.Status.BackupMethod
 	if backupMethod == nil {
 		return nil, intctrlutil.NewFatalError(fmt.Sprintf(`status.backupMethod of backup "%s" is empty`, latestBackup.Name))
@@ -265,14 +253,16 @@ func (r *RestoreManager) getBaseBackupActionSetForContinuous(reqCtx intctrlutil.
 	if err != nil {
 		return nil, err
 	}
+	// Keep the restore plan from retaining the entire list through a slice element.
+	selected := *latestBackup
 	return &BackupActionSet{
-		Backup:            latestBackup,
+		Backup:            &selected,
 		ActionSet:         actionSet,
 		UseVolumeSnapshot: boolptr.IsSetToTrue(backupMethod.SnapshotVolumes),
 	}, nil
 }
 
-func (r *RestoreManager) listCompletedBackups(reqCtx intctrlutil.RequestCtx, cli client.Client, continuousBackup *dpv1alpha1.Backup, backupType dpv1alpha1.BackupType) ([]dpv1alpha1.Backup, error) {
+func (r *RestoreManager) listBackupsForRestore(reqCtx intctrlutil.RequestCtx, cli client.Client, continuousBackup *dpv1alpha1.Backup, backupType dpv1alpha1.BackupType) ([]dpv1alpha1.Backup, error) {
 	matchingLabels := map[string]string{
 		dptypes.BackupTypeLabelKey: string(backupType),
 	}
@@ -296,13 +286,7 @@ func (r *RestoreManager) listCompletedBackups(reqCtx intctrlutil.RequestCtx, cli
 	); err != nil {
 		return nil, err
 	}
-	backupItems := []dpv1alpha1.Backup{}
-	for _, b := range backups.Items {
-		if b.Status.Phase == dpv1alpha1.BackupPhaseCompleted {
-			backupItems = append(backupItems, b)
-		}
-	}
-	return backupItems, nil
+	return backups.Items, nil
 }
 
 func (r *RestoreManager) SetBackupSets(backupSets ...BackupActionSet) {

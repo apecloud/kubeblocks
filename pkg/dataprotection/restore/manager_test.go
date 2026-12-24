@@ -22,6 +22,7 @@ package restore
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"strconv"
 	"strings"
 	"testing"
@@ -34,11 +35,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	dpv1alpha1 "github.com/apecloud/kubeblocks/apis/dataprotection/v1alpha1"
@@ -127,6 +130,143 @@ func TestRestoreManagerPostReadyTargetEnv(t *testing.T) {
 	env, err := manager.postReadyTargetEnv(reqCtx, cli, &corev1.Pod{})
 	require.NoError(t, err)
 	require.Empty(t, env, "non-KubeBlocks target Pods must keep their existing behavior")
+}
+
+func newPITRBackup(name string, backupType dpv1alpha1.BackupType, end time.Time) *dpv1alpha1.Backup {
+	method := strings.ToLower(string(backupType))
+	backup := testdp.NewBackupFactory("ns", name).
+		SetBackupPolicyName("policy").
+		SetBackupMethod(method).
+		SetLabels(map[string]string{
+			dptypes.BackupTypeLabelKey:   string(backupType),
+			dptypes.BackupPolicyLabelKey: "policy",
+		}).Get()
+	backup.Status.Phase = dpv1alpha1.BackupPhaseCompleted
+	backup.Status.CompletionTimestamp = &metav1.Time{Time: end}
+	backup.Status.BackupMethod = &dpv1alpha1.BackupMethod{Name: method, ActionSetName: method}
+	return backup
+}
+
+func TestContinuousRestoreBaseBackupSelection(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, dpv1alpha1.AddToScheme(scheme))
+	builder := fake.NewClientBuilder().WithScheme(scheme)
+	for _, backupType := range []dpv1alpha1.BackupType{dpv1alpha1.BackupTypeFull, dpv1alpha1.BackupTypeIncremental, dpv1alpha1.BackupTypeContinuous} {
+		builder.WithObjects(&dpv1alpha1.ActionSet{
+			ObjectMeta: metav1.ObjectMeta{Name: strings.ToLower(string(backupType))},
+			Spec: dpv1alpha1.ActionSetSpec{
+				BackupType: backupType,
+				Restore:    &dpv1alpha1.RestoreActionSpec{PrepareData: &dpv1alpha1.JobActionSpec{}},
+			},
+		})
+	}
+
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	at := func(minutes int) time.Time { return start.Add(time.Duration(minutes) * time.Minute) }
+	continuous := newPITRBackup("continuous", dpv1alpha1.BackupTypeContinuous, at(5))
+	continuous.Status.StartTimestamp = &metav1.Time{Time: start}
+	full := newPITRBackup("full", dpv1alpha1.BackupTypeFull, at(1))
+	incremental := newPITRBackup("incremental", dpv1alpha1.BackupTypeIncremental, at(3))
+	incremental.Status.TimeRange = &dpv1alpha1.BackupTimeRange{End: &metav1.Time{Time: at(2)}}
+	incremental.Status.BaseBackupName = full.Name
+	incremental.Status.ParentBackupName = full.Name
+	incremental.Status.BackupMethod.CompatibleMethod = full.Spec.BackupMethod
+	nextIncremental := newPITRBackup("incremental-2", dpv1alpha1.BackupTypeIncremental, at(5))
+	nextIncremental.Status.BaseBackupName = full.Name
+	nextIncremental.Status.ParentBackupName = incremental.Name
+	nextIncremental.Status.BackupMethod.CompatibleMethod = full.Spec.BackupMethod
+	failed := newPITRBackup("failed", dpv1alpha1.BackupTypeFull, at(3))
+	failed.Status.Phase = dpv1alpha1.BackupPhaseFailed
+	other := newPITRBackup("other", dpv1alpha1.BackupTypeFull, at(3))
+	other.Spec.BackupPolicyName = "other"
+	other.Labels[dptypes.BackupPolicyLabelKey] = "other"
+	cli := builder.WithObjects(continuous, full, incremental, nextIncremental, failed, other,
+		newPITRBackup("old", dpv1alpha1.BackupTypeFull, at(-1)),
+		newPITRBackup("full-tied", dpv1alpha1.BackupTypeFull, at(2)),
+		newPITRBackup("latest", dpv1alpha1.BackupTypeFull, at(4)),
+		newPITRBackup("z-full", dpv1alpha1.BackupTypeFull, at(5)),
+	).Build()
+
+	for _, tt := range []struct {
+		name   string
+		minute int
+		want   string
+	}{
+		{"no backup in range", 0, ""},
+		{"full at restore time", 1, full.Name},
+		{"incremental wins a tie by name", 2, incremental.Name},
+		{"skip failed and unrelated backups", 3, incremental.Name},
+		{"newer full backup", 4, "latest"},
+		{"full wins a tie by name", 5, "z-full"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			restore := &dpv1alpha1.Restore{ObjectMeta: metav1.ObjectMeta{Namespace: continuous.Namespace, Name: "restore"}}
+			restore.Spec.Backup = dpv1alpha1.BackupRef{Namespace: continuous.Namespace, Name: continuous.Name}
+			restore.Spec.RestoreTime = at(tt.minute).Format(time.RFC3339)
+			mgr := &RestoreManager{Restore: restore}
+			err := ValidateAndInitRestoreMGR(intctrlutil.RequestCtx{Ctx: t.Context()}, cli, mgr)
+			if tt.want == "" {
+				require.True(t, intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal))
+				require.Empty(t, mgr.PrepareDataBackupSets)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, mgr.PrepareDataBackupSets, 2)
+			require.Equal(t, tt.want, mgr.PrepareDataBackupSets[0].Backup.Name)
+			require.Equal(t, tt.want, mgr.PrepareDataBackupSets[1].BaseBackup.Name)
+			if tt.want == incremental.Name {
+				require.Equal(t, full.Name, mgr.PrepareDataBackupSets[0].BaseBackup.Name)
+			}
+		})
+	}
+}
+
+func BenchmarkPITRBaseBackupSelection(b *testing.B) {
+	scheme := runtime.NewScheme()
+	require.NoError(b, dpv1alpha1.AddToScheme(scheme))
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	continuous := newPITRBackup("continuous", dpv1alpha1.BackupTypeContinuous, start.Add(72*time.Hour))
+	continuous.Status.StartTimestamp = &metav1.Time{Time: start}
+	for _, n := range []int{30, 750, 3000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			var full, incremental dpv1alpha1.BackupList
+			for _, i := range rand.New(rand.NewSource(42)).Perm(n) {
+				list, backupType := &incremental, dpv1alpha1.BackupTypeIncremental
+				if i%25 == 0 {
+					list, backupType = &full, dpv1alpha1.BackupTypeFull
+				}
+				backup := newPITRBackup(fmt.Sprintf("backup-%d", i), backupType, start.Add(time.Duration(i)*time.Minute))
+				list.Items = append(list.Items, *backup)
+			}
+			// Copy the two cached lists without paying for the fake client's JSON round trip.
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+				&dpv1alpha1.ActionSet{ObjectMeta: metav1.ObjectMeta{Name: "full"}},
+				&dpv1alpha1.ActionSet{ObjectMeta: metav1.ObjectMeta{Name: "incremental"}},
+			).WithInterceptorFuncs(interceptor.Funcs{
+				List: func(_ context.Context, _ client.WithWatch, obj client.ObjectList, opts ...client.ListOption) error {
+					selector := (&client.ListOptions{}).ApplyOptions(opts).LabelSelector
+					for _, list := range []*dpv1alpha1.BackupList{&full, &incremental} {
+						if selector.Matches(labels.Set(list.Items[0].Labels)) {
+							list.DeepCopyInto(obj.(*dpv1alpha1.BackupList))
+							return nil
+						}
+					}
+					return fmt.Errorf("unexpected backup selector %s", selector)
+				},
+			}).Build()
+			reqCtx := intctrlutil.RequestCtx{Ctx: b.Context()}
+			mgr := &RestoreManager{}
+			restoreTime := metav1.NewTime(start.Add(time.Duration(n/2) * time.Minute))
+			want := fmt.Sprintf("backup-%d", n/2)
+			b.ReportAllocs()
+			for b.Loop() {
+				got, err := mgr.getBaseBackupActionSetForContinuous(reqCtx, cli, continuous, restoreTime)
+				if err != nil || got.Backup.Name != want {
+					b.Fatalf("expected %s, got %v, error %v", want, got, err)
+				}
+			}
+		})
+	}
 }
 
 var _ = Describe("RestoreManager Test", func() {

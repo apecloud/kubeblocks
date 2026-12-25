@@ -80,8 +80,7 @@ func PatchOpsStatusWithOpsDeepCopy(ctx context.Context,
 	recordOpsEvents(opsRes, condition)
 	if opsRequest.IsComplete(phase) {
 		opsRequest.Status.CompletionTimestamp = metav1.Time{Time: time.Now()}
-		// when OpsRequest is completed, remove it from annotation
-		if err := DequeueOpsRequestInClusterAnnotation(ctx, cli, opsRes); err != nil {
+		if err := RemoveFromQueue(ctx, cli, opsRes.Cluster, opsRequest.Name); err != nil {
 			return err
 		}
 	}
@@ -247,20 +246,22 @@ func abortEarlierOpsRequestWithSameKind(reqCtx intctrlutil.RequestCtx,
 	if err != nil {
 		return err
 	}
-	// Only earlier slot holders can be superseded. A later request may be
-	// waiting for this action and may not have returned its slot yet.
+	// Keep the handler's original scan boundary. Start and Stop target other
+	// kinds, so they also consider matching requests after their own record.
 	var earlierRunningOpsSlice []opsv1alpha1.OpsRecorder
-	for _, record := range opsRequestSlice {
-		if record.Name == opsRes.OpsRequest.Name {
+	for i := range opsRequestSlice {
+		if !slices.Contains(sameKinds, opsRequestSlice[i].Type) {
+			continue
+		}
+		if opsRequestSlice[i].Name == opsRes.OpsRequest.Name {
 			break
 		}
-		if !record.InQueue && slices.Contains(sameKinds, record.Type) {
-			earlierRunningOpsSlice = append(earlierRunningOpsSlice, record)
-		}
+		earlierRunningOpsSlice = append(earlierRunningOpsSlice, opsRequestSlice[i])
 	}
 	if len(earlierRunningOpsSlice) == 0 {
 		return nil
 	}
+	var deps map[string]*queueDependencies
 	for _, v := range earlierRunningOpsSlice {
 		earlierOps := &opsv1alpha1.OpsRequest{}
 		err = cli.Get(reqCtx.Ctx, client.ObjectKey{Name: v.Name, Namespace: opsRes.OpsRequest.Namespace}, earlierOps)
@@ -273,6 +274,19 @@ func abortEarlierOpsRequestWithSameKind(reqCtx intctrlutil.RequestCtx,
 		if slices.Contains([]opsv1alpha1.OpsPhase{opsv1alpha1.OpsSucceedPhase, opsv1alpha1.OpsFailedPhase,
 			opsv1alpha1.OpsCancelledPhase}, earlierOps.Status.Phase) {
 			continue
+		}
+		if earlierOps.Status.Phase == opsv1alpha1.OpsPendingPhase && len(SuccessfulOpsDependencies(earlierOps)) > 0 {
+			// A forced prerequisite can start before its waiter returns its slot.
+			// Protect explicit successors and isolated cycles regardless of InQueue.
+			if deps == nil {
+				deps, err = forPreemption.pendingDependencies(reqCtx.Ctx, cli, opsRes, opsRequestSlice)
+				if err != nil {
+					return err
+				}
+			}
+			if node := deps[earlierOps.Name]; node.blocked || node.before.Has(opsRes.OpsRequest.Name) {
+				continue
+			}
 		}
 		needAborted, err := matchAbortCondition(earlierOps)
 		if err != nil {

@@ -20,6 +20,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package operations
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -121,7 +122,7 @@ func (opsMgr *OpsManager) doPreConditionAndTransPhaseToCreating(reqCtx intctrlut
 			return nil
 		}
 	} else if len(SuccessfulOpsDependencies(opsRes.OpsRequest)) != 0 {
-		deps, err := pendingDependencies(reqCtx.Ctx, cli, opsRes, nil)
+		deps, err := forAdmission.pendingDependencies(reqCtx.Ctx, cli, opsRes, nil)
 		if err != nil || deps[opsRes.OpsRequest.Name].blocked {
 			return err
 		}
@@ -228,42 +229,45 @@ func (opsMgr *OpsManager) handleOpsCompleted(reqCtx intctrlutil.RequestCtx,
 	return PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsRequestPhase, completedCondition)
 }
 
-// validateDependOnOps validates if the dependent ops have been successful
+// validateDependOnSuccessfulOps checks whether all prerequisites have succeeded.
 func (opsMgr *OpsManager) validateDependOnSuccessfulOps(reqCtx intctrlutil.RequestCtx,
 	cli client.Client,
 	opsRes *OpsResource) (bool, error) {
-	for _, opsName := range SuccessfulOpsDependencies(opsRes.OpsRequest) {
-		ops := &opsv1alpha1.OpsRequest{}
-		if err := cli.Get(reqCtx.Ctx, client.ObjectKey{Name: opsName, Namespace: opsRes.OpsRequest.Namespace}, ops); err != nil {
-			if apierrors.IsNotFound(err) {
-				return false, intctrlutil.NewFatalError(err.Error())
-			}
+	unfinished, failed, err := forAdmission.readPrerequisites(reqCtx.Ctx, cli, opsRes.OpsRequest)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, intctrlutil.NewFatalError(err.Error())
+		}
+		return false, err
+	}
+	if failed != nil {
+		condition := &metav1.Condition{
+			Type:    opsv1alpha1.ConditionTypeCancelled,
+			Status:  metav1.ConditionTrue,
+			Reason:  opsv1alpha1.ReasonOpsCancelByController,
+			Message: fmt.Sprintf("Required OpsRequest %q ended in phase %s", failed.Name, failed.Status.Phase),
+		}
+		return false, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsCancelledPhase, condition)
+	}
+
+	// Register wake-ups only after ruling out cancellation or a missing prerequisite.
+	for _, ops := range unfinished {
+		var related []string
+		if names := ops.Annotations[constant.RelatedOpsAnnotationKey]; names != "" {
+			related = strings.Split(names, ",")
+		}
+		if slices.Contains(related, opsRes.OpsRequest.Name) {
+			continue
+		}
+		if ops.Annotations == nil {
+			ops.Annotations = map[string]string{}
+		}
+		ops.Annotations[constant.RelatedOpsAnnotationKey] = strings.Join(append(related, opsRes.OpsRequest.Name), ",")
+		if err := cli.Update(reqCtx.Ctx, ops); err != nil {
 			return false, err
 		}
-		var relatedOpsArr []string
-		relatedOpsStr := ops.Annotations[constant.RelatedOpsAnnotationKey]
-		if relatedOpsStr != "" {
-			relatedOpsArr = strings.Split(relatedOpsStr, ",")
-		}
-		if !slices.Contains(relatedOpsArr, opsRes.OpsRequest.Name) {
-			// annotate to the dependent opsRequest
-			relatedOpsArr = append(relatedOpsArr, opsRes.OpsRequest.Name)
-			if ops.Annotations == nil {
-				ops.Annotations = map[string]string{}
-			}
-			ops.Annotations[constant.RelatedOpsAnnotationKey] = strings.Join(relatedOpsArr, ",")
-			if err := cli.Update(reqCtx.Ctx, ops); err != nil {
-				return false, err
-			}
-		}
-		if slices.Contains([]opsv1alpha1.OpsPhase{opsv1alpha1.OpsFailedPhase, opsv1alpha1.OpsCancelledPhase, opsv1alpha1.OpsAbortedPhase}, ops.Status.Phase) {
-			return false, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsCancelledPhase)
-		}
-		if ops.Status.Phase != opsv1alpha1.OpsSucceedPhase {
-			return false, nil
-		}
 	}
-	return true, nil
+	return len(unfinished) == 0, nil
 }
 
 // opsTimeout returns zero and false when the request has no deadline.
@@ -293,7 +297,7 @@ func abortExpiredOpsBeforeDispatch(reqCtx intctrlutil.RequestCtx, cli client.Cli
 		return err
 	}
 	recordOpsEvents(&candidate, []*metav1.Condition{condition})
-	if err := DequeueOpsRequestInClusterAnnotation(reqCtx.Ctx, cli, &candidate); err != nil {
+	if err := RemoveFromQueue(reqCtx.Ctx, cli, opsRes.Cluster, original.Name); err != nil {
 		return err
 	}
 	*original = *candidate.OpsRequest

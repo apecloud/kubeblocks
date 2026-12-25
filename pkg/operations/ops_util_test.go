@@ -243,21 +243,18 @@ var _ = Describe("OpsUtil functions", func() {
 			opsSlice, _ = opsutil.GetOpsRequestSliceFromCluster(cluster)
 			Expect(len(opsSlice)).Should(Equal(2))
 
-			By("test DequeueOpsRequestInClusterAnnotation function when first opsRequest is Failed")
-			// mock ops1 is Failed
-			ops1.Status.Phase = opsv1alpha1.OpsFailedPhase
-			opsRes.OpsRequest = ops1
-			Expect(DequeueOpsRequestInClusterAnnotation(ctx, k8sClient, opsRes)).Should(Succeed())
-			testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(ops2), func(g Gomega, ops *opsv1alpha1.OpsRequest) {
-				// expect ops2 is Cancelled
-				g.Expect(ops.Status.Phase).Should(Equal(opsv1alpha1.OpsCancelledPhase))
-			})
-
-			testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(cluster), func(g Gomega, cluster *appsv1.Cluster) {
-				opsSlice, _ = opsutil.GetOpsRequestSliceFromCluster(cluster)
-				// expect cluster's opsRequest queue is empty
-				g.Expect(opsSlice).Should(BeEmpty())
-			})
+			By("keeping the next scaling request and the separate Expose queue when removing the head")
+			opsSlice = append(opsSlice,
+				opsv1alpha1.OpsRecorder{Name: "expose-active", Type: opsv1alpha1.ExposeType, QueueBySelf: true},
+				opsv1alpha1.OpsRecorder{Name: "expose-waiting", Type: opsv1alpha1.ExposeType, QueueBySelf: true, InQueue: true},
+			)
+			Expect(opsutil.UpdateClusterOpsAnnotations(ctx, k8sClient, cluster, opsSlice)).To(Succeed())
+			Expect(RemoveFromQueue(ctx, k8sClient, cluster, ops1.Name)).To(Succeed())
+			Expect(RemoveFromQueue(ctx, k8sClient, cluster, ops1.Name)).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			remaining, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(remaining).To(Equal(opsSlice[1:]))
 		})
 
 		It("Test opsRequest dependency", func() {

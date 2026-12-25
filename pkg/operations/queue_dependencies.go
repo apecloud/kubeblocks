@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -40,21 +41,57 @@ func SuccessfulOpsDependencies(op *opsv1alpha1.OpsRequest) []string {
 	return nil
 }
 
-type queueDependencies struct {
-	before  sets.Set[string] // pending prerequisites in this Cluster's queue
-	blocked bool             // in a cycle or waiting for one
-	pending bool
+type dependencyPurpose int
+
+const (
+	forAdmission dependencyPurpose = iota
+	forPreemption
+)
+
+// Admission stops at the first decisive result in declaration order. For
+// preemption, a failed or missing sibling does not erase a declared successor.
+// That successor must evaluate the failure itself when admitted.
+func (purpose dependencyPurpose) readPrerequisites(ctx context.Context, reader client.Reader, op *opsv1alpha1.OpsRequest) ([]*opsv1alpha1.OpsRequest, *opsv1alpha1.OpsRequest, error) {
+	var unfinished []*opsv1alpha1.OpsRequest
+	seen := sets.New[string]()
+	for _, name := range SuccessfulOpsDependencies(op) {
+		if seen.Has(name) {
+			continue
+		}
+		seen.Insert(name)
+		dep := &opsv1alpha1.OpsRequest{}
+		if err := reader.Get(ctx, client.ObjectKey{Namespace: op.Namespace, Name: name}, dep); err != nil {
+			if purpose == forPreemption && apierrors.IsNotFound(err) {
+				continue
+			}
+			return nil, nil, err
+		}
+		if dep.Status.Phase == opsv1alpha1.OpsSucceedPhase || (purpose == forPreemption && dep.IsComplete()) {
+			continue
+		}
+		if dep.IsComplete() {
+			return nil, dep, nil
+		}
+		unfinished = append(unfinished, dep)
+	}
+	return unfinished, nil, nil
 }
 
-// Walk Pending prerequisites, including requests such as Backup that do not
-// queue. Only the direct dependency validator interprets missing or finished
-// requests. A started operation no longer waits for its original dependencies.
-func pendingDependencies(ctx context.Context, reader client.Reader, res *OpsResource, queue []opsv1alpha1.OpsRecorder) (map[string]*queueDependencies, error) {
+type queueDependencies struct {
+	before       sets.Set[string] // unfinished prerequisites in this Cluster's queue
+	blocked      bool             // in a cycle or waiting for one
+	waitsForSlot bool             // a queued prerequisite still needs to start
+}
+
+// A started operation still precedes its waiters, but no longer waits on
+// its own prerequisites. Follow Pending operations even outside the queue.
+func (purpose dependencyPurpose) pendingDependencies(ctx context.Context, reader client.Reader, res *OpsResource, queue []opsv1alpha1.OpsRecorder) (map[string]*queueDependencies, error) {
 	current := res.OpsRequest
 	nodes := make(map[string]*queueDependencies)
 	var path []string
-	var visit func(string) (*queueDependencies, error)
-	visit = func(name string) (*queueDependencies, error) {
+	var visit func(*opsv1alpha1.OpsRequest) (*queueDependencies, error)
+	visit = func(op *opsv1alpha1.OpsRequest) (*queueDependencies, error) {
+		name := op.Name
 		if node, seen := nodes[name]; seen {
 			if node == nil {
 				// A back edge to our root proves membership. A cycle farther
@@ -69,28 +106,29 @@ func pendingDependencies(ctx context.Context, reader client.Reader, res *OpsReso
 		}
 		node := &queueDependencies{}
 		nodes[name] = node
-		op := current
-		if name != current.Name {
-			op = &opsv1alpha1.OpsRequest{}
-			if err := reader.Get(ctx, client.ObjectKey{Namespace: current.Namespace, Name: name}, op); err != nil {
-				return node, client.IgnoreNotFound(err)
-			}
-		}
 		if op.Status.Phase != "" && op.Status.Phase != opsv1alpha1.OpsPendingPhase {
 			return node, nil
 		}
-		node.pending = true
+		// Only the owner applies cancellation or validation errors after admission.
+		unfinished, _, err := purpose.readPrerequisites(ctx, reader, op)
+		if err != nil {
+			return node, client.IgnoreNotFound(err)
+		}
 		node.before = sets.New[string]()
 		nodes[name] = nil // on the active path
 		path = append(path, name)
-		for _, dep := range SuccessfulOpsDependencies(op) {
+		for _, dep := range unfinished {
 			parent, err := visit(dep)
 			if err != nil {
 				return nil, err
 			}
 			node.blocked = node.blocked || parent.blocked
-			if index, _ := GetOpsRecorderFromSlice(queue, dep); index >= 0 && parent.pending {
-				node.before.Insert(dep)
+			node.waitsForSlot = node.waitsForSlot || parent.waitsForSlot
+			if index, _ := GetOpsRecorderFromSlice(queue, dep.Name); index >= 0 {
+				node.before.Insert(dep.Name)
+				if dep.Status.Phase == "" || dep.Status.Phase == opsv1alpha1.OpsPendingPhase {
+					node.waitsForSlot = true
+				}
 			}
 			for ancestor := range parent.before {
 				node.before.Insert(ancestor)
@@ -101,40 +139,45 @@ func pendingDependencies(ctx context.Context, reader client.Reader, res *OpsReso
 		return node, nil
 	}
 	// Visit the owner first so even intersecting cycles report the owner's path.
-	if _, err := visit(current.Name); err != nil {
+	if _, err := visit(current); err != nil {
 		return nil, err
 	}
 	for _, record := range queue {
-		if _, err := visit(record.Name); err != nil {
+		if _, seen := nodes[record.Name]; seen {
+			continue
+		}
+		op := &opsv1alpha1.OpsRequest{}
+		if err := reader.Get(ctx, client.ObjectKey{Namespace: current.Namespace, Name: record.Name}, op); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return nil, err
+			}
+			nodes[record.Name] = &queueDependencies{}
+			continue
+		}
+		if _, err := visit(op); err != nil {
 			return nil, err
 		}
 	}
 	return nodes, nil
 }
 
-// Stable topological order over Pending slots only. Select the first eligible
-// record each time, leaving cycles and their dependents at the tail in order.
+// Choose the earliest eligible record across the whole queue. Pinning started
+// records to fixed indices would let a later prerequisite jump over them and
+// hide an active request from the operation's preemption checks.
 func orderQueue(queue []opsv1alpha1.OpsRecorder, deps map[string]*queueDependencies) {
-	var pending []opsv1alpha1.OpsRecorder
 	placed := sets.New[string]()
-	for _, record := range queue {
-		if deps[record.Name].pending {
-			pending = append(pending, record)
-		}
-	}
-	for i, record := range queue {
-		if !deps[record.Name].pending {
-			continue
-		}
-		next := slices.IndexFunc(pending, func(candidate opsv1alpha1.OpsRecorder) bool {
+	for len(queue) > 0 {
+		next := slices.IndexFunc(queue, func(candidate opsv1alpha1.OpsRecorder) bool {
 			node := deps[candidate.Name]
 			return !node.blocked && placed.IsSuperset(node.before)
 		})
 		if next < 0 {
-			next = 0
+			return // keep cycles and their dependents in their original order
 		}
-		queue[i] = pending[next]
-		placed.Insert(queue[i].Name)
-		pending = slices.Delete(pending, next, next+1)
+		record := queue[next]
+		copy(queue[1:next+1], queue[:next])
+		queue[0] = record
+		placed.Insert(record.Name)
+		queue = queue[1:]
 	}
 }

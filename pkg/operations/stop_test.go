@@ -600,8 +600,8 @@ var _ = Describe("Stop OpsRequest", func() {
 			By("expect the 'Restart' opsRequest with non-intersection component  to be Creating")
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops2))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
 
-			By("leave the queued Start pending")
-			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops3))).Should(Equal(opsv1alpha1.OpsPendingPhase))
+			By("abort the queued Start for the same component")
+			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops3))).Should(Equal(opsv1alpha1.OpsAbortedPhase))
 		})
 	})
 })

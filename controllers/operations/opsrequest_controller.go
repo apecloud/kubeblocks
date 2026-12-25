@@ -21,9 +21,9 @@ package operations
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
-	"slices"
 	"strings"
 	"time"
 
@@ -174,10 +174,7 @@ func (r *OpsRequestReconciler) handleDeletion(reqCtx intctrlutil.RequestCtx, ops
 				return nil, err
 			}
 		}
-		if cluster != nil {
-			return nil, operations.DequeueOpsRequestInClusterAnnotation(reqCtx.Ctx, r.Client, opsRes)
-		}
-		return nil, nil
+		return nil, operations.RemoveFromQueue(reqCtx.Ctx, r.Client, cluster, opsRes.OpsRequest.Name)
 	})
 }
 
@@ -305,7 +302,7 @@ func (r *OpsRequestReconciler) handleUnsuccessfulCompletionOpsRequest(reqCtx int
 	if err := r.annotateRelatedOps(reqCtx, opsRes.OpsRequest); err != nil {
 		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
 	}
-	if err := r.cleanupOpsAnnotationForCluster(reqCtx, opsRes.Cluster); err != nil {
+	if err := r.cleanupQueue(reqCtx, opsRes.Cluster); err != nil {
 		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
 	}
 	if opsRequest.Status.CompletionTimestamp.IsZero() || opsRequest.Spec.TTLSecondsAfterUnsuccessfulCompletion == 0 {
@@ -418,22 +415,20 @@ func (r *OpsRequestReconciler) handleOpsReqDeletedDuringRunning(reqCtx intctrlut
 		return err
 	}
 	for _, cluster := range clusterList.Items {
-		if err := r.cleanupOpsAnnotationForCluster(reqCtx, &cluster); err != nil {
+		if err := r.cleanupQueue(reqCtx, &cluster); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *OpsRequestReconciler) cleanupOpsAnnotationForCluster(reqCtx intctrlutil.RequestCtx, cluster *appsv1.Cluster) error {
-	opsRequestSlice, _ := opsutil.GetOpsRequestSliceFromCluster(cluster)
-	index, _ := operations.GetOpsRecorderFromSlice(opsRequestSlice, reqCtx.Req.Name)
-	if index == -1 {
+// Cleanup after completion or deletion skips unreadable queues but retries failed writes.
+func (r *OpsRequestReconciler) cleanupQueue(reqCtx intctrlutil.RequestCtx, cluster *appsv1.Cluster) error {
+	err := operations.RemoveFromQueue(reqCtx.Ctx, r.Client, cluster, reqCtx.Req.Name)
+	if errors.Is(err, operations.ErrInvalidQueue) {
 		return nil
 	}
-	// if the OpsRequest is abnormal, we should clear the OpsRequest annotation in referencing cluster.
-	opsRequestSlice = slices.Delete(opsRequestSlice, index, index+1)
-	return opsutil.UpdateClusterOpsAnnotations(reqCtx.Ctx, r.Client, cluster, opsRequestSlice)
+	return err
 }
 
 const dependencyIndex = "opsRequest.successfulDependency"
@@ -627,6 +622,10 @@ func (r *OpsRequestReconciler) annotateRelatedOps(reqCtx intctrlutil.RequestCtx,
 				continue
 			}
 			return err
+		}
+		// Old registrations can point both ways after a dependency change.
+		if relatedOps.IsComplete() {
+			continue
 		}
 		if relatedOps.Annotations[constant.ReconcileAnnotationKey] == opsRequest.ResourceVersion {
 			continue

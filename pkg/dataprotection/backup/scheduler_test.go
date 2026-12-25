@@ -20,22 +20,69 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package backup
 
 import (
+	"testing"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/pointer"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	dpv1alpha1 "github.com/apecloud/kubeblocks/apis/dataprotection/v1alpha1"
+	opsv1alpha1 "github.com/apecloud/kubeblocks/apis/operations/v1alpha1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	ctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
+	dperrors "github.com/apecloud/kubeblocks/pkg/dataprotection/errors"
 	dptypes "github.com/apecloud/kubeblocks/pkg/dataprotection/types"
 	"github.com/apecloud/kubeblocks/pkg/generics"
 	testapps "github.com/apecloud/kubeblocks/pkg/testutil/apps"
 	testdp "github.com/apecloud/kubeblocks/pkg/testutil/dataprotection"
 )
+
+func TestSchedulerReconcileReconfigureOpsStates(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, opsv1alpha1.AddToScheme(scheme))
+	schedule := &dpv1alpha1.BackupSchedule{ObjectMeta: v1.ObjectMeta{Name: "schedule", Namespace: "ns"}}
+	for _, tc := range []struct {
+		phase   opsv1alpha1.OpsPhase
+		wantErr ctrlutil.ErrorType
+	}{
+		{opsv1alpha1.OpsRunningPhase, ctrlutil.ErrorTypeRequeue},
+		{opsv1alpha1.OpsSucceedPhase, ""},
+		{opsv1alpha1.OpsFailedPhase, dperrors.ErrorTypeReconfigureFailed},
+		{opsv1alpha1.OpsAbortedPhase, dperrors.ErrorTypeReconfigureFailed},
+		{opsv1alpha1.OpsCancelledPhase, dperrors.ErrorTypeReconfigureFailed},
+	} {
+		t.Run(string(tc.phase), func(t *testing.T) {
+			ops := &opsv1alpha1.OpsRequest{
+				ObjectMeta: v1.ObjectMeta{
+					Name:      "schedule-enable-1",
+					Namespace: schedule.Namespace,
+					Labels:    map[string]string{dptypes.BackupScheduleLabelKey: schedule.Name},
+				},
+				Status: opsv1alpha1.OpsRequestStatus{Phase: tc.phase},
+			}
+			s := &Scheduler{
+				RequestCtx: ctrlutil.RequestCtx{Ctx: t.Context()},
+				Client:     fake.NewClientBuilder().WithScheme(scheme).WithObjects(ops).Build(),
+			}
+			err := s.reconcileReconfigure(schedule)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.True(t, ctrlutil.IsTargetError(err, tc.wantErr), "got %v, want %s", err, tc.wantErr)
+			if tc.wantErr == dperrors.ErrorTypeReconfigureFailed {
+				require.ErrorContains(t, err, ops.Name)
+				require.ErrorContains(t, err, string(tc.phase))
+			}
+		})
+	}
+}
 
 var _ = Describe("Scheduler Test", func() {
 	buildScheduler := func() *Scheduler {

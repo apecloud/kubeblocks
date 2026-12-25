@@ -28,6 +28,7 @@ import (
 
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
+	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
 )
 
 // WithErrors combines observed Pod hashes with errors that still describe
@@ -93,6 +94,18 @@ func updateReloadError(observed *[]workloads.InstanceConfigStatus, config worklo
 		})
 		return
 	}
+	entry := workloads.InstanceConfigStatus{Name: config.Name, Reconfigure: reloadFailure(config, err)}
+	for i := range *observed {
+		if (*observed)[i].Name == config.Name {
+			(*observed)[i] = entry
+			return
+		}
+	}
+	*observed = append(*observed, entry)
+	sortConfigs(*observed)
+}
+
+func reloadFailure(config workloads.ConfigTemplate, err error) *workloads.ReconfigureStatus {
 	failure := &workloads.ReconfigureStatus{
 		ConfigHash: ptr.Deref(config.ConfigHash, ""),
 		Result:     workloads.ReconfigureUnknown,
@@ -107,6 +120,9 @@ func updateReloadError(observed *[]workloads.InstanceConfigStatus, config worklo
 	case errors.Is(err, lifecycle.ErrActionTimedOut):
 		failure.Reason = "ActionTimedOut"
 		failure.Message = "The reconfigure action timed out."
+	case !errors.Is(err, proto.ErrUnknown):
+		// Internal errors and waiting responses can contain private details.
+		return failure
 	}
 	// Only the default reload and this template's generated actions provide
 	// user-facing diagnostics. Other custom actions may return raw errors.
@@ -116,13 +132,5 @@ func updateReloadError(observed *[]workloads.InstanceConfigStatus, config worklo
 			failure.Message = message
 		}
 	}
-	entry := workloads.InstanceConfigStatus{Name: config.Name, Reconfigure: failure}
-	for i := range *observed {
-		if (*observed)[i].Name == config.Name {
-			(*observed)[i] = entry
-			return
-		}
-	}
-	*observed = append(*observed, entry)
-	sortConfigs(*observed)
+	return failure
 }

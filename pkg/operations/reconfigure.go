@@ -401,9 +401,6 @@ func reconfigureFailureMessage(status *parametersv1alpha1.ComponentParameterStat
 	if status.Phase == parametersv1alpha1.CMergeFailedPhase {
 		return "Failed to merge configuration changes"
 	}
-	if name, message := parameters.CurrentExecutionError(status); message != "" {
-		return name + ": " + message
-	}
 	return "Failed to apply configuration changes"
 }
 

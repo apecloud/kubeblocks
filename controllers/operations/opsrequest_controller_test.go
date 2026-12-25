@@ -1921,43 +1921,38 @@ func TestReconfigureSubmission(t *testing.T) {
 		g.Expect(ops.Status.Components["db"].Message).To(Equal("reload failed"))
 	})
 
-	t.Run("execution failures report only current configuration errors and leave submitted values intact", func(t *testing.T) {
+	t.Run("an apply failure leaves the submitted value intact", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		db, peer := parameter("db", 1), parameter("peer", 1)
-		r, _, ops := start(t, db, peer)
+		db := parameter("db", 1)
+		r, _, ops := pending(t, db)
+		ops.Spec.Reconfigures[0].Parameters[0].Value = ptr.To("500")
+		g.Expect(r.Update(ctx, ops)).To(Succeed())
 		reconcileOwnerTest(t, r, ops)
-		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
-			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
-			cp.Generation++
-			g.Expect(r.Update(ctx, cp)).To(Succeed())
-			revision := "2"
-			if cp == peer {
-				// The failed item was unchanged by the current request.
-				revision = "1"
-			}
-			cp.Status = parametersv1alpha1.ComponentParameterStatus{
-				ObservedGeneration: cp.Generation,
-				Phase:              parametersv1alpha1.CFailedAndPausePhase,
-				ConfigurationItemStatus: []parametersv1alpha1.ConfigTemplateItemDetailStatus{{
-					Name:            "mysql-config",
-					Phase:           parametersv1alpha1.CFailedAndPausePhase,
-					UpdateRevision:  revision,
-					ReconcileDetail: &parametersv1alpha1.ReconcileDetail{CurrentRevision: revision, ErrMessage: "reload failed"},
-				}},
-			}
-			g.Expect(r.Status().Update(ctx, cp)).To(Succeed())
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("500")))
+		db.Generation++
+		g.Expect(r.Update(ctx, db)).To(Succeed())
+		db.Status = parametersv1alpha1.ComponentParameterStatus{
+			ObservedGeneration: db.Generation,
+			Phase:              parametersv1alpha1.CFailedAndPausePhase,
+			ConfigurationItemStatus: []parametersv1alpha1.ConfigTemplateItemDetailStatus{{
+				Name:            "mysql-config",
+				Phase:           parametersv1alpha1.CFailedAndPausePhase,
+				UpdateRevision:  "2",
+				ReconcileDetail: &parametersv1alpha1.ReconcileDetail{CurrentRevision: "2", ErrMessage: "reload failed"},
+			}},
 		}
+		g.Expect(r.Status().Update(ctx, db)).To(Succeed())
+
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
-		g.Expect(ops.Status.Components["db"].Message).To(Equal("mysql-config: reload failed"))
-		g.Expect(ops.Status.Components["peer"].Message).To(Equal("Failed to apply configuration changes"))
-		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
-			submitted := cp.Spec.Desired.DeepCopy()
-			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
-			g.Expect(cp.Spec.Desired).To(Equal(submitted))
-		}
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureFailed"))
+		g.Expect(ops.Status.Components["db"].Message).To(Equal("Failed to apply configuration changes"))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("500")))
 	})
 
 	t.Run("rollback waits for the rejection to be saved", func(t *testing.T) {

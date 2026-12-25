@@ -29,6 +29,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/go-logr/logr"
 	"github.com/golang/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -38,6 +39,7 @@ import (
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
+	kbagt "github.com/apecloud/kubeblocks/pkg/kbagent"
 	kbacli "github.com/apecloud/kubeblocks/pkg/kbagent/client"
 	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
 )
@@ -231,6 +233,145 @@ var _ = Describe("lifecycle", func() {
 	})
 
 	Context("call action", func() {
+		It("does not poll a switchover that could not be sent to a Pod without an IP", func() {
+			lifecycleActions.Switchover = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: true}
+			pod := pods[0]
+			pod.Name = "db-0"
+			pod.Spec.Containers = []corev1.Container{{Name: kbagt.ContainerName, Ports: []corev1.ContainerPort{{Name: kbagt.DefaultHTTPPortName, ContainerPort: 3501}}}}
+			lfa, err := New(namespace, clusterName, compName, lifecycleActions, nil, pod, pods)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(Switchovers{}.Pending(ctx, k8sClient, logr.Discard(), lfa, pod)).To(BeFalse())
+		})
+
+		DescribeTable("waits only for outstanding switchover targets across a query failure", func(nonBlocking bool, selector appsv1.TargetPodSelector) {
+			lifecycleActions.Switchover = &appsv1.Action{
+				Exec:              &appsv1.ExecAction{Command: []string{"switch"}},
+				NonBlocking:       nonBlocking,
+				TargetPodSelector: selector,
+				MatchingKey:       "secondary",
+			}
+			pods = []*corev1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "db-0", UID: "source", Labels: map[string]string{constant.RoleLabelKey: "secondary"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "db-1", UID: "second", Labels: map[string]string{constant.RoleLabelKey: "secondary"}}},
+			}
+			lfa, err := New(namespace, clusterName, compName, lifecycleActions, nil, pods[0], pods)
+			Expect(err).NotTo(HaveOccurred())
+			opts := &Options{switchover: &switchoverTargets{}}
+			progress := proto.ActionResponse{Error: proto.Error2Type(proto.ErrInProgress)}
+			mockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
+				gomock.InOrder(
+					recorder.Action(gomock.Any(), gomock.Any()).Return(progress, nil).Times(2),
+					recorder.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{Error: proto.Error2Type(proto.ErrFailed)}, nil),
+					recorder.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{}, errors.New("connection reset")),
+					recorder.Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+						Expect(req.Query).To(BeTrue())
+						return proto.ActionResponse{}, nil
+					}),
+				)
+			})
+			for range 2 {
+				Expect(errors.Is(lfa.Switchover(ctx, k8sClient, opts, ""), ErrActionInProgress)).To(BeTrue())
+			}
+			Expect(opts.switchover.Pods).To(Equal([]ActionTargetPod{{Name: "db-1", Query: true}}))
+			Expect(lfa.Switchover(ctx, k8sClient, opts, "")).To(Succeed())
+		},
+			Entry("non-blocking with all replicas", true, appsv1.AllReplicas),
+			Entry("old async agents selected by role during a switch to blocking", false, appsv1.RoleSelector),
+		)
+
+		It("revisits all targets after the source changes role during a partial retry", func() {
+			lifecycleActions.Switchover = &appsv1.Action{
+				Exec: &appsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: true, TargetPodSelector: appsv1.AllReplicas,
+			}
+			pods = []*corev1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "db-0", UID: "source", Labels: map[string]string{constant.RoleLabelKey: "secondary"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "db-1"}},
+			}
+			lfa, err := New(namespace, clusterName, compName, lifecycleActions, nil, pods[0], pods)
+			Expect(err).NotTo(HaveOccurred())
+			progress := proto.ActionResponse{Error: proto.Error2Type(proto.ErrInProgress)}
+			mockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
+				gomock.InOrder(
+					recorder.Action(gomock.Any(), gomock.Any()).Return(progress, nil).Times(2),
+					recorder.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{}, nil),
+					recorder.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{Error: proto.Error2Type(proto.ErrResultNotFound)}, nil),
+					recorder.Action(gomock.Any(), gomock.Any()).Return(progress, nil).Times(2),
+				)
+			})
+			calls := Switchovers{}
+			for range 2 {
+				Expect(calls.Pending(ctx, k8sClient, logr.Discard(), lfa, pods[0])).To(BeTrue())
+			}
+			Expect(calls["source"].Pods).To(Equal([]ActionTargetPod{{Name: "db-1"}}))
+			pods[0].Labels[constant.RoleLabelKey] = "primary"
+			Expect(calls.Pending(ctx, k8sClient, logr.Discard(), lfa, pods[0])).To(BeTrue())
+			Expect(calls["source"].Pods).To(ConsistOf(ActionTargetPod{Name: "db-0", Query: true}, ActionTargetPod{Name: "db-1", Query: true}))
+		})
+
+		It("queries the original request after losing the Execute response despite changed parameters and demotion", func() {
+			lifecycleActions.Switchover = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: true, TargetPodSelector: appsv1.RoleSelector, MatchingKey: "primary"}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "db-0", UID: "source", Labels: map[string]string{constant.RoleLabelKey: "primary"}}}
+			vars := map[string]string{"config": "original"}
+			lfa, err := New(namespace, clusterName, compName, lifecycleActions, vars, pod, []*corev1.Pod{pod})
+			Expect(err).NotTo(HaveOccurred())
+			mockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
+				gomock.InOrder(
+					recorder.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{}, errors.New("connection reset")),
+					recorder.Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+						Expect(req.Query).To(BeTrue())
+						Expect(req.Parameters["config"]).To(Equal("original"))
+						Expect(req.Parameters["KB_SWITCHOVER_ROLE"]).To(Equal("primary"))
+						return proto.ActionResponse{Error: proto.Error2Type(proto.ErrInProgress)}, nil
+					}),
+					recorder.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{}, nil),
+				)
+			})
+			calls := Switchovers{}
+			Expect(calls.Pending(ctx, k8sClient, logr.Discard(), lfa, pod)).To(BeTrue())
+			lfa, err = New(namespace, clusterName, compName, lifecycleActions, map[string]string{"config": "changed"}, pod, []*corev1.Pod{pod})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(calls.Pending(ctx, k8sClient, logr.Discard(), lfa, pod)).To(BeTrue())
+			pod.Labels[constant.RoleLabelKey] = "secondary"
+			Expect(calls.Pending(ctx, k8sClient, logr.Discard(), lfa, pod)).To(BeFalse())
+		})
+
+		DescribeTable("reselects the current primary after an explicit retry", func(missing bool) {
+			lifecycleActions.Switchover = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: true, TargetPodSelector: appsv1.RoleSelector, MatchingKey: "primary"}
+			pods = []*corev1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "db-0", Labels: map[string]string{constant.RoleLabelKey: "primary"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "db-1", Labels: map[string]string{constant.RoleLabelKey: "secondary"}}},
+			}
+			lfa, err := New(namespace, clusterName, compName, lifecycleActions, nil, pods[0], pods)
+			Expect(err).NotTo(HaveOccurred())
+			opts := &Options{switchover: &switchoverTargets{}}
+			var queries []bool
+			mockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
+				recorder.Action(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+					queries = append(queries, req.Query)
+					result := proto.ErrInProgress
+					if !missing && len(queries) == 1 {
+						result = proto.ErrBusy
+					} else if missing && len(queries) == 2 {
+						result = proto.ErrResultNotFound
+					}
+					return proto.ActionResponse{Error: proto.Error2Type(result)}, nil
+				})
+			})
+			if missing {
+				Expect(errors.Is(lfa.Switchover(ctx, k8sClient, opts, ""), ErrActionInProgress)).To(BeTrue())
+			}
+			for _, primary := range []int{0, 1, 0} {
+				pods[primary].Labels[constant.RoleLabelKey] = "primary"
+				pods[1-primary].Labels[constant.RoleLabelKey] = "secondary"
+				Expect(errors.Is(lfa.Switchover(ctx, k8sClient, opts, ""), ErrActionInProgress)).To(BeTrue())
+			}
+			want := []bool{false, false, true}
+			if missing {
+				want = []bool{false, true, false, true}
+			}
+			Expect(queries).To(Equal(want))
+			Expect(opts.switchover.Pods).To(Equal([]ActionTargetPod{{Name: "db-1", Query: true}}))
+		}, Entry("busy", false), Entry("missing result", true))
 		It("not defined", func() {
 			lifecycle, err := New(namespace, clusterName, compName, lifecycleActions, nil, nil, pods)
 			Expect(err).Should(BeNil())

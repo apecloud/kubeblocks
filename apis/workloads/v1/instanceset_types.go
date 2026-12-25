@@ -550,6 +550,11 @@ type LifecycleActions struct {
 
 	// Defines the procedure for a controlled transition of a role to a new replica.
 	//
+	// This Action supports both blocking and non-blocking modes. During automatic
+	// switchover, KubeBlocks waits for the Action to finish before proceeding
+	// with member removal or Pod update. Failure or timeout does not prevent
+	// the operation from proceeding. The Action must be idempotent.
+	//
 	// +optional
 	Switchover *Action `json:"switchover,omitempty"`
 

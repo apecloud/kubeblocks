@@ -164,12 +164,12 @@ func evaluateReconfigureTargets(status *opsv1alpha1.OpsRequestStatus, names []st
 	for _, name := range names {
 		target, found := targets[name]
 		if !found {
-			setParameterResult(status, name, reconfigureAborted, fmt.Sprintf("component %s is no longer targeted", name))
+			setParameterResult(status, name, reconfigureAborted, componentNoLongerTargeted)
 			aborted = true
 			continue
 		}
 		previous := status.Components[name]
-		reason, message, keys := target.result(name, status.LastConfiguration.Components[name].Parameters, previous)
+		reason, message, keys := target.result(status.LastConfiguration.Components[name].Parameters, previous)
 		switch reason {
 		case reconfigureSubmitted:
 			waiting = true
@@ -265,9 +265,9 @@ func prepareSubmissions(ops *opsv1alpha1.OpsRequest, names []string, targets map
 		cp := target.parameter
 		if cp == nil {
 			missing = name
-			message := fmt.Sprintf("component %s is no longer targeted", name)
+			message := componentNoLongerTargeted
 			if found {
-				message = fmt.Sprintf("component %s parameter configuration no longer exists", name)
+				message = parameterConfigurationMissing
 			}
 			setParameterResult(&ops.Status, name, reconfigureAborted, message)
 			continue
@@ -284,14 +284,13 @@ func prepareSubmissions(ops *opsv1alpha1.OpsRequest, names []string, targets map
 			// The parameter patch may have succeeded before the status write failed.
 			setParameterResult(&ops.Status, name, reconfigureSubmitted, "")
 		default:
-			setParameterResult(&ops.Status, name, reconfigureAborted,
-				fmt.Sprintf("parameters for component %s changed before submission", name))
+			setParameterResult(&ops.Status, name, reconfigureAborted, "Parameter values changed before submission")
 		}
 	}
 	if missing != "" {
 		for _, name := range ready {
 			setParameterResult(&ops.Status, name, reconfigureAborted,
-				fmt.Sprintf("parameter submission for component %s stopped because target %s was removed", name, missing))
+				fmt.Sprintf("Submission stopped because target %s was removed", missing))
 		}
 		return nil
 	}
@@ -301,7 +300,7 @@ func prepareSubmissions(ops *opsv1alpha1.OpsRequest, names []string, targets map
 func (t reconfigureTarget) submit(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest, name string) error {
 	cp := t.parameter
 	if cp.Status.Phase == parametersv1alpha1.CMergeFailedPhase && !t.canReset(cp.Status.Validation) {
-		message := fmt.Sprintf("cannot submit parameters for component %s while parameter configuration is in %s", name, cp.Status.Phase)
+		message := fmt.Sprintf("Cannot submit changes while parameter configuration is in %s", cp.Status.Phase)
 		if cp.Status.Message != "" {
 			message += ": " + cp.Status.Message
 		}
@@ -321,7 +320,7 @@ func (t reconfigureTarget) canReset(validation *parametersv1alpha1.ParameterVali
 }
 
 // result reports the component outcome and any submitted changes that still need to be restored.
-func (t reconfigureTarget) result(name string, snapshot *opsv1alpha1.LastParameters,
+func (t reconfigureTarget) result(snapshot *opsv1alpha1.LastParameters,
 	previous opsv1alpha1.OpsRequestComponentStatus) (reason, message string, rollbackKeys map[string]bool) {
 	if previous.Reason == reconfigureAborted {
 		return reconfigureAborted, previous.Message, nil
@@ -331,7 +330,7 @@ func (t reconfigureTarget) result(name string, snapshot *opsv1alpha1.LastParamet
 	}
 	cp := t.parameter
 	if cp == nil {
-		return reconfigureAborted, fmt.Sprintf("component %s parameter configuration no longer exists", name), nil
+		return reconfigureAborted, parameterConfigurationMissing, nil
 	}
 	current := t.values(cp.Spec.Desired)
 	expected := t.submittedValues()
@@ -344,7 +343,7 @@ func (t reconfigureTarget) result(name string, snapshot *opsv1alpha1.LastParamet
 			if restored {
 				return reconfigureRejected, previous.Message, nil
 			}
-			return reconfigureAborted, fmt.Sprintf("parameter values submitted for component %s were overwritten before recovery", name), nil
+			return reconfigureAborted, parameterValuesOverwritten, nil
 		}
 	}
 	if cp.Generation != cp.Status.ObservedGeneration {
@@ -359,7 +358,7 @@ func (t reconfigureTarget) result(name string, snapshot *opsv1alpha1.LastParamet
 		}
 	}
 	if !reflect.DeepEqual(current, expected) {
-		return reconfigureAborted, fmt.Sprintf("parameter values submitted for component %s were overwritten", name), nil
+		return reconfigureAborted, parameterValuesOverwritten, nil
 	}
 	if previous.Reason == reconfigureRejected {
 		return reconfigureRejected, previous.Message, nil
@@ -385,10 +384,23 @@ func (t reconfigureTarget) parameterResult(status *parametersv1alpha1.ComponentP
 	case parametersv1alpha1.CFinishedPhase:
 		return reconfigureSucceeded, ""
 	case parametersv1alpha1.CMergeFailedPhase, parametersv1alpha1.CFailedAndPausePhase:
-		return opsv1alpha1.ReasonReconfigureFailed, status.Message
+		return opsv1alpha1.ReasonReconfigureFailed, reconfigureFailureMessage(status)
 	default:
 		return reconfigureSubmitted, ""
 	}
+}
+
+func reconfigureFailureMessage(status *parametersv1alpha1.ComponentParameterStatus) string {
+	if status.Message != "" {
+		return status.Message
+	}
+	if status.Phase == parametersv1alpha1.CMergeFailedPhase {
+		return "Failed to merge configuration changes"
+	}
+	if name, message := parameters.CurrentExecutionError(status); message != "" {
+		return name + ": " + message
+	}
+	return "Failed to apply configuration changes"
 }
 
 func validateReconfigure(reconfigure opsv1alpha1.Reconfigure) error {
@@ -515,6 +527,10 @@ const (
 	reconfigureBlocked   = "ReconfigureBlocked"
 	reconfigureAborted   = "ReconfigureAborted"
 	reconfigureRejected  = "ReconfigureRejected"
+
+	componentNoLongerTargeted     = "Component is no longer targeted"
+	parameterConfigurationMissing = "Parameter configuration no longer exists"
+	parameterValuesOverwritten    = "Submitted parameter values were overwritten"
 )
 
 func setParameterResult(status *opsv1alpha1.OpsRequestStatus, name, reason, message string) {

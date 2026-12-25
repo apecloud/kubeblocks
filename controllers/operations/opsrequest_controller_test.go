@@ -1833,6 +1833,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
 		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureAborted"))
+		g.Expect(ops.Status.Components["db"].Message).To(Equal("Cannot submit changes while parameter configuration is in MergeFailed: unknown parameter bad_key"))
 	})
 
 	t.Run("publishes both submissions when entering Running", func(t *testing.T) {
@@ -1906,6 +1907,45 @@ func TestReconfigureSubmission(t *testing.T) {
 		g.Expect(ops.Status.Components["peer"].Message).To(BeEmpty())
 		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureFailed"))
 		g.Expect(ops.Status.Components["db"].Message).To(Equal("reload failed"))
+	})
+
+	t.Run("execution failures report only current configuration errors and leave submitted values intact", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db, peer := parameter("db", 1), parameter("peer", 1)
+		r, _, ops := start(t, db, peer)
+		reconcileOwnerTest(t, r, ops)
+		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+			cp.Generation++
+			g.Expect(r.Update(ctx, cp)).To(Succeed())
+			revision := "2"
+			if cp == peer {
+				// The failed item was unchanged by the current request.
+				revision = "1"
+			}
+			cp.Status = parametersv1alpha1.ComponentParameterStatus{
+				ObservedGeneration: cp.Generation,
+				Phase:              parametersv1alpha1.CFailedAndPausePhase,
+				ConfigurationItemStatus: []parametersv1alpha1.ConfigTemplateItemDetailStatus{{
+					Name:            "mysql-config",
+					Phase:           parametersv1alpha1.CFailedAndPausePhase,
+					UpdateRevision:  revision,
+					ReconcileDetail: &parametersv1alpha1.ReconcileDetail{CurrentRevision: revision, ErrMessage: "reload failed"},
+				}},
+			}
+			g.Expect(r.Status().Update(ctx, cp)).To(Succeed())
+		}
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+		g.Expect(ops.Status.Components["db"].Message).To(Equal("mysql-config: reload failed"))
+		g.Expect(ops.Status.Components["peer"].Message).To(Equal("Failed to apply configuration changes"))
+		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
+			submitted := cp.Spec.Desired.DeepCopy()
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+			g.Expect(cp.Spec.Desired).To(Equal(submitted))
+		}
 	})
 
 	t.Run("rollback waits for the rejection to be saved", func(t *testing.T) {
@@ -1995,6 +2035,41 @@ func TestReconfigureSubmission(t *testing.T) {
 		g.Expect(ops.Status.Components["db"].Message).To(ContainSubstring("invalid max_connections"))
 		g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureSucceeded"))
 		g.Expect(meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)).To(HaveField("Message", opsv1alpha1.NewFailedCondition(ops, nil).Message))
+	})
+
+	t.Run("a later edit is preserved after rollback while another target is pending", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db, peer := parameter("db", 1), parameter("peer", 1)
+		r, _, ops := start(t, db, peer)
+		reconcileOwnerTest(t, r, ops)
+		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+			cp.Generation++
+			g.Expect(r.Update(ctx, cp)).To(Succeed())
+		}
+		rejectMaxConnections(t, r.Client, db)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureRejected"))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired).To(BeNil())
+
+		db.Spec.Desired = &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{"max_connections": ptr.To("500")}}
+		db.Generation++
+		g.Expect(r.Update(ctx, db)).To(Succeed())
+		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
+			cp.Status = parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: cp.Generation, Phase: parametersv1alpha1.CFinishedPhase}
+			g.Expect(r.Status().Update(ctx, cp)).To(Succeed())
+		}
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureAborted"))
+		g.Expect(ops.Status.Components["db"].Message).To(Equal("Submitted parameter values were overwritten"))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("500")))
 	})
 
 	t.Run("a missing ComponentParameter fails preparation without saving partial values", func(t *testing.T) {
@@ -2252,6 +2327,7 @@ func TestReconfigureSubmission(t *testing.T) {
 			if next == "external reset" {
 				g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
 				g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureAborted"))
+				g.Expect(ops.Status.Components["db"].Message).To(Equal("Submitted parameter values were overwritten"))
 			} else {
 				g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
 				g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureRejected"))

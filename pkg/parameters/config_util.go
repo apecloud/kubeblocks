@@ -186,6 +186,23 @@ func GetUpdatedParametersReconciledPhase(configMap *corev1.ConfigMap,
 	return status.Phase
 }
 
+// CurrentExecutionError returns the first configuration item and execution error
+// for the observed generation, or two empty strings if none is available.
+func CurrentExecutionError(status *parametersv1alpha1.ComponentParameterStatus) (name, message string) {
+	// Unchanged items can still report failures from an earlier generation.
+	revision := strconv.FormatInt(status.ObservedGeneration, 10)
+	for _, item := range status.ConfigurationItemStatus {
+		if item.Phase != parametersv1alpha1.CFailedAndPausePhase || item.UpdateRevision != revision {
+			continue
+		}
+		detail := item.ReconcileDetail
+		if detail != nil && detail.CurrentRevision == revision && detail.ErrMessage != "" {
+			return item.Name, detail.ErrMessage
+		}
+	}
+	return "", ""
+}
+
 func resolveParametersDef(paramsDefs []*parametersv1alpha1.ParametersDefinition, fileName string) *parametersv1alpha1.ParametersDefinition {
 	pos := generics.FindFirstFunc(paramsDefs, func(paramsDef *parametersv1alpha1.ParametersDefinition) bool {
 		return paramsDef.Spec.FileName == fileName

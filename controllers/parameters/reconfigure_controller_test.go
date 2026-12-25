@@ -52,7 +52,6 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/render"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	"github.com/apecloud/kubeblocks/pkg/operations"
-	opsutil "github.com/apecloud/kubeblocks/pkg/operations/util"
 	"github.com/apecloud/kubeblocks/pkg/parameters"
 	parameterscore "github.com/apecloud/kubeblocks/pkg/parameters/core"
 	testapps "github.com/apecloud/kubeblocks/pkg/testutil/apps"
@@ -640,7 +639,6 @@ var _ = Describe("Reconfigure Controller", func() {
 					ComponentOps: opsv1alpha1.ComponentOps{ComponentName: componentName},
 					Parameters:   []opsv1alpha1.ParameterPair{{Key: "enabled"}},
 				}}
-				opsutil.SetOpsRequestToCluster(cluster, []opsv1alpha1.OpsRecorder{{Name: ops.Name}})
 				tpl := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: template.Template, Namespace: namespace}, Data: cm.Data}
 				cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(cp, ops, its).
 					WithObjects(cm, cluster, cp, component, definition, pd, its, ops, tpl).Build()

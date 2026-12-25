@@ -422,7 +422,6 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 			},
 		},
 	}
-	opsutil.SetOpsRequestToCluster(cluster, []opsv1alpha1.OpsRecorder{{Name: ops.Name}})
 	cp := &parametersv1alpha1.ComponentParameter{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      parameterscore.GenerateComponentConfigurationName(cluster.Name, "mysql"),
@@ -580,7 +579,6 @@ func TestReconfigureSubmissionPreconditions(t *testing.T) {
 	action := &reconfigureAction{}
 	start := func(t *testing.T, resource *OpsResource) {
 		t.Helper()
-		opsutil.SetOpsRequestToCluster(cluster, []opsv1alpha1.OpsRecorder{{Name: resource.OpsRequest.Name}})
 		if err := patchOpsRequestToCreating(reqCtx, cli, resource, action); err != nil {
 			t.Fatal(err)
 		}

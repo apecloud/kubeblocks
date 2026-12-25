@@ -39,7 +39,6 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	"github.com/apecloud/kubeblocks/pkg/controller/sharding"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
-	opsutil "github.com/apecloud/kubeblocks/pkg/operations/util"
 	"github.com/apecloud/kubeblocks/pkg/parameters"
 	parameterscore "github.com/apecloud/kubeblocks/pkg/parameters/core"
 )
@@ -146,10 +145,6 @@ func (r *reconfigureAction) reconcileTargets(ctx context.Context, cli client.Cli
 		return opsv1alpha1.OpsFailedPhase, "missing previous parameter settings", nil
 	}
 
-	canRollback, err := hasReconfigureQueueEntry(resource)
-	if err != nil {
-		return "", "", err
-	}
 	names, targets, err := r.loadTargets(ctx, cli, resource)
 	if err != nil {
 		return "", "", err
@@ -161,7 +156,7 @@ func (r *reconfigureAction) reconcileTargets(ctx context.Context, cli client.Cli
 		message := fmt.Sprintf("component %s is no longer targeted", name)
 		if target, found := targets[name]; found {
 			var err error
-			state, message, err = r.reconcileTarget(ctx, cli, resource, name, target, canRollback)
+			state, message, err = r.reconcileTarget(ctx, cli, resource, name, target)
 			if err != nil {
 				return "", "", err
 			}
@@ -326,18 +321,8 @@ func (t reconfigureTarget) canReset(validation *parametersv1alpha1.ParameterVali
 	return len(t.assignments) == 0 && (validation == nil || len(parameterValidationMessages(validation, t.keys)) > 0)
 }
 
-// A terminal status write can retry after the next request has started.
-func hasReconfigureQueueEntry(resource *OpsResource) (bool, error) {
-	queue, err := opsutil.GetOpsRequestSliceFromCluster(resource.Cluster)
-	if err != nil {
-		return false, err
-	}
-	index, _ := GetOpsRecorderFromSlice(queue, resource.OpsRequest.Name)
-	return index >= 0, nil
-}
-
 func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Client, resource *OpsResource,
-	name string, target reconfigureTarget, canRollback bool) (reconfigureTargetState, string, error) {
+	name string, target reconfigureTarget) (reconfigureTargetState, string, error) {
 	ops := resource.OpsRequest
 	result := ops.Status.Components[name]
 	if result.Reason == parameterConflict {
@@ -355,7 +340,7 @@ func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Clie
 	expected := target.submittedValues()
 	// A rollback can be visible before Parameters observes it.
 	var owned map[string]bool
-	if result.Reason == parameterValidationFailed || (canRollback && cp.Status.Validation != nil) {
+	if result.Reason == parameterValidationFailed || cp.Status.Validation != nil {
 		var restored bool
 		owned, restored = matchingParameterChanges(current, expected, snapshot, target.keys)
 		if result.Reason == parameterValidationFailed && len(owned) == 0 {
@@ -368,7 +353,7 @@ func (r *reconfigureAction) reconcileTarget(ctx context.Context, cli client.Clie
 	if cp.Generation != cp.Status.ObservedGeneration {
 		return targetWaiting, "", nil
 	}
-	if canRollback && len(owned) > 0 {
+	if len(owned) > 0 {
 		if failures := target.submittedParameterErrors(cp, owned); len(failures) > 0 {
 			return rollbackRejectedParameters(ctx, cli, resource, name, cp, owned, failures)
 		}

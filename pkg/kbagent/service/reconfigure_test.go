@@ -252,6 +252,27 @@ var _ = Describe("reconfigure", func() {
 			Expect(rsp.Message).To(Equal("exit code: 1: failed"))
 		})
 
+		It("interprets exit codes only when dispatched to Reconfigure", func() {
+			const script = "printf disconnected >&2; exit 1"
+			action.Exec.Args = []string{script, "--"}
+			_, err := blockingCallAction(ctx, &action, nil, req.Arguments[0], nil)
+			Expect(errors.Is(err, proto.ErrFailed)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("exit code: 1"))
+
+			rsp := run(script)
+			Expect(rsp.Error).To(Equal("unknown"))
+			Expect(rsp.Message).To(Equal("disconnected"))
+		})
+
+		It("keeps the ordinary non-blocking timeout message", func() {
+			action.Name = "backup"
+			action.NonBlocking = true
+			action.TimeoutSeconds = 1
+			rsp := run("echo pending >&2; sleep 10")
+			Expect(rsp.Error).To(Equal("timedOut"))
+			Expect(rsp.Message).To(Equal(proto.ErrTimedOut.Error()))
+		})
+
 		It("checks file preconditions before invoking Exec", func() {
 			req.Parameters = map[string]string{configFilesCreated: filepath.Join(GinkgoT().TempDir(), "missing")}
 			Expect(run("exit 112").Error).To(Equal("preconditionFailed"))

@@ -369,6 +369,40 @@ func checkSelectedReload(t *testing.T, child bool, selector kbappsv1.TargetPodSe
 	}
 }
 
+func TestReloadActionMessage(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		for _, tc := range []struct{ action, message, want string }{
+			{"reconfigure-user-main", "reload refused", "reload refused"},
+			{"backup", "private command output", "The reconfigure action failed."},
+			{"reconfigure-custom", "private stderr", "The reconfigure action failed."},
+			{"reconfigure-cmpd-other", "unrelated diagnostic", "The reconfigure action failed."},
+		} {
+			t.Run(fmt.Sprintf("InstanceAPI=%t/%s", child, tc.action), func(t *testing.T) {
+				cli, reconcile := newReloadFixture(t, child, 1, true)
+				reconcile(4)
+				markSetStopPodsReady(t, cli)
+				reconcile(4)
+				mock := kbacli.NewMockClient(gomock.NewController(t))
+				kbacli.SetMockClient(mock, nil)
+				t.Cleanup(kbacli.UnsetMockClient)
+				mock.EXPECT().Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{
+					Error: proto.Error2Type(proto.ErrFailed), Message: tc.message,
+				}, nil).AnyTimes()
+				mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+					set.Spec.Configs[0].ConfigHash = ptr.To("B")
+					set.Spec.Configs[0].ReconfigureActionName = tc.action
+				})
+				reconcile(6)
+				want := workloads.ReconfigureStatus{ConfigHash: "B", Result: workloads.ReconfigureFailed, Reason: "ActionFailed", Message: tc.want}
+				assertReloadFailure(t, readSetStop(t, cli).FindInstanceStatus("demo-0").Configs, want)
+				if child {
+					assertReloadFailure(t, listSetStopChildren(t, cli)[0].Status.Configs, want)
+				}
+			})
+		}
+	}
+}
+
 func TestTemplateReconfigureArguments(t *testing.T) {
 	const action = "reconfigure-user-main"
 	for _, child := range []bool{false, true} {

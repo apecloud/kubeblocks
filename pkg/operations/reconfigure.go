@@ -150,12 +150,6 @@ func (r *reconfigureAction) reconcileTargets(ctx context.Context, cli client.Cli
 	if err != nil {
 		return "", "", err
 	}
-	if !canRollback {
-		// A stale Running event must not replace an already persisted terminal result.
-		if err := PatchOpsStatus(ctx, cli, resource, ops.Status.Phase); err != nil {
-			return "", "", err
-		}
-	}
 	names, targets, err := r.loadTargets(ctx, cli, resource)
 	if err != nil {
 		return "", "", err

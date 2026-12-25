@@ -556,7 +556,7 @@ func (s *Scheduler) reconcileReconfigure(backupSchedule *dpv1alpha1.BackupSchedu
 			return intctrlutil.NewErrorf(intctrlutil.ErrorTypeRequeue, "waiting for ops %s finished.", latestOps.Name)
 		}
 		if latestOps.Status.Phase != opsv1alpha1.OpsSucceedPhase {
-			return intctrlutil.NewErrorf(dperrors.ErrorTypeReconfigureFailed, "OpsRequest %s ended in phase %s", latestOps.Name, latestOps.Status.Phase)
+			return intctrlutil.NewErrorf(dperrors.ErrorTypeReconfigureFailed, "ops %s ended in phase %s", latestOps.Name, latestOps.Status.Phase)
 		}
 	}
 	return nil

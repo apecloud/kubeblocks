@@ -91,10 +91,7 @@ func admitOpsRequest(ctx context.Context, cli client.Client, res *OpsResource, b
 	blocked := node.blocked
 	if index >= 0 {
 		if queue[index].InQueue && !blocked {
-			blocked, err = queueBlocked(ctx, cli, op, queue, index, deps)
-			if err != nil {
-				return false, err
-			}
+			blocked = queueBlocked(queue, index, deps)
 		}
 		wait := blocked || len(node.unfinished) > 0
 		if added || queue[index].InQueue != wait {
@@ -110,74 +107,52 @@ func admitOpsRequest(ctx context.Context, cli client.Client, res *OpsResource, b
 	return node.checkPrerequisites(ctx, cli, res)
 }
 
-func queueBlocked(ctx context.Context, reader client.Reader, op *opsv1alpha1.OpsRequest, queue []opsv1alpha1.OpsRecorder,
-	index int, deps map[string]*queueDependencies) (bool, error) {
-	current := queue[index]
-	forced := op.Force() && !op.Spec.EnqueueOnForce
-	for i, other := range queue {
-		if other.InQueue {
-			continue
-		}
-		if stopConflict(current.Type, other.Type) {
-			return true, nil
-		}
-		if !forced {
-			if current.Type == other.Type || (!current.QueueBySelf && !other.QueueBySelf) {
-				return true, nil
-			}
-			continue
-		}
-		// Positional preemption stops at the caller. A forced request that
-		// becomes ready later must not overwrite a holder beyond that boundary.
-		if i > index {
-			conflict, err := conflictsWithLaterHolder(ctx, reader, op, other)
-			if err != nil || conflict {
-				return conflict, err
-			}
-		}
-	}
-	if !inStopQueue(current.Type) {
-		return false, nil
-	}
-	for _, other := range stopQueueOrder(queue, deps) {
-		if other.Name == current.Name {
-			break
-		}
-		if stopConflict(current.Type, other.Type) {
-			return true, nil
-		}
-	}
-	return false, nil
+func bypassesQueue(op *opsv1alpha1.OpsRequest) bool {
+	return op != nil && op.Force() && !op.Spec.EnqueueOnForce
 }
 
-func conflictsWithLaterHolder(ctx context.Context, reader client.Reader, op *opsv1alpha1.OpsRequest, holder opsv1alpha1.OpsRecorder) (bool, error) {
-	if op.Spec.Type == opsv1alpha1.HorizontalScalingType && holder.Type == opsv1alpha1.StartType {
-		return true, nil
+func sameQueue(a, b opsv1alpha1.OpsRecorder) bool {
+	return a.Type == b.Type || (!a.QueueBySelf && !b.QueueBySelf)
+}
+
+// Grants are not reordered. Force can bypass older grants, but a request
+// resuming with a later holder can only overlap it in the cases below.
+func queueBlocked(queue []opsv1alpha1.OpsRecorder, index int, deps map[string]*queueDependencies) bool {
+	current := queue[index]
+	op := deps[current.Name].op
+	for i, holder := range queue {
+		if holder.InQueue {
+			continue
+		}
+		if stopConflict(current.Type, holder.Type) {
+			return true
+		}
+		if !sameQueue(current, holder) {
+			continue
+		}
+		if !bypassesQueue(op) || (i > index && !canRunWithLaterHolder(op, deps[holder.Name].op)) {
+			return true
+		}
 	}
-	if op.Spec.Type != holder.Type {
-		return false, nil
+	return waitsForEarlierRequest(queue, index, deps)
+}
+
+func canRunWithLaterHolder(op, holder *opsv1alpha1.OpsRequest) bool {
+	if holder == nil {
+		return false
 	}
-	other := &opsv1alpha1.OpsRequest{}
-	if err := reader.Get(ctx, client.ObjectKey{Namespace: op.Namespace, Name: holder.Name}, other); err != nil {
-		return false, client.IgnoreNotFound(err)
+	if ha := op.Annotations[constant.DisableHAAnnotationKey]; ha != "" && ha == holder.Annotations[constant.DisableHAAnnotationKey] {
+		return false
 	}
 	switch op.Spec.Type {
-	case opsv1alpha1.RestartType:
-		return hasIntersectionCompOpsList(newComponentOpsHelper(op.Spec.RestartList).componentOpsSet, other.Spec.RestartList), nil
-	case opsv1alpha1.VerticalScalingType:
-		return hasIntersectionCompOpsList(newComponentOpsHelper(op.Spec.VerticalScalingList).componentOpsSet, other.Spec.VerticalScalingList), nil
 	case opsv1alpha1.HorizontalScalingType:
-		return hasIntersectionCompOpsList(newComponentOpsHelper(op.Spec.HorizontalScalingList).componentOpsSet, other.Spec.HorizontalScalingList), nil
-	case opsv1alpha1.UpgradeType:
-		return op.Spec.Upgrade != nil && other.Spec.Upgrade != nil &&
-			hasIntersectionCompOpsList(newComponentOpsHelper(op.Spec.Upgrade.Components).componentOpsSet, other.Spec.Upgrade.Components), nil
+		return holder.Spec.Type == opsv1alpha1.VerticalScalingType
+	case opsv1alpha1.VerticalScalingType:
+		return holder.Spec.Type == opsv1alpha1.HorizontalScalingType
+	case opsv1alpha1.StopType:
+		return stopCanAbort(newComponentOpsHelper(op.Spec.StopList), holder)
 	}
-	// Stop scans both sides of its queue record.
-	return false, nil
-}
-
-func inStopQueue(kind opsv1alpha1.OpsType) bool {
-	return kind == opsv1alpha1.StopType || GetOpsManager().OpsMap[kind].QueueWithStop
+	return false
 }
 
 func stopConflict(a, b opsv1alpha1.OpsType) bool {
@@ -232,7 +207,8 @@ func (purpose dependencyPurpose) readPrerequisites(ctx context.Context, reader c
 }
 
 type queueDependencies struct {
-	before     sets.Set[string] // unfinished prerequisites in this Cluster's queue
+	op         *opsv1alpha1.OpsRequest
+	before     sets.Set[string] // transitive predecessors in this Cluster's queue
 	blocked    bool             // in a cycle or waiting for one
 	unfinished []*opsv1alpha1.OpsRequest
 	failed     *opsv1alpha1.OpsRequest
@@ -260,7 +236,7 @@ func (purpose dependencyPurpose) pendingDependencies(ctx context.Context, reader
 			}
 			return node, nil
 		}
-		node := &queueDependencies{}
+		node := &queueDependencies{op: op, before: sets.New[string]()}
 		nodes[name] = node
 		if op.Status.Phase != "" && op.Status.Phase != opsv1alpha1.OpsPendingPhase {
 			return node, nil
@@ -272,7 +248,6 @@ func (purpose dependencyPurpose) pendingDependencies(ctx context.Context, reader
 			node.missing = err
 			return node, client.IgnoreNotFound(err)
 		}
-		node.before = sets.New[string]()
 		nodes[name] = nil // on the active path
 		path = append(path, name)
 		for _, dep := range node.unfinished {
@@ -296,12 +271,8 @@ func (purpose dependencyPurpose) pendingDependencies(ctx context.Context, reader
 	if _, err := visit(current); err != nil {
 		return nil, err
 	}
-	// Only Stop and VolumeExpansion need the other waiters' order.
-	if purpose == forAdmission && !inStopQueue(current.Spec.Type) {
-		return nodes, nil
-	}
 	for _, record := range queue {
-		if purpose == forAdmission && (!record.InQueue || !inStopQueue(record.Type)) {
+		if purpose == forAdmission && !record.InQueue && !bypassesQueue(current) {
 			continue
 		}
 		if _, seen := nodes[record.Name]; seen {
@@ -312,7 +283,7 @@ func (purpose dependencyPurpose) pendingDependencies(ctx context.Context, reader
 			if !apierrors.IsNotFound(err) {
 				return nil, err
 			}
-			nodes[record.Name] = &queueDependencies{}
+			nodes[record.Name] = &queueDependencies{before: sets.New[string]()}
 			continue
 		}
 		if _, err := visit(op); err != nil {
@@ -322,25 +293,44 @@ func (purpose dependencyPurpose) pendingDependencies(ctx context.Context, reader
 	return nodes, nil
 }
 
-// Only Stop and QueueWithStop have a pairwise ordering constraint. Paths
-// through other kinds count, but those kinds get no position.
-func stopQueueOrder(queue []opsv1alpha1.OpsRecorder, deps map[string]*queueDependencies) []opsv1alpha1.OpsRecorder {
-	var order []opsv1alpha1.OpsRecorder
-	remaining := sets.New[string]()
-	for _, record := range queue {
-		if record.InQueue && inStopQueue(record.Type) && deps[record.Name] != nil && !deps[record.Name].blocked {
-			remaining.Insert(record.Name)
+// Preserve the earliest waiter's priority first. For [A, B, C] where A
+// needs C, keeping A before B means C must also precede B. Neither a FIFO
+// edge nor the Stop/VolumeExpansion order may close a dependency cycle.
+func waitsForEarlierRequest(queue []opsv1alpha1.OpsRecorder, index int, deps map[string]*queueDependencies) bool {
+	for i, first := range queue[:index] {
+		if !first.InQueue || deps[first.Name].blocked {
+			continue
+		}
+		for _, next := range queue[i+1:] {
+			if !next.InQueue || deps[next.Name].blocked || deps[first.Name].before.Has(next.Name) {
+				continue
+			}
+			ordinary := sameQueue(first, next) && !bypassesQueue(deps[next.Name].op)
+			if !ordinary && !stopConflict(first.Type, next.Type) {
+				continue
+			}
+			if next.Name == queue[index].Name {
+				return true
+			}
+			addQueuePrecedence(queue, deps, first.Name, next.Name)
 		}
 	}
-	for len(remaining) > 0 {
-		next := slices.IndexFunc(queue, func(record opsv1alpha1.OpsRecorder) bool {
-			return remaining.Has(record.Name) && len(deps[record.Name].before.Intersection(remaining)) == 0
-		})
-		if next < 0 {
-			break
+	return false
+}
+
+// When first precedes next, all waiters that need next inherit the same
+// predecessors. Only queue members participate, including paths via Backup.
+func addQueuePrecedence(queue []opsv1alpha1.OpsRecorder, deps map[string]*queueDependencies, first, next string) {
+	for _, entry := range queue {
+		if !entry.InQueue {
+			continue
 		}
-		order = append(order, queue[next])
-		remaining.Delete(queue[next].Name)
+		before := deps[entry.Name].before
+		if entry.Name == next || before.Has(next) {
+			before.Insert(first)
+			for name := range deps[first].before {
+				before.Insert(name)
+			}
+		}
 	}
-	return order
 }

@@ -147,7 +147,7 @@ func TestOpsQueueStopOrderThroughBackup(t *testing.T) {
 	}{
 		{"earlier stop", "", true},
 		{"stop needs volume", "volume", false},
-		{"stop needs later stop", "last", false},
+		{"stop needs later stop", "last", true},
 		{"cycle", "first", false},
 		{"duplicate dependencies", "last,volume,last", false},
 	} {
@@ -225,50 +225,64 @@ func TestOpsQueueConcurrentScopes(t *testing.T) {
 	}
 }
 
-// A later grant is outside a positional Action's scan, even before it
-// advances to Creating. Do not serialize unrelated targets or kinds.
+// An edited dependency may leave a later grant behind a forced waiter.
+// Pending holders count even before their transition to Creating.
 func TestOpsQueueForceAgainstLaterGrant(t *testing.T) {
-	makeOp := func(name string, kind opsv1alpha1.OpsType, target string) *opsv1alpha1.OpsRequest {
-		op := &opsv1alpha1.OpsRequest{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
-			Spec:       opsv1alpha1.OpsRequestSpec{ClusterName: "cluster", Type: kind},
-			Status:     opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsPendingPhase},
-		}
-		component := opsv1alpha1.ComponentOps{ComponentName: target}
-		switch kind {
-		case opsv1alpha1.RestartType:
-			op.Spec.RestartList = []opsv1alpha1.ComponentOps{component}
-		case opsv1alpha1.HorizontalScalingType:
-			op.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{{ComponentOps: component}}
-		case opsv1alpha1.VerticalScalingType:
-			op.Spec.VerticalScalingList = []opsv1alpha1.VerticalScaling{{ComponentOps: component}}
-		case opsv1alpha1.UpgradeType:
-			op.Spec.Upgrade = &opsv1alpha1.Upgrade{Components: []opsv1alpha1.UpgradeComponent{{ComponentOps: component}}}
-		case opsv1alpha1.StartType:
-			op.Spec.StartList = []opsv1alpha1.ComponentOps{component}
-		}
-		return op
-	}
-	check := func(early, later opsv1alpha1.OpsType, target string, want bool) {
-		t.Helper()
-		g := NewWithT(t)
-		cluster := queueStopTestCluster()
-		op := makeOp("forced", early, "db")
-		op.Spec.Force = true
-		holder := makeOp("later", later, target)
-		opsutil.SetOpsRequestToCluster(cluster, []opsv1alpha1.OpsRecorder{
-			{Name: op.Name, Type: early, InQueue: true}, {Name: holder.Name, Type: later},
+	const (
+		horizontal = opsv1alpha1.HorizontalScalingType
+		vertical   = opsv1alpha1.VerticalScalingType
+		stop       = opsv1alpha1.StopType
+		restart    = opsv1alpha1.RestartType
+	)
+	for _, tc := range []struct {
+		name         string
+		early, later opsv1alpha1.OpsType
+		target, ha   string
+		admit        bool
+	}{
+		{"different components", restart, restart, "aux", "", false},
+		{"scaling during start", horizontal, opsv1alpha1.StartType, "db", "", false},
+		{"scale out and up", horizontal, vertical, "db", "", true},
+		{"scale up and out", vertical, horizontal, "db", "", true},
+		{"shared HA", vertical, horizontal, "db", "ha", false},
+		{"stop supersedes restart", stop, restart, "db", "", true},
+		{"stop outside target", stop, restart, "aux", "", false},
+		{"stop with shared HA", stop, restart, "db", "ha", false},
+		{"stop during upgrade", stop, opsv1alpha1.UpgradeType, "db", "", false},
+		{"stop during rebuild", stop, opsv1alpha1.RebuildInstanceType, "db", "", false},
+		{"reconfigure during restart", opsv1alpha1.ReconfiguringType, restart, "db", "", false},
+		{"reconfigure", opsv1alpha1.ReconfiguringType, opsv1alpha1.ReconfiguringType, "db", "", false},
+		{"expose", opsv1alpha1.ExposeType, opsv1alpha1.ExposeType, "db", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			cluster := queueStopTestCluster()
+			makeOp := func(name string, kind opsv1alpha1.OpsType, target string) *opsv1alpha1.OpsRequest {
+				op := &opsv1alpha1.OpsRequest{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: cluster.Namespace, Annotations: map[string]string{constant.DisableHAAnnotationKey: tc.ha}},
+					Spec:       opsv1alpha1.OpsRequestSpec{ClusterName: cluster.Name, Type: kind},
+					Status:     opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsPendingPhase},
+				}
+				if kind == stop {
+					op.Spec.StopList = []opsv1alpha1.ComponentOps{{ComponentName: target}}
+				}
+				if kind == restart {
+					op.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: target}}
+				}
+				return op
+			}
+			op := makeOp("forced", tc.early, "db")
+			op.Spec.Force = true
+			holder := makeOp("later", tc.later, tc.target)
+			behaviours := GetOpsManager().OpsMap
+			opsutil.SetOpsRequestToCluster(cluster, []opsv1alpha1.OpsRecorder{
+				{Name: op.Name, Type: tc.early, QueueBySelf: behaviours[tc.early].QueueBySelf, InQueue: true},
+				{Name: holder.Name, Type: tc.later, QueueBySelf: behaviours[tc.later].QueueBySelf},
+			})
+			cli := fake.NewClientBuilder().WithScheme(queueStopTestScheme(t)).WithObjects(cluster, op, holder).Build()
+			admitted, err := admitOpsRequest(t.Context(), cli, &OpsResource{Cluster: cluster, OpsRequest: op}, behaviours[tc.early])
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(admitted).To(Equal(tc.admit))
 		})
-		cli := fake.NewClientBuilder().WithScheme(queueStopTestScheme(t)).WithObjects(cluster, op, holder).Build()
-		admitted, err := admitOpsRequest(t.Context(), cli, &OpsResource{Cluster: cluster, OpsRequest: op}, GetOpsManager().OpsMap[early])
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(admitted).To(Equal(want), "%s before %s on %s", early, later, target)
 	}
-	for _, kind := range []opsv1alpha1.OpsType{opsv1alpha1.RestartType, opsv1alpha1.HorizontalScalingType, opsv1alpha1.VerticalScalingType, opsv1alpha1.UpgradeType} {
-		check(kind, kind, "db", false)
-		check(kind, kind, "aux", true)
-	}
-	check(opsv1alpha1.HorizontalScalingType, opsv1alpha1.StartType, "aux", false)
-	check(opsv1alpha1.HorizontalScalingType, opsv1alpha1.VerticalScalingType, "db", true)
-	check(opsv1alpha1.StopType, opsv1alpha1.RestartType, "db", true)
 }

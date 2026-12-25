@@ -248,6 +248,7 @@ func abortEarlierOpsRequestWithSameKind(reqCtx intctrlutil.RequestCtx,
 	}
 	// Keep the handler's original scan boundary. Start and Stop target other
 	// kinds, so they also consider matching requests after their own record.
+	current, _ := GetOpsRecorderFromSlice(opsRequestSlice, opsRes.OpsRequest.Name)
 	var earlierRunningOpsSlice []opsv1alpha1.OpsRecorder
 	for i := range opsRequestSlice {
 		if !slices.Contains(sameKinds, opsRequestSlice[i].Type) {
@@ -255,6 +256,11 @@ func abortEarlierOpsRequestWithSameKind(reqCtx intctrlutil.RequestCtx,
 		}
 		if opsRequestSlice[i].Name == opsRes.OpsRequest.Name {
 			break
+		}
+		// Passing a waiter to satisfy a dependency does not authorize an
+		// ordinary prerequisite to abort that waiter.
+		if i < current && opsRequestSlice[i].InQueue && !bypassesQueue(opsRes.OpsRequest) {
+			continue
 		}
 		earlierRunningOpsSlice = append(earlierRunningOpsSlice, opsRequestSlice[i])
 	}

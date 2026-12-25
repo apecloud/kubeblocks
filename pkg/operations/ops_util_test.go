@@ -20,7 +20,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package operations
 
 import (
-	"fmt"
 	"testing"
 	"time"
 
@@ -371,14 +370,14 @@ var _ = Describe("OpsUtil functions", func() {
 					ReplicaChanger: opsv1alpha1.ReplicaChanger{ReplicaChanges: pointer.Int32(1)},
 				},
 			}, false)
-			ops3 := createHorizontalScaling(clusterName, opsv1alpha1.HorizontalScaling{
-				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: defaultCompName},
-				ScaleOut: &opsv1alpha1.ScaleOut{
-					ReplicaChanger: opsv1alpha1.ReplicaChanger{ReplicaChanges: pointer.Int32(1)},
-				},
-			}, false)
-			ops3.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: fmt.Sprintf("%s,%s", ops1.Name, ops2.Name)}
+			ops3 := testops.NewOpsRequestObj("forced-"+testCtx.GetRandomStr(), testCtx.DefaultNamespace, clusterName, opsv1alpha1.HorizontalScalingType)
+			ops3.Spec.HorizontalScalingList = ops2.Spec.HorizontalScalingList
 			ops3.Spec.Force = true
+			ops3.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: ops1.Name + "," + ops2.Name}
+			ops3 = testops.CreateOpsRequest(ctx, testCtx, ops3)
+			Expect(testapps.ChangeObjStatus(&testCtx, ops3, func() {
+				ops3.Status.Phase = opsv1alpha1.OpsPendingPhase
+			})).Should(Succeed())
 
 			By("resuming a Pending request that acquired its slot before the dependencies were added")
 			queue := []opsv1alpha1.OpsRecorder{

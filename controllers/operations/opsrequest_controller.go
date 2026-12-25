@@ -107,6 +107,8 @@ func (r *OpsRequestReconciler) SetupWithManager(mgr ctrl.Manager, multiClusterMg
 			builder.WithPredicates(predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
 				old, next := e.ObjectOld.(*opsv1alpha1.OpsRequest), e.ObjectNew.(*opsv1alpha1.OpsRequest)
 				return old.Status.Phase != next.Status.Phase ||
+					old.Spec.EnqueueOnForce != next.Spec.EnqueueOnForce ||
+					old.Annotations[constant.DisableHAAnnotationKey] != next.Annotations[constant.DisableHAAnnotationKey] ||
 					old.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] != next.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey]
 			}})).
 		Watches(&appsv1.Cluster{}, handler.EnqueueRequestsFromMapFunc(queuedRequests),
@@ -448,7 +450,7 @@ func (r *OpsRequestReconciler) dependentRequests(ctx context.Context, obj client
 	root := client.ObjectKeyFromObject(obj)
 	clusters := map[string]bool{}
 	trackQueue := func(op *opsv1alpha1.OpsRequest) {
-		if op.Status.Phase == opsv1alpha1.OpsPendingPhase && len(operations.SuccessfulOpsDependencies(op)) > 0 {
+		if op.Status.Phase == opsv1alpha1.OpsPendingPhase || op.Annotations[constant.DisableHAAnnotationKey] != "" {
 			clusters[op.Spec.ClusterName] = true
 		}
 	}
@@ -470,7 +472,7 @@ func (r *OpsRequestReconciler) dependentRequests(ctx context.Context, obj client
 			}
 		}
 	}
-	// An edit can change the Stop/VolumeExpansion order without writing the queue.
+	// An edit can change the order of other waiters without writing the queue.
 	for name := range clusters {
 		cluster := &appsv1.Cluster{}
 		if err := r.Get(ctx, client.ObjectKey{Namespace: root.Namespace, Name: name}, cluster); err != nil {

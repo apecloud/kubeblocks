@@ -276,8 +276,8 @@ func abortEarlierOpsRequestWithSameKind(reqCtx intctrlutil.RequestCtx,
 			continue
 		}
 		if earlierOps.Status.Phase == opsv1alpha1.OpsPendingPhase && len(SuccessfulOpsDependencies(earlierOps)) > 0 {
-			// A forced prerequisite can start before its waiter returns its slot.
-			// Protect explicit successors and isolated cycles regardless of InQueue.
+			// An earlier queue entry can be a successor of this Action.
+			// Leave it and isolated cycles to evaluate their own dependencies.
 			if deps == nil {
 				deps, err = forPreemption.pendingDependencies(reqCtx.Ctx, cli, opsRes, opsRequestSlice)
 				if err != nil {

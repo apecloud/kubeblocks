@@ -236,9 +236,9 @@ var _ = Describe("OpsUtil functions", func() {
 			Expect(opsSlice[0].InQueue).Should(BeFalse())
 			Expect(opsSlice[1].InQueue).Should(BeTrue())
 
-			By("test enqueueOpsRequestToClusterAnnotation function with Reentry")
+			By("test admitOpsRequest function with Reentry")
 			opsBehaviour := opsManager.OpsMap[ops2.Spec.Type]
-			_, _ = enqueueOpsRequestToClusterAnnotation(ctx, k8sClient, opsRes, opsBehaviour)
+			_, _ = admitOpsRequest(ctx, k8sClient, opsRes, opsBehaviour)
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(opsRes.Cluster), cluster)).Should(Succeed())
 			opsSlice, _ = opsutil.GetOpsRequestSliceFromCluster(cluster)
 			Expect(len(opsSlice)).Should(Equal(2))
@@ -380,78 +380,33 @@ var _ = Describe("OpsUtil functions", func() {
 			ops3.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: fmt.Sprintf("%s,%s", ops1.Name, ops2.Name)}
 			ops3.Spec.Force = true
 
-			By("manually add ops3 to cluster annotation first with InQueue=false")
-			ops3Recorder := opsv1alpha1.OpsRecorder{
-				Name:        ops3.Name,
-				Type:        opsv1alpha1.HorizontalScalingType,
-				InQueue:     false,
-				QueueBySelf: false,
+			By("resuming a Pending request that acquired its slot before the dependencies were added")
+			queue := []opsv1alpha1.OpsRecorder{
+				{Name: ops3.Name, Type: ops3.Spec.Type},
+				{Name: ops1.Name, Type: ops1.Spec.Type, InQueue: true},
+				{Name: ops2.Name, Type: ops2.Spec.Type, InQueue: true},
 			}
 			Expect(testapps.ChangeObj(&testCtx, opsRes.Cluster, func(cluster *appsv1.Cluster) {
-				opsutil.SetOpsRequestToCluster(cluster, []opsv1alpha1.OpsRecorder{ops3Recorder})
+				opsutil.SetOpsRequestToCluster(cluster, queue)
 			})).Should(Succeed())
-
-			By("ops2 should be in queue")
-			opsRequestSlice, _ := opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)
-			Expect(len(opsRequestSlice)).Should(Equal(1))
-			Expect(opsRequestSlice[0].Name).Should(Equal(ops3.Name))
-			Expect(opsRequestSlice[0].InQueue).Should(BeFalse())
-
-			By("now create ops1 and add it to cluster annotation after ops2")
-			ops1Recorder := opsv1alpha1.OpsRecorder{
-				Name:        ops1.Name,
-				Type:        opsv1alpha1.HorizontalScalingType,
-				InQueue:     true,
-				QueueBySelf: false,
-			}
-			ops2Recorder := opsv1alpha1.OpsRecorder{
-				Name:        ops2.Name,
-				Type:        opsv1alpha1.HorizontalScalingType,
-				InQueue:     true,
-				QueueBySelf: false,
-			}
-			Expect(testapps.ChangeObj(&testCtx, opsRes.Cluster, func(cluster *appsv1.Cluster) {
-				opsutil.SetOpsRequestToCluster(cluster, []opsv1alpha1.OpsRecorder{ops3Recorder, ops1Recorder, ops2Recorder})
-			})).Should(Succeed())
-
-			By("verify the forced request initially precedes both prerequisites")
-			opsRequestSlice, _ = opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)
-			Expect(len(opsRequestSlice)).Should(Equal(3))
-			Expect(opsRequestSlice[0].Name).Should(Equal(ops3.Name))
-			Expect(opsRequestSlice[1].Name).Should(Equal(ops1.Name))
-			Expect(opsRequestSlice[2].Name).Should(Equal(ops2.Name))
-
-			By("reconcile the forced request")
-			opsRes.OpsRequest = ops3
-			ops3.Status.Phase = opsv1alpha1.OpsPendingPhase
-
 			reqCtx := intctrlutil.RequestCtx{Ctx: testCtx.Ctx}
-			opsBehaviour := GetOpsManager().OpsMap[opsv1alpha1.HorizontalScalingType]
-			opsRecorder, err := enqueueOpsRequestToClusterAnnotation(reqCtx.Ctx, k8sClient, opsRes, opsBehaviour)
+			opsRes.OpsRequest = ops3
+			_, err := GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			Expect(opsRecorder).ShouldNot(BeNil())
+			queue[0].InQueue = true
+			Expect(opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)).To(Equal(queue))
 
-			By("verify both prerequisites are ahead of the forced request")
-			opsRequestSlice, _ = opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)
-			Expect(len(opsRequestSlice)).Should(Equal(3))
-			Expect(opsRequestSlice[0].Name).Should(Equal(ops1.Name))
-			Expect(opsRequestSlice[1].Name).Should(Equal(ops2.Name))
-			Expect(opsRequestSlice[2].Name).Should(Equal(ops3.Name))
-
-			By("verify ops3 has released the queue lock after moving behind its dependent opsRequests")
-			Expect(opsRequestSlice[2].InQueue).Should(BeTrue())
-			Expect(opsRecorder.InQueue).Should(BeTrue())
-
-			By("expect ops1 can be handled now, instead of waiting for the queue lock held by ops3")
+			By("starting the first prerequisite in place")
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ops1), ops1)).To(Succeed())
+			ops1.Status.Phase = opsv1alpha1.OpsPendingPhase
 			opsRes.OpsRequest = ops1
 			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			Expect(opsRes.OpsRequest.Status.Phase).Should(Equal(opsv1alpha1.OpsCreatingPhase))
-			opsRequestSlice, _ = opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)
-			Expect(opsRequestSlice[0].Name).Should(Equal(ops1.Name))
-			Expect(opsRequestSlice[0].InQueue).Should(BeFalse())
-			Expect(opsRequestSlice[2].InQueue).Should(BeTrue())
+			Expect(ops1.Status.Phase).Should(Equal(opsv1alpha1.OpsCreatingPhase))
+			queue[1].InQueue = false
+			Expect(opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)).To(Equal(queue))
 		})
+
 		It("Test the queue lock is not acquired when the dependent opsRequest is still in the queue", func() {
 			By("init operations resources ")
 			opsRes, _, _ := initOperationsResources(compDefName, clusterName)
@@ -482,19 +437,19 @@ var _ = Describe("OpsUtil functions", func() {
 
 			By("reconcile ops2, it must not acquire the queue lock because its dependent is still in the queue")
 			opsRes.OpsRequest = ops2
-			opsRecorder, err := enqueueOpsRequestToClusterAnnotation(reqCtx.Ctx, k8sClient, opsRes, opsBehaviour)
+			admitted, err := admitOpsRequest(reqCtx.Ctx, k8sClient, opsRes, opsBehaviour)
 			Expect(err).ShouldNot(HaveOccurred())
-			Expect(opsRecorder.InQueue).Should(BeTrue())
+			Expect(admitted).Should(BeFalse())
 			opsRequestSlice, _ := opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)
 			Expect(opsRequestSlice[0].InQueue).Should(BeTrue())
 			Expect(opsRequestSlice[1].InQueue).Should(BeTrue())
 
 			By("reconcile ops1, it can acquire the queue lock and be handled")
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ops1), ops1)).To(Succeed())
+			ops1.Status.Phase = opsv1alpha1.OpsPendingPhase
 			opsRes.OpsRequest = ops1
-			for i := 0; i < 2; i++ {
-				_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
-				Expect(err).ShouldNot(HaveOccurred())
-			}
+			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
+			Expect(err).ShouldNot(HaveOccurred())
 			Expect(opsRes.OpsRequest.Status.Phase).Should(Equal(opsv1alpha1.OpsCreatingPhase))
 			opsRequestSlice, _ = opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)
 			Expect(opsRequestSlice[0].Name).Should(Equal(ops1.Name))
@@ -513,8 +468,11 @@ var _ = Describe("OpsUtil functions", func() {
 					ReplicaChanger: opsv1alpha1.ReplicaChanger{ReplicaChanges: pointer.Int32(1)},
 				},
 			}, false)
-			// the dependent opsRequest has been completed, so it is not in the queue anymore.
-			ops1.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] = "completed-ops"
+			completed := createHorizontalScaling(clusterName, ops1.Spec.HorizontalScalingList[0], false)
+			Expect(testapps.ChangeObjStatus(&testCtx, completed, func() {
+				completed.Status.Phase = opsv1alpha1.OpsSucceedPhase
+			})).Should(Succeed())
+			ops1.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] = completed.Name
 
 			Expect(testapps.ChangeObj(&testCtx, opsRes.Cluster, func(cluster *appsv1.Cluster) {
 				opsutil.SetOpsRequestToCluster(cluster, []opsv1alpha1.OpsRecorder{
@@ -525,7 +483,7 @@ var _ = Describe("OpsUtil functions", func() {
 			reqCtx := intctrlutil.RequestCtx{Ctx: testCtx.Ctx}
 			opsBehaviour := GetOpsManager().OpsMap[opsv1alpha1.HorizontalScalingType]
 			opsRes.OpsRequest = ops1
-			_, err := enqueueOpsRequestToClusterAnnotation(reqCtx.Ctx, k8sClient, opsRes, opsBehaviour)
+			_, err := admitOpsRequest(reqCtx.Ctx, k8sClient, opsRes, opsBehaviour)
 			Expect(err).ShouldNot(HaveOccurred())
 			opsRequestSlice, _ := opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)
 			Expect(opsRequestSlice).Should(HaveLen(1))

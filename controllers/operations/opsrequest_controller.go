@@ -470,8 +470,7 @@ func (r *OpsRequestReconciler) dependentRequests(ctx context.Context, obj client
 			}
 		}
 	}
-	// An edit can change who needs a slot without writing the queue.
-	// Wake both waiters and holders that may now have to yield.
+	// An edit can change the Stop/VolumeExpansion order without writing the queue.
 	for name := range clusters {
 		cluster := &appsv1.Cluster{}
 		if err := r.Get(ctx, client.ObjectKey{Namespace: root.Namespace, Name: name}, cluster); err != nil {

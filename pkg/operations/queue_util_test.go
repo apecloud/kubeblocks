@@ -51,11 +51,11 @@ func TestStopAndVolumeExpansionPreserveQueueOrder(t *testing.T) {
 	}})
 	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
 
-	recorder, err := enqueueOpsRequestToClusterAnnotation(context.Background(), cli, &OpsResource{Cluster: cluster, OpsRequest: stop}, OpsBehaviour{QueueByCluster: true})
+	admitted, err := admitOpsRequest(context.Background(), cli, &OpsResource{Cluster: cluster, OpsRequest: stop}, OpsBehaviour{QueueByCluster: true})
 	if err != nil {
 		t.Fatalf("enqueue Stop after running VolumeExpansion: %v", err)
 	}
-	if !recorder.InQueue {
+	if admitted {
 		t.Fatal("Stop bypassed VolumeExpansion")
 	}
 	queue, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
@@ -83,11 +83,11 @@ func TestVolumeExpansionWaitsForStopButOtherQueueBySelfOpsRemainUnchanged(t *tes
 	}})
 	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
 
-	veRecorder, err := enqueueOpsRequestToClusterAnnotation(context.Background(), cli, &OpsResource{Cluster: cluster, OpsRequest: ve}, GetOpsManager().OpsMap[opsv1alpha1.VolumeExpansionType])
+	admitted, err := admitOpsRequest(context.Background(), cli, &OpsResource{Cluster: cluster, OpsRequest: ve}, GetOpsManager().OpsMap[opsv1alpha1.VolumeExpansionType])
 	if err != nil {
 		t.Fatalf("enqueue VolumeExpansion after Stop: %v", err)
 	}
-	if !veRecorder.InQueue {
+	if admitted {
 		t.Fatal("VolumeExpansion bypassed Stop")
 	}
 
@@ -95,11 +95,11 @@ func TestVolumeExpansionWaitsForStopButOtherQueueBySelfOpsRemainUnchanged(t *tes
 		ObjectMeta: metav1.ObjectMeta{Name: "expose", Namespace: cluster.Namespace},
 		Spec:       opsv1alpha1.OpsRequestSpec{ClusterName: cluster.Name, Type: opsv1alpha1.ExposeType},
 	}
-	otherRecorder, err := enqueueOpsRequestToClusterAnnotation(context.Background(), cli, &OpsResource{Cluster: cluster, OpsRequest: other}, OpsBehaviour{QueueBySelf: true})
+	otherAdmitted, err := admitOpsRequest(context.Background(), cli, &OpsResource{Cluster: cluster, OpsRequest: other}, OpsBehaviour{QueueBySelf: true})
 	if err != nil {
 		t.Fatalf("enqueue other QueueBySelf operation after Stop: %v", err)
 	}
-	if otherRecorder.InQueue {
+	if !otherAdmitted {
 		t.Fatal("Stop changed the queue relationship for other QueueBySelf operations")
 	}
 }
@@ -176,9 +176,9 @@ func TestOpsQueueStopOrderThroughBackup(t *testing.T) {
 			opsutil.SetOpsRequestToCluster(cluster, queue)
 			cli := builder.WithObjects(cluster).Build()
 			reconcile := func() {
-				slot, err := enqueueOpsRequestToClusterAnnotation(t.Context(), cli, &OpsResource{Cluster: cluster, OpsRequest: volume}, GetOpsManager().OpsMap[volume.Spec.Type])
+				admitted, err := admitOpsRequest(t.Context(), cli, &OpsResource{Cluster: cluster, OpsRequest: volume}, GetOpsManager().OpsMap[volume.Spec.Type])
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(slot.InQueue).To(Equal(tc.wait))
+				g.Expect(admitted).To(Equal(!tc.wait))
 			}
 			reconcile()
 			rv := cluster.ResourceVersion
@@ -218,9 +218,57 @@ func TestOpsQueueConcurrentScopes(t *testing.T) {
 		}
 		g.Expect(cli.Create(t.Context(), op)).To(Succeed())
 		for range 2 {
-			slot, err := enqueueOpsRequestToClusterAnnotation(t.Context(), cli, &OpsResource{Cluster: cluster, OpsRequest: op}, GetOpsManager().OpsMap[tc.kind])
+			admitted, err := admitOpsRequest(t.Context(), cli, &OpsResource{Cluster: cluster, OpsRequest: op}, GetOpsManager().OpsMap[tc.kind])
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(slot.InQueue).To(Equal(tc.wait), tc.name)
+			g.Expect(admitted).To(Equal(!tc.wait), tc.name)
 		}
 	}
+}
+
+// A later grant is outside a positional Action's scan, even before it
+// advances to Creating. Do not serialize unrelated targets or kinds.
+func TestOpsQueueForceAgainstLaterGrant(t *testing.T) {
+	makeOp := func(name string, kind opsv1alpha1.OpsType, target string) *opsv1alpha1.OpsRequest {
+		op := &opsv1alpha1.OpsRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec:       opsv1alpha1.OpsRequestSpec{ClusterName: "cluster", Type: kind},
+			Status:     opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsPendingPhase},
+		}
+		component := opsv1alpha1.ComponentOps{ComponentName: target}
+		switch kind {
+		case opsv1alpha1.RestartType:
+			op.Spec.RestartList = []opsv1alpha1.ComponentOps{component}
+		case opsv1alpha1.HorizontalScalingType:
+			op.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{{ComponentOps: component}}
+		case opsv1alpha1.VerticalScalingType:
+			op.Spec.VerticalScalingList = []opsv1alpha1.VerticalScaling{{ComponentOps: component}}
+		case opsv1alpha1.UpgradeType:
+			op.Spec.Upgrade = &opsv1alpha1.Upgrade{Components: []opsv1alpha1.UpgradeComponent{{ComponentOps: component}}}
+		case opsv1alpha1.StartType:
+			op.Spec.StartList = []opsv1alpha1.ComponentOps{component}
+		}
+		return op
+	}
+	check := func(early, later opsv1alpha1.OpsType, target string, want bool) {
+		t.Helper()
+		g := NewWithT(t)
+		cluster := queueStopTestCluster()
+		op := makeOp("forced", early, "db")
+		op.Spec.Force = true
+		holder := makeOp("later", later, target)
+		opsutil.SetOpsRequestToCluster(cluster, []opsv1alpha1.OpsRecorder{
+			{Name: op.Name, Type: early, InQueue: true}, {Name: holder.Name, Type: later},
+		})
+		cli := fake.NewClientBuilder().WithScheme(queueStopTestScheme(t)).WithObjects(cluster, op, holder).Build()
+		admitted, err := admitOpsRequest(t.Context(), cli, &OpsResource{Cluster: cluster, OpsRequest: op}, GetOpsManager().OpsMap[early])
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(admitted).To(Equal(want), "%s before %s on %s", early, later, target)
+	}
+	for _, kind := range []opsv1alpha1.OpsType{opsv1alpha1.RestartType, opsv1alpha1.HorizontalScalingType, opsv1alpha1.VerticalScalingType, opsv1alpha1.UpgradeType} {
+		check(kind, kind, "db", false)
+		check(kind, kind, "aux", true)
+	}
+	check(opsv1alpha1.HorizontalScalingType, opsv1alpha1.StartType, "aux", false)
+	check(opsv1alpha1.HorizontalScalingType, opsv1alpha1.VerticalScalingType, "db", true)
+	check(opsv1alpha1.StopType, opsv1alpha1.RestartType, "db", true)
 }

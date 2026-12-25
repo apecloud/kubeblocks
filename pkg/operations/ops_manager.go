@@ -20,13 +20,13 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package operations
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -113,22 +113,7 @@ func (opsMgr *OpsManager) doPreConditionAndTransPhaseToCreating(reqCtx intctrlut
 	cli client.Client,
 	opsRes *OpsResource,
 	opsBehaviour OpsBehaviour) error {
-	if opsBehaviour.QueueByCluster || opsBehaviour.QueueBySelf {
-		record, err := enqueueOpsRequestToClusterAnnotation(reqCtx.Ctx, cli, opsRes, opsBehaviour)
-		if err != nil {
-			return err
-		}
-		if record != nil && record.InQueue {
-			return nil
-		}
-	} else if len(SuccessfulOpsDependencies(opsRes.OpsRequest)) != 0 {
-		deps, err := forAdmission.pendingDependencies(reqCtx.Ctx, cli, opsRes, nil)
-		if err != nil || deps[opsRes.OpsRequest.Name].blocked {
-			return err
-		}
-	}
-	// validate if the dependent ops have been successful
-	pass, err := opsMgr.validateDependOnSuccessfulOps(reqCtx, cli, opsRes)
+	pass, err := admitOpsRequest(reqCtx.Ctx, cli, opsRes, opsBehaviour)
 	if err != nil || !pass {
 		return err
 	}
@@ -229,29 +214,24 @@ func (opsMgr *OpsManager) handleOpsCompleted(reqCtx intctrlutil.RequestCtx,
 	return PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsRequestPhase, completedCondition)
 }
 
-// validateDependOnSuccessfulOps checks whether all prerequisites have succeeded.
-func (opsMgr *OpsManager) validateDependOnSuccessfulOps(reqCtx intctrlutil.RequestCtx,
-	cli client.Client,
-	opsRes *OpsResource) (bool, error) {
-	unfinished, failed, err := forAdmission.readPrerequisites(reqCtx.Ctx, cli, opsRes.OpsRequest)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return false, intctrlutil.NewFatalError(err.Error())
-		}
-		return false, err
+// Apply direct dependency results only after the queue allows this request to
+// evaluate them. Use the same observation that determined its grant.
+func (node *queueDependencies) checkPrerequisites(ctx context.Context, cli client.Client, opsRes *OpsResource) (bool, error) {
+	if node.missing != nil {
+		return false, intctrlutil.NewFatalError(node.missing.Error())
 	}
-	if failed != nil {
+	if failed := node.failed; failed != nil {
 		condition := &metav1.Condition{
 			Type:    opsv1alpha1.ConditionTypeCancelled,
 			Status:  metav1.ConditionTrue,
 			Reason:  opsv1alpha1.ReasonOpsCancelByController,
 			Message: fmt.Sprintf("Required OpsRequest %q ended in phase %s", failed.Name, failed.Status.Phase),
 		}
-		return false, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsCancelledPhase, condition)
+		return false, PatchOpsStatus(ctx, cli, opsRes, opsv1alpha1.OpsCancelledPhase, condition)
 	}
 
 	// Register wake-ups only after ruling out cancellation or a missing prerequisite.
-	for _, ops := range unfinished {
+	for _, ops := range node.unfinished {
 		var related []string
 		if names := ops.Annotations[constant.RelatedOpsAnnotationKey]; names != "" {
 			related = strings.Split(names, ",")
@@ -263,11 +243,11 @@ func (opsMgr *OpsManager) validateDependOnSuccessfulOps(reqCtx intctrlutil.Reque
 			ops.Annotations = map[string]string{}
 		}
 		ops.Annotations[constant.RelatedOpsAnnotationKey] = strings.Join(append(related, opsRes.OpsRequest.Name), ",")
-		if err := cli.Update(reqCtx.Ctx, ops); err != nil {
+		if err := cli.Update(ctx, ops); err != nil {
 			return false, err
 		}
 	}
-	return len(unfinished) == 0, nil
+	return len(node.unfinished) == 0, nil
 }
 
 // opsTimeout returns zero and false when the request has no deadline.

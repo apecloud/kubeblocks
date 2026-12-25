@@ -54,122 +54,126 @@ func RemoveFromQueue(ctx context.Context, cli client.Client, cluster *appsv1.Clu
 	return opsutil.UpdateClusterOpsAnnotations(ctx, cli, cluster, slices.Delete(queue, index, index+1))
 }
 
-// Only the Pending request being reconciled may acquire or return its slot.
-func enqueueOpsRequestToClusterAnnotation(ctx context.Context, cli client.Client, res *OpsResource, behaviour OpsBehaviour) (*opsv1alpha1.OpsRecorder, error) {
+// Keep the order used by Action for preemption. A Pending request can
+// change only its own grant, and never holds one while waiting for success.
+func admitOpsRequest(ctx context.Context, cli client.Client, res *OpsResource, behaviour OpsBehaviour) (bool, error) {
 	op := res.OpsRequest
 	if !op.DeletionTimestamp.IsZero() {
-		return nil, nil
+		return false, nil
 	}
-	queue, err := opsutil.GetOpsRequestSliceFromCluster(res.Cluster)
-	if err != nil {
-		return nil, err
-	}
-	before := slices.Clone(queue)
-	index, _ := GetOpsRecorderFromSlice(queue, op.Name)
-	if index < 0 {
-		if len(queue) >= opsRequestQueueLimitSize {
-			return nil, intctrlutil.NewFatalError(fmt.Sprintf("The opsRequest queue is limited to a size of %d", opsRequestQueueLimitSize))
+	var queue []opsv1alpha1.OpsRecorder
+	index := -1
+	added := false
+	if behaviour.QueueByCluster || behaviour.QueueBySelf {
+		var err error
+		queue, err = opsutil.GetOpsRequestSliceFromCluster(res.Cluster)
+		if err != nil {
+			return false, err
 		}
-		index = len(queue)
-		queue = append(queue, opsv1alpha1.OpsRecorder{
-			Name: op.Name, Type: op.Spec.Type, QueueBySelf: behaviour.QueueBySelf, InQueue: true,
-		})
+		index, _ = GetOpsRecorderFromSlice(queue, op.Name)
+		if index < 0 {
+			if len(queue) >= opsRequestQueueLimitSize {
+				return false, intctrlutil.NewFatalError(fmt.Sprintf("The opsRequest queue is limited to a size of %d", opsRequestQueueLimitSize))
+			}
+			added = true
+			index = len(queue)
+			queue = append(queue, opsv1alpha1.OpsRecorder{
+				Name: op.Name, Type: op.Spec.Type, QueueBySelf: behaviour.QueueBySelf, InQueue: true,
+			})
+		}
 	}
 
 	deps, err := forAdmission.pendingDependencies(ctx, cli, res, queue)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	node := deps[op.Name]
-	original := index
-	if !node.blocked && len(node.before) > 0 {
-		index = swapWithDirectPrerequisites(queue, index, SuccessfulOpsDependencies(op), node.before)
+	blocked := node.blocked
+	if index >= 0 {
+		if queue[index].InQueue && !blocked {
+			blocked, err = queueBlocked(ctx, cli, op, queue, index, deps)
+			if err != nil {
+				return false, err
+			}
+		}
+		wait := blocked || len(node.unfinished) > 0
+		if added || queue[index].InQueue != wait {
+			queue[index].InQueue = wait
+			if err := opsutil.UpdateClusterOpsAnnotations(ctx, cli, res.Cluster, queue); err != nil {
+				return false, err
+			}
+		}
 	}
+	if blocked {
+		return false, nil
+	}
+	return node.checkPrerequisites(ctx, cli, res)
+}
+
+func queueBlocked(ctx context.Context, reader client.Reader, op *opsv1alpha1.OpsRequest, queue []opsv1alpha1.OpsRecorder,
+	index int, deps map[string]*queueDependencies) (bool, error) {
 	current := queue[index]
-	current.InQueue = index != original || node.blocked || !canHoldSlot(queue, index, deps)
-	queue[index] = current
-	if !slices.Equal(queue, before) {
-		if err := opsutil.UpdateClusterOpsAnnotations(ctx, cli, res.Cluster, queue); err != nil {
-			return nil, err
-		}
-	}
-	return &current, nil
-}
-
-// Handlers use position to select preemption targets. Preserve the existing
-// direct swaps on retry, but never move records for indirect dependencies.
-func swapWithDirectPrerequisites(queue []opsv1alpha1.OpsRecorder, index int, direct []string, unfinished sets.Set[string]) int {
-	for i := index + 1; i < len(queue); i++ {
-		if unfinished.Has(queue[i].Name) && slices.Contains(direct, queue[i].Name) {
-			queue[index], queue[i] = queue[i], queue[index]
-			index = i
-		}
-	}
-	return index
-}
-
-// Holding a slot is safe if no unfinished prerequisite needs it, even
-// indirectly through another holder or the Stop/VolumeExpansion order.
-func canHoldSlot(queue []opsv1alpha1.OpsRecorder, index int, deps map[string]*queueDependencies) bool {
-	current := queue[index]
-	node := deps[current.Name]
-	if current.InQueue && !node.force && len(node.before) != 0 {
-		return false
-	}
-	order := stopQueueOrder(queue, deps)
-	if current.InQueue && len(slotBlockers(queue, order, current, node.force)) > 0 {
-		return false
-	}
-	if len(node.before) == 0 {
-		return true
-	}
-
-	// Check the same grant on acquisition and retry. Follow only Pending
-	// requests, since started operations no longer need admission.
-	if current.InQueue {
-		queue = slices.Clone(queue)
-		queue[index].InQueue = false
-	}
-	seen := sets.New[string]()
-	work := node.before.UnsortedList()
-	for len(work) > 0 {
-		name := work[0]
-		work = work[1:]
-		if name == current.Name {
-			return false
-		}
-		if seen.Has(name) || !deps[name].pending {
-			continue
-		}
-		seen.Insert(name)
-		work = append(work, deps[name].before.UnsortedList()...)
-		if _, record := GetOpsRecorderFromSlice(queue, name); record.InQueue {
-			work = append(work, slotBlockers(queue, order, record, deps[name].force)...)
-		}
-	}
-	return true
-}
-
-func slotBlockers(queue, order []opsv1alpha1.OpsRecorder, waiter opsv1alpha1.OpsRecorder, force bool) []string {
-	var blockers []string
-	for _, other := range queue {
+	forced := op.Force() && !op.Spec.EnqueueOnForce
+	for i, other := range queue {
 		if other.InQueue {
 			continue
 		}
-		sameScope := waiter.Type == other.Type || (!waiter.QueueBySelf && !other.QueueBySelf)
-		if stopConflict(waiter.Type, other.Type) || (!force && sameScope) {
-			blockers = append(blockers, other.Name)
+		if stopConflict(current.Type, other.Type) {
+			return true, nil
+		}
+		if !forced {
+			if current.Type == other.Type || (!current.QueueBySelf && !other.QueueBySelf) {
+				return true, nil
+			}
+			continue
+		}
+		// Positional preemption stops at the caller. A forced request that
+		// becomes ready later must not overwrite a holder beyond that boundary.
+		if i > index {
+			conflict, err := conflictsWithLaterHolder(ctx, reader, op, other)
+			if err != nil || conflict {
+				return conflict, err
+			}
 		}
 	}
-	for _, other := range order {
-		if other.Name == waiter.Name {
+	if !inStopQueue(current.Type) {
+		return false, nil
+	}
+	for _, other := range stopQueueOrder(queue, deps) {
+		if other.Name == current.Name {
 			break
 		}
-		if stopConflict(waiter.Type, other.Type) {
-			blockers = append(blockers, other.Name)
+		if stopConflict(current.Type, other.Type) {
+			return true, nil
 		}
 	}
-	return blockers
+	return false, nil
+}
+
+func conflictsWithLaterHolder(ctx context.Context, reader client.Reader, op *opsv1alpha1.OpsRequest, holder opsv1alpha1.OpsRecorder) (bool, error) {
+	if op.Spec.Type == opsv1alpha1.HorizontalScalingType && holder.Type == opsv1alpha1.StartType {
+		return true, nil
+	}
+	if op.Spec.Type != holder.Type {
+		return false, nil
+	}
+	other := &opsv1alpha1.OpsRequest{}
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: op.Namespace, Name: holder.Name}, other); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	switch op.Spec.Type {
+	case opsv1alpha1.RestartType:
+		return hasIntersectionCompOpsList(newComponentOpsHelper(op.Spec.RestartList).componentOpsSet, other.Spec.RestartList), nil
+	case opsv1alpha1.VerticalScalingType:
+		return hasIntersectionCompOpsList(newComponentOpsHelper(op.Spec.VerticalScalingList).componentOpsSet, other.Spec.VerticalScalingList), nil
+	case opsv1alpha1.HorizontalScalingType:
+		return hasIntersectionCompOpsList(newComponentOpsHelper(op.Spec.HorizontalScalingList).componentOpsSet, other.Spec.HorizontalScalingList), nil
+	case opsv1alpha1.UpgradeType:
+		return op.Spec.Upgrade != nil && other.Spec.Upgrade != nil &&
+			hasIntersectionCompOpsList(newComponentOpsHelper(op.Spec.Upgrade.Components).componentOpsSet, other.Spec.Upgrade.Components), nil
+	}
+	// Stop scans both sides of its queue record.
+	return false, nil
 }
 
 func inStopQueue(kind opsv1alpha1.OpsType) bool {
@@ -228,10 +232,11 @@ func (purpose dependencyPurpose) readPrerequisites(ctx context.Context, reader c
 }
 
 type queueDependencies struct {
-	before  sets.Set[string] // unfinished prerequisites in this Cluster's queue
-	blocked bool             // in a cycle or waiting for one
-	pending bool
-	force   bool
+	before     sets.Set[string] // unfinished prerequisites in this Cluster's queue
+	blocked    bool             // in a cycle or waiting for one
+	unfinished []*opsv1alpha1.OpsRequest
+	failed     *opsv1alpha1.OpsRequest
+	missing    error
 }
 
 // A started operation still precedes its waiters, but no longer waits on
@@ -260,17 +265,17 @@ func (purpose dependencyPurpose) pendingDependencies(ctx context.Context, reader
 		if op.Status.Phase != "" && op.Status.Phase != opsv1alpha1.OpsPendingPhase {
 			return node, nil
 		}
-		node.pending = true
-		node.force = op.Force() && !op.Spec.EnqueueOnForce
 		// Only the owner applies cancellation or validation errors after admission.
-		unfinished, _, err := purpose.readPrerequisites(ctx, reader, op)
+		var err error
+		node.unfinished, node.failed, err = purpose.readPrerequisites(ctx, reader, op)
 		if err != nil {
+			node.missing = err
 			return node, client.IgnoreNotFound(err)
 		}
 		node.before = sets.New[string]()
 		nodes[name] = nil // on the active path
 		path = append(path, name)
-		for _, dep := range unfinished {
+		for _, dep := range node.unfinished {
 			parent, err := visit(dep)
 			if err != nil {
 				return nil, err
@@ -291,15 +296,13 @@ func (purpose dependencyPurpose) pendingDependencies(ctx context.Context, reader
 	if _, err := visit(current); err != nil {
 		return nil, err
 	}
-	// Additional wait edges come from grants and the Stop/VolumeExpansion
-	// order. Ordinary unrelated waiters cannot block a prerequisite.
-	checkHolders := len(nodes[current.Name].before) != 0
+	// Only Stop and VolumeExpansion need the other waiters' order.
+	if purpose == forAdmission && !inStopQueue(current.Spec.Type) {
+		return nodes, nil
+	}
 	for _, record := range queue {
-		if purpose == forAdmission {
-			checkOrder := inStopQueue(record.Type) && (checkHolders || inStopQueue(current.Spec.Type))
-			if !checkOrder && (!checkHolders || record.InQueue) {
-				continue
-			}
+		if purpose == forAdmission && (!record.InQueue || !inStopQueue(record.Type)) {
+			continue
 		}
 		if _, seen := nodes[record.Name]; seen {
 			continue

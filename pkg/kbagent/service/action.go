@@ -123,14 +123,8 @@ func (s *actionService) handleRequest(ctx context.Context, req *proto.ActionRequ
 	if req.Query && !action.NonBlocking {
 		return nil, errors.Wrap(proto.ErrBadRequest, "query requires a non-blocking action")
 	}
-	// HACK: pre-check for the reconfigure action
 	if !req.Query {
-		if err := checkReconfigure(ctx, req); err != nil {
-			// An untyped filesystem error also encodes as "unknown". Do not
-			// expose its path in the diagnostic.
-			if isReconfigureExec(action) && proto.Error2Type(err) == "unknown" {
-				return nil, reconfigureExecFailure(err, "")
-			}
+		if err := checkReconfigureAction(ctx, action, req); err != nil {
 			return nil, err
 		}
 	}
@@ -236,9 +230,6 @@ func startNonBlockingActionCall(ctx context.Context, action *proto.Action, param
 		noAttemptTimeout := int32(-1)
 		stdout, err := callActionWithRetryCap(
 			actionCtx, action, parameters, arguments, &noAttemptTimeout, retryPolicy, false)
-		if err != nil && errors.Is(actionCtx.Err(), context.DeadlineExceeded) && !isReconfigureExec(action) {
-			err = proto.ErrTimedOut
-		}
 		resultChan <- &asyncResult{
 			err:    err,
 			stdout: bytes.NewBuffer(stdout),
@@ -251,12 +242,7 @@ func startNonBlockingActionCall(ctx context.Context, action *proto.Action, param
 func callActionWithRetryCap(ctx context.Context, action *proto.Action, parameters map[string]string,
 	arguments [][]string, timeout *int32, retryPolicy *proto.RetryPolicy, capTimeout bool) ([]byte, error) {
 	call := func(args []string) ([]byte, error) {
-		out, err := callActionWithRetryOnceCap(ctx, action, parameters, args, timeout, retryPolicy, capTimeout)
-		// Cancellation during retry backoff has no current attempt's stderr.
-		if err != nil && isReconfigureExec(action) && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-			return nil, reconfigureExecFailure(err, "")
-		}
-		return out, err
+		return executeAction(ctx, action, parameters, args, timeout, retryPolicy, capTimeout)
 	}
 	if len(arguments) == 0 {
 		return call(nil)
@@ -274,34 +260,49 @@ func callActionWithRetryCap(ctx context.Context, action *proto.Action, parameter
 	return output.Bytes(), nil
 }
 
-func callActionWithRetryOnceCap(ctx context.Context, action *proto.Action, parameters map[string]string,
+func executeAction(ctx context.Context, action *proto.Action, parameters map[string]string,
 	arguments []string, timeout *int32, retryPolicy *proto.RetryPolicy, capTimeout bool) ([]byte, error) {
-	output, err := blockingCallActionWithTimeoutCap(ctx, action, parameters, arguments, timeout, capTimeout)
-	if err == nil || retryPolicy == nil || retryPolicy.MaxRetries <= 0 {
-		return output, err
+	run := func() *asyncResult {
+		return callActionWithRetryOnceCap(ctx, action, parameters, arguments, timeout, retryPolicy, capTimeout)
+	}
+	if isReconfigureExec(action) {
+		return executeReconfigure(ctx, run)
+	}
+	result := run()
+	if !capTimeout && result.err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil, proto.ErrTimedOut
+	}
+	return result.response()
+}
+
+func callActionWithRetryOnceCap(ctx context.Context, action *proto.Action, parameters map[string]string,
+	arguments []string, timeout *int32, retryPolicy *proto.RetryPolicy, capTimeout bool) *asyncResult {
+	result := blockingCallActionWithTimeoutCap(ctx, action, parameters, arguments, timeout, capTimeout)
+	if result.err == nil || retryPolicy == nil || retryPolicy.MaxRetries <= 0 {
+		return result
 	}
 
 	interval := retryPolicy.RetryInterval
 	for i := 0; i < retryPolicy.MaxRetries; i++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return &asyncResult{err: err}
 		}
 		if interval > 0 {
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return &asyncResult{err: ctx.Err()}
 			case <-time.After(interval):
 			}
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return &asyncResult{err: err}
 		}
-		output, err = blockingCallActionWithTimeoutCap(ctx, action, parameters, arguments, timeout, capTimeout)
-		if err == nil {
-			return output, nil
+		result = blockingCallActionWithTimeoutCap(ctx, action, parameters, arguments, timeout, capTimeout)
+		if result.err == nil {
+			return result
 		}
 	}
-	return output, err
+	return result
 }
 
 func validateActionArguments(action *proto.Action, arguments [][]string) error {

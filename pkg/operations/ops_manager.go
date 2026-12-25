@@ -20,6 +20,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package operations
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -59,6 +60,9 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 	)
 	if opsBehaviour, ok = opsMgr.OpsMap[opsRequest.Spec.Type]; !ok || opsBehaviour.OpsHandler == nil {
 		return &ctrl.Result{}, PatchOpsHandlerNotSupported(reqCtx.Ctx, cli, opsRes)
+	}
+	if _, expired := opsTimeout(opsRequest); opsRequest.Status.Phase == opsv1alpha1.OpsCreatingPhase && expired {
+		return &ctrl.Result{}, abortExpiredOpsBeforeDispatch(reqCtx, cli, opsRes)
 	}
 	if err = opsMgr.initRuntime(reqCtx, cli, opsRes); err != nil {
 		return nil, err
@@ -162,6 +166,10 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 	if opsBehaviour, ok = opsMgr.OpsMap[opsRes.OpsRequest.Spec.Type]; !ok || opsBehaviour.OpsHandler == nil {
 		return 0, PatchOpsHandlerNotSupported(reqCtx.Ctx, cli, opsRes)
 	}
+	// ReconcileAction can dispatch new work. Keep cancellation's existing result ordering.
+	if _, expired := opsTimeout(opsRequest); opsRequest.Status.Phase == opsv1alpha1.OpsRunningPhase && expired && !hasSavedReconfigureFailure(opsRequest) {
+		return 0, abortExpiredOpsBeforeDispatch(reqCtx, cli, opsRes)
+	}
 	if err = opsMgr.initRuntime(reqCtx, cli, opsRes); err != nil {
 		return 0, err
 	}
@@ -176,13 +184,12 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 			return requeueAfter, err
 		}
 	}
-	if opsRequestPhase, requeueAfter, err = opsBehaviour.OpsHandler.ReconcileAction(reqCtx, cli, opsRes); err != nil &&
-		!isOpsRequestFailedPhase(opsRequestPhase) && opsRequestPhase != opsv1alpha1.OpsAbortedPhase {
+	opsRequestPhase, requeueAfter, err = opsBehaviour.OpsHandler.ReconcileAction(reqCtx, cli, opsRes)
+	if err != nil && opsRequestPhase != opsv1alpha1.OpsFailedPhase && opsRequestPhase != opsv1alpha1.OpsAbortedPhase {
 		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal) {
 			return requeueAfter, opsMgr.handleOpsCompleted(reqCtx, cli, opsRes, opsv1alpha1.OpsFailedPhase,
 				opsv1alpha1.NewCancelFailedCondition(opsRequest, err), opsv1alpha1.NewFailedCondition(opsRequest, err))
 		}
-		// if the opsRequest phase is not failed, skipped
 		return requeueAfter, err
 	}
 	switch opsRequestPhase {
@@ -221,7 +228,7 @@ func (opsMgr *OpsManager) handleOpsCompleted(reqCtx intctrlutil.RequestCtx,
 	return PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsRequestPhase, completedCondition)
 }
 
-// validateDependOnOps validates if the dependent ops have been successful
+// validateDependOnSuccessfulOps checks whether all prerequisites have succeeded.
 func (opsMgr *OpsManager) validateDependOnSuccessfulOps(reqCtx intctrlutil.RequestCtx,
 	cli client.Client,
 	opsRes *OpsResource) (bool, error) {
@@ -229,8 +236,8 @@ func (opsMgr *OpsManager) validateDependOnSuccessfulOps(reqCtx intctrlutil.Reque
 	if dependentOpsStr == "" {
 		return true, nil
 	}
-	opsNames := strings.Split(dependentOpsStr, ",")
-	for _, opsName := range opsNames {
+	unfinished := make(map[string]*opsv1alpha1.OpsRequest)
+	for _, opsName := range strings.Split(dependentOpsStr, ",") {
 		ops := &opsv1alpha1.OpsRequest{}
 		if err := cli.Get(reqCtx.Ctx, client.ObjectKey{Name: opsName, Namespace: opsRes.OpsRequest.Namespace}, ops); err != nil {
 			if apierrors.IsNotFound(err) {
@@ -238,61 +245,95 @@ func (opsMgr *OpsManager) validateDependOnSuccessfulOps(reqCtx intctrlutil.Reque
 			}
 			return false, err
 		}
-		var relatedOpsArr []string
-		relatedOpsStr := ops.Annotations[constant.RelatedOpsAnnotationKey]
-		if relatedOpsStr != "" {
-			relatedOpsArr = strings.Split(relatedOpsStr, ",")
+		if ops.Status.Phase == opsv1alpha1.OpsSucceedPhase {
+			continue
 		}
-		if !slices.Contains(relatedOpsArr, opsRes.OpsRequest.Name) {
-			// annotate to the dependent opsRequest
-			relatedOpsArr = append(relatedOpsArr, opsRes.OpsRequest.Name)
-			if ops.Annotations == nil {
-				ops.Annotations = map[string]string{}
+		if ops.IsComplete() {
+			condition := &metav1.Condition{
+				Type:    opsv1alpha1.ConditionTypeCancelled,
+				Status:  metav1.ConditionTrue,
+				Reason:  opsv1alpha1.ReasonOpsCancelByController,
+				Message: fmt.Sprintf("Required OpsRequest %q ended in phase %s", ops.Name, ops.Status.Phase),
 			}
-			ops.Annotations[constant.RelatedOpsAnnotationKey] = strings.Join(relatedOpsArr, ",")
-			if err := cli.Update(reqCtx.Ctx, ops); err != nil {
-				return false, err
-			}
+			return false, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsCancelledPhase, condition)
 		}
-		if slices.Contains([]opsv1alpha1.OpsPhase{opsv1alpha1.OpsFailedPhase, opsv1alpha1.OpsCancelledPhase, opsv1alpha1.OpsAbortedPhase}, ops.Status.Phase) {
-			return false, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsCancelledPhase)
+		unfinished[opsName] = ops
+	}
+
+	// Register wake-ups only after ruling out cancellation or a missing prerequisite.
+	for _, ops := range unfinished {
+		var related []string
+		if names := ops.Annotations[constant.RelatedOpsAnnotationKey]; names != "" {
+			related = strings.Split(names, ",")
 		}
-		if ops.Status.Phase != opsv1alpha1.OpsSucceedPhase {
-			return false, nil
+		if slices.Contains(related, opsRes.OpsRequest.Name) {
+			continue
+		}
+		if ops.Annotations == nil {
+			ops.Annotations = map[string]string{}
+		}
+		ops.Annotations[constant.RelatedOpsAnnotationKey] = strings.Join(append(related, opsRes.OpsRequest.Name), ",")
+		if err := cli.Update(reqCtx.Ctx, ops); err != nil {
+			return false, err
 		}
 	}
-	return true, nil
+	return len(unfinished) == 0, nil
 }
 
-// handleOpsIsRunningTimedOut handles if the opsRequest is timed out.
+// opsTimeout returns zero and false when the request has no deadline.
+func opsTimeout(ops *opsv1alpha1.OpsRequest) (remaining time.Duration, expired bool) {
+	if ops.Spec.TimeoutSeconds == nil || *ops.Spec.TimeoutSeconds == 0 {
+		return 0, false
+	}
+	remaining = time.Until(ops.Status.StartTimestamp.Add(time.Duration(*ops.Spec.TimeoutSeconds) * time.Second))
+	return remaining, remaining <= 0
+}
+
+const opsTimeoutMessage = "Aborted due to exceeding the specified timeout period (timeoutSeconds)"
+
+func abortExpiredOpsBeforeDispatch(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
+	// Keep the candidate private so the controller cannot flush a rejected timeout on error.
+	original := opsRes.OpsRequest
+	candidate := *opsRes
+	candidate.OpsRequest = original.DeepCopy()
+	message := opsTimeoutMessage
+	if original.Spec.Type == opsv1alpha1.ReconfiguringType && original.Status.Phase == opsv1alpha1.OpsRunningPhase {
+		message = markReconfigureRecoveryUnconfirmed(candidate.OpsRequest, message)
+	}
+	condition := opsv1alpha1.NewAbortedCondition(message)
+	candidate.OpsRequest.SetStatusCondition(*condition)
+	candidate.OpsRequest.Status.Phase = opsv1alpha1.OpsAbortedPhase
+	candidate.OpsRequest.Status.CompletionTimestamp = metav1.Now()
+
+	// A delayed wake-up may still see a request that has already completed.
+	patch := client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})
+	if err := cli.Status().Patch(reqCtx.Ctx, candidate.OpsRequest, patch); err != nil {
+		return err
+	}
+	recordOpsEvents(&candidate, []*metav1.Condition{condition})
+	if err := RemoveFromQueue(reqCtx.Ctx, cli, opsRes.Cluster, original.Name); err != nil {
+		return err
+	}
+	*original = *candidate.OpsRequest
+	return nil
+}
+
 func (opsMgr *OpsManager) checkAndHandleOpsTimeout(reqCtx intctrlutil.RequestCtx,
 	cli client.Client,
 	opsRes *OpsResource,
 	requeueAfter time.Duration) (time.Duration, error) {
-	timeoutSeconds := opsRes.OpsRequest.Spec.TimeoutSeconds
-	if timeoutSeconds == nil || *timeoutSeconds == 0 {
-		return requeueAfter, nil
-	}
-	timeoutPoint := opsRes.OpsRequest.Status.StartTimestamp.Add(time.Duration(*timeoutSeconds) * time.Second)
-	if !time.Now().Before(timeoutPoint) {
-		message := "Aborted due to exceeding the specified timeout period (timeoutSeconds)"
+	remaining, expired := opsTimeout(opsRes.OpsRequest)
+	if expired {
 		if opsRes.OpsRequest.Spec.Type == opsv1alpha1.ReconfiguringType {
-			var err error
-			message, err = recordReconfigureTimeout(reqCtx.Ctx, cli, opsRes, message)
-			if err != nil {
-				return 0, err
-			}
+			return 0, abortExpiredOpsBeforeDispatch(reqCtx, cli, opsRes)
 		}
-		return 0, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsAbortedPhase, opsv1alpha1.NewAbortedCondition(message))
+		return 0, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsAbortedPhase,
+			opsv1alpha1.NewAbortedCondition(opsTimeoutMessage))
 	}
-	timeoutRequeueAfter := time.Until(timeoutPoint)
-	if requeueAfter != 0 {
-		if timeoutRequeueAfter < requeueAfter {
-			return timeoutRequeueAfter, nil
-		}
-		return requeueAfter, nil
+	if remaining > 0 && (requeueAfter == 0 || remaining < requeueAfter) {
+		return remaining, nil
 	}
-	return timeoutRequeueAfter, nil
+	return requeueAfter, nil
 }
 
 func GetOpsManager() *OpsManager {

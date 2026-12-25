@@ -584,13 +584,19 @@ func parameterInputs(values *opsv1alpha1.LastParameters) *parametersv1alpha1.Par
 	return &parametersv1alpha1.ParameterInputs{Assignments: values.Assignments, Updates: values.Updates}
 }
 
+func lastParameters(inputs *parametersv1alpha1.ParameterInputs) *opsv1alpha1.LastParameters {
+	if inputs == nil {
+		return &opsv1alpha1.LastParameters{}
+	}
+	return &opsv1alpha1.LastParameters{Assignments: inputs.Assignments, Updates: inputs.Updates}
+}
+
 func (t reconfigureTarget) submittedValues() *opsv1alpha1.LastParameters {
-	return t.values(t.applyTo(nil))
+	return lastParameters(t.applyTo(nil))
 }
 
 func (t reconfigureTarget) values(inputs *parametersv1alpha1.ParameterInputs) *opsv1alpha1.LastParameters {
-	selected := parameters.SelectManagedParameterInputs(inputs, t.keys)
-	return &opsv1alpha1.LastParameters{Assignments: selected.Assignments, Updates: selected.Updates}
+	return lastParameters(parameters.SelectManagedParameterInputs(inputs, t.keys))
 }
 
 func restoreParameterValues(ctx context.Context, cli client.Client, cp *parametersv1alpha1.ComponentParameter,

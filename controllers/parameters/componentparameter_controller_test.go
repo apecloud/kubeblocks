@@ -892,6 +892,10 @@ var _ = Describe("ComponentParameter Controller", func() {
 				mockReconfigureDone(cluster.Namespace, constant.GenerateClusterComponentName(cluster.Name, readyShard), configSpecName, shardHash)
 				multiResult := advance(multi, opsv1alpha1.OpsFailedPhase)
 				Expect(multiResult.Status.Components[defaultCompName].Reason).To(Equal("ParameterValidationFailed"))
+				Expect(multiResult.Status.Conditions).To(ContainElement(And(
+					HaveField("Type", opsv1alpha1.ConditionTypeFailed),
+					HaveField("Message", And(ContainSubstring(defaultCompName), ContainSubstring(blockedShard))),
+				)))
 				Expect(k8sClient.Get(ctx, parameterKey(blockedShard), cp)).To(Succeed())
 				Expect(cp.Status.ObservedGeneration).To(Equal(cp.Generation))
 				Expect(cp.Spec.Desired.Assignments).To(And(

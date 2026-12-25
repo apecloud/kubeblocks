@@ -149,7 +149,7 @@ func (r *reconfigureAction) reconcileTargets(ctx context.Context, cli client.Cli
 	if err != nil {
 		return "", "", err
 	}
-	var failures, conflicts, blocked []string
+	var failures, abortReasons []string
 	waiting := false
 	for _, name := range names {
 		state := targetAborted
@@ -165,7 +165,7 @@ func (r *reconfigureAction) reconcileTargets(ctx context.Context, cli client.Cli
 		case targetWaiting:
 			waiting = true
 		case targetBlocked:
-			blocked = append(blocked, fmt.Sprintf("component %s is blocked by unrelated parameter errors: %s", name, message))
+			abortReasons = append(abortReasons, fmt.Sprintf("component %s is blocked by unrelated parameter errors: %s", name, message))
 		case targetFailed:
 			failures = append(failures, fmt.Sprintf("%s: %s", name, message))
 		case targetAborted:
@@ -175,17 +175,17 @@ func (r *reconfigureAction) reconcileTargets(ctx context.Context, cli client.Cli
 					return "", "", err
 				}
 			}
-			conflicts = append(conflicts, message)
+			abortReasons = append(abortReasons, message)
 		}
 	}
 	if waiting {
 		return opsv1alpha1.OpsRunningPhase, "", nil
 	}
 	if len(failures) > 0 {
-		return opsv1alpha1.OpsFailedPhase, strings.Join(append(failures, conflicts...), "; "), nil
+		return opsv1alpha1.OpsFailedPhase, strings.Join(append(failures, abortReasons...), "; "), nil
 	}
-	if len(conflicts) > 0 || len(blocked) > 0 {
-		return opsv1alpha1.OpsAbortedPhase, strings.Join(append(conflicts, blocked...), "; "), nil
+	if len(abortReasons) > 0 {
+		return opsv1alpha1.OpsAbortedPhase, strings.Join(abortReasons, "; "), nil
 	}
 	return opsv1alpha1.OpsSucceedPhase, "", nil
 }

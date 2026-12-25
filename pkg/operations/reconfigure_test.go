@@ -402,16 +402,21 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 	}
 	ops := &opsv1alpha1.OpsRequest{
 		ObjectMeta: metav1.ObjectMeta{Name: "reconfigure", Namespace: cluster.Namespace},
-		Spec: opsv1alpha1.OpsRequestSpec{ClusterName: cluster.Name, SpecificOpsRequest: opsv1alpha1.SpecificOpsRequest{
-			Reconfigures: []opsv1alpha1.Reconfigure{{
-				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "mysql"},
-				Parameters: []opsv1alpha1.ParameterPair{
-					{Key: "max_connections", Value: ptr.To("0")},
-					{Key: "general_log", Value: ptr.To("1")},
-				},
-			}},
-		}},
+		Spec: opsv1alpha1.OpsRequestSpec{
+			ClusterName: cluster.Name,
+			Type:        opsv1alpha1.ReconfiguringType,
+			SpecificOpsRequest: opsv1alpha1.SpecificOpsRequest{
+				Reconfigures: []opsv1alpha1.Reconfigure{{
+					ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "mysql"},
+					Parameters: []opsv1alpha1.ParameterPair{
+						{Key: "max_connections", Value: ptr.To("0")},
+						{Key: "general_log", Value: ptr.To("1")},
+					},
+				}},
+			},
+		},
 		Status: opsv1alpha1.OpsRequestStatus{
+			Phase:      opsv1alpha1.OpsRunningPhase,
 			Components: map[string]opsv1alpha1.OpsRequestComponentStatus{"mysql": {Reason: parametersSubmitted}},
 			LastConfiguration: opsv1alpha1.LastConfiguration{
 				Components: map[string]opsv1alpha1.LastComponentConfiguration{"mysql": {Parameters: &opsv1alpha1.LastParameters{

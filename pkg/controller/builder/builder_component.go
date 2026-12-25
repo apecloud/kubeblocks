@@ -156,7 +156,9 @@ func (builder *ComponentBuilder) SetServices(services []appsv1.ClusterComponentS
 					Type: svc.ServiceType,
 				},
 			},
-			PodService: svc.PodService,
+			PodService:                svc.PodService,
+			PerPodAnnotationsTemplate: svc.PerPodAnnotationsTemplate,
+			PerPodLabelsTemplate:      svc.PerPodLabelsTemplate,
 		}
 	}
 	for _, svc := range services {

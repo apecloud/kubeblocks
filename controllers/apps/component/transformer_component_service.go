@@ -23,12 +23,15 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
 	"golang.org/x/exp/maps"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/validation"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -79,6 +82,14 @@ func (t *componentServiceTransformer) Transform(ctx graph.TransformContext, dag 
 	}
 
 	graphCli, _ := transCtx.Client.(model.GraphClient)
+	// The controller executes the plan even on build errors. Publish Service
+	// writes together only after all templates and existing keys are checked.
+	serviceDAG := dag
+	if slices.ContainsFunc(synthesizeComp.ComponentServices, hasServiceTemplates) ||
+		slices.ContainsFunc(maps.Values(runningServices), hasServiceMetadata) {
+		serviceDAG = graph.NewDAG()
+		serviceDAG.AddVertex(dag.Root())
+	}
 	var delayedErr error
 	for _, service := range synthesizeComp.ComponentServices {
 		// component controller does not handle the default headless service; the default headless service is managed by the InstanceSet.
@@ -93,7 +104,7 @@ func (t *componentServiceTransformer) Transform(ctx graph.TransformContext, dag 
 			delayedErr = err
 		}
 		for _, svc := range services {
-			if err = t.createOrUpdateService(ctx, dag, graphCli, &service, svc, transCtx.ComponentOrig); err != nil {
+			if err = t.createOrUpdateService(ctx, serviceDAG, graphCli, &service, svc, transCtx.ComponentOrig); err != nil {
 				return err
 			}
 			delete(runningServices, svc.Name)
@@ -103,6 +114,10 @@ func (t *componentServiceTransformer) Transform(ctx graph.TransformContext, dag 
 		}
 	}
 
+	if serviceDAG != dag {
+		serviceDAG.RemoveVertex(dag.Root())
+		dag.Merge(serviceDAG)
+	}
 	for svc := range runningServices {
 		graphCli.Delete(dag, runningServices[svc])
 	}
@@ -118,7 +133,7 @@ func (t *componentServiceTransformer) listOwnedServices(ctx context.Context, cli
 	}
 	owned := make(map[string]*corev1.Service)
 	for i, svc := range services {
-		if model.IsOwnerOf(comp, svc) {
+		if model.IsOwnerOf(comp, svc) && (!hasServiceMetadata(svc) || metav1.IsControlledBy(svc, comp)) {
 			owned[svc.Name] = services[i]
 		}
 	}
@@ -258,6 +273,17 @@ func (t *componentServiceTransformer) buildService(comp *appsv1.Component,
 	}
 
 	svcObj := builder.GetObject()
+	if _, reserved := svcObj.Annotations[serviceMetadataKey]; reserved {
+		return nil, fmt.Errorf("service %s: annotation %q is reserved", serviceFullName, serviceMetadataKey)
+	}
+	if hasServiceTemplates(*service) {
+		if !t.isPodService(service) {
+			return nil, fmt.Errorf("service %s: metadata templates require podService", serviceFullName)
+		}
+		if err := applyServiceTemplates(svcObj, service, clusterName, compName); err != nil {
+			return nil, fmt.Errorf("service %s: %w", serviceFullName, err)
+		}
+	}
 	if err := setCompOwnershipNFinalizer(comp, svcObj); err != nil {
 		return nil, err
 	}
@@ -316,6 +342,11 @@ func (t *componentServiceTransformer) createOrUpdateService(ctx graph.TransformC
 		service.Annotations[constant.KBAppMultiClusterObjectProvisionPolicyKey] = constant.KBAppMultiClusterObjectProvisionOrdinal
 	}
 
+	next, err := recordServiceMetadata(service, compService)
+	if err != nil {
+		return fmt.Errorf("service %s: %w", service.Name, err)
+	}
+
 	createOrUpdateService := func(service *corev1.Service) error {
 		key := types.NamespacedName{
 			Namespace: service.Namespace,
@@ -336,8 +367,22 @@ func (t *componentServiceTransformer) createOrUpdateService(ctx graph.TransformC
 		}
 
 		newSvc := originSvc.DeepCopy()
+		managed := hasServiceMetadata(service) || hasServiceMetadata(originSvc)
+		if managed {
+			if !metav1.IsControlledBy(originSvc, owner) {
+				return nil
+			}
+			if err := reconcileServiceMetadata(newSvc, next); err != nil {
+				return fmt.Errorf("service %s: %w", service.Name, err)
+			}
+		}
 		intctrlutil.MergeMetadataMapInplace(service.Labels, &newSvc.Labels)
 		intctrlutil.MergeMetadataMapInplace(service.Annotations, &newSvc.Annotations)
+		if managed {
+			if err := validation.ValidateAnnotationsSize(newSvc.Annotations); err != nil {
+				return fmt.Errorf("service %s: %w", service.Name, err)
+			}
+		}
 
 		// if skip immutable check, update the service directly
 		if skipImmutableCheckForComponentService(originSvc) {

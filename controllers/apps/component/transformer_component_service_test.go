@@ -282,6 +282,7 @@ var _ = Describe("component service transformer test", func() {
 		})
 
 		It("retains named and offline instances by name instead of replica count", func() {
+			transCtx.SynthesizeComponent.ComponentServices[0].PerPodAnnotationsTemplate = map[string]string{"example.org/host": "$(KB_POD_NAME)"}
 			transCtx.SynthesizeComponent.Replicas = 1
 			transCtx.SynthesizeComponent.Instances = []appsv1.InstanceTemplate{{Name: "reader", Replicas: ptr.To[int32](1)}}
 			transCtx.RunningWorkload.Spec.Instances = []workloadsv1.InstanceTemplate{{Name: "reader", Replicas: ptr.To[int32](2)}}
@@ -296,6 +297,7 @@ var _ = Describe("component service transformer test", func() {
 			for _, obj := range services {
 				svc := obj.(*corev1.Service)
 				selectors = append(selectors, svc.Spec.Selector[constant.KBAppPodNameLabelKey])
+				Expect(svc.Annotations["example.org/host"]).To(Equal(svc.Spec.Selector[constant.KBAppPodNameLabelKey]))
 			}
 			Expect(selectors).To(ConsistOf(newPod("reader-0").Name, newPod("reader-1").Name, newPod("reader-7").Name))
 		})
@@ -379,6 +381,120 @@ var _ = Describe("component service transformer test", func() {
 			transCtx.SynthesizeComponent.ComponentServices[0].DisableAutoProvision = truep()
 			Expect((&componentServiceTransformer{}).Transform(transCtx, dag)).To(Succeed())
 			Expect(transCtx.Client.(model.GraphClient).IsAction(dag, svc, model.ActionDeletePtr())).To(BeTrue())
+		})
+
+		DescribeTable("does not schedule any Service writes for invalid templates", func(label, annotation map[string]string) {
+			other := appsv1.ComponentService{
+				Service:    appsv1.Service{Name: "other", ServiceName: "other", Annotations: map[string]string{"example.org/static": "keep"}},
+				PodService: truep(), PerPodLabelsTemplate: label, PerPodAnnotationsTemplate: annotation,
+			}
+			transCtx.SynthesizeComponent.ComponentServices = append(transCtx.SynthesizeComponent.ComponentServices, other)
+			Expect((&componentServiceTransformer{}).Transform(transCtx, dag)).To(MatchError(ContainSubstring("other-")))
+			Expect(transCtx.Client.(model.GraphClient).FindAll(dag, &corev1.Service{})).To(BeEmpty())
+		},
+			Entry("unknown reference", nil, map[string]string{"example.org/id": "$(UNKNOWN)"}),
+			Entry("static collision", nil, map[string]string{"example.org/static": "replace"}),
+			Entry("reserved annotation", nil, map[string]string{constant.SkipImmutableCheckAnnotationKey: "true"}),
+			Entry("invalid key", nil, map[string]string{"invalid key": "value"}),
+			Entry("selector", map[string]string{constant.KBAppPodNameLabelKey: "value"}, nil),
+			Entry("invalid label", map[string]string{"example.org/id": "$(KB_CLUSTER_NAME)/$(KB_COMP_NAME)"}, nil),
+			Entry("long label", map[string]string{"example.org/id": strings.Repeat("a", 64)}, nil),
+		)
+
+		It("recovers from conflicting annotations and releases only unchanged template keys", func() {
+			transCtx.RunningWorkload = nil
+			transCtx.SynthesizeComponent.Replicas = 2
+			const key = "example.org/member"
+			service := &transCtx.SynthesizeComponent.ComponentServices[0]
+			service.PerPodAnnotationsTemplate = map[string]string{key: "$(KB_POD_NAME)", "example.org/zone": "north"}
+			service.PerPodLabelsTemplate = map[string]string{key: strings.Repeat("x", 63)}
+			graphCli := transCtx.Client.(model.GraphClient)
+			reconcile := func() error {
+				dag = newDAG(graphCli, transCtx.Component)
+				return (&componentServiceTransformer{}).Transform(transCtx, dag)
+			}
+			Expect(reconcile()).To(Succeed())
+			created := graphCli.FindAll(dag, &corev1.Service{})
+			Expect(created).To(HaveLen(2))
+			current := created[0].(*corev1.Service)
+			reader.Objects = created[:1] // interrupted after creating one Service
+			Expect(reconcile()).To(Succeed())
+			Expect(graphCli.FindAll(dag, &corev1.Service{})).To(HaveLen(1))
+			Expect(graphCli.IsAction(dag, created[1], model.ActionCreatePtr())).To(BeTrue())
+
+			current.Annotations[key] = "manual"
+			Expect(reconcile()).To(MatchError(ContainSubstring("conflicts")))
+			Expect(graphCli.FindAll(dag, &corev1.Service{})).To(BeEmpty())
+
+			reader.Objects = created
+			service.PerPodAnnotationsTemplate, service.PerPodLabelsTemplate = nil, nil
+			service.Annotations = map[string]string{"example.org/zone": "south"}
+			Expect(reconcile()).To(Succeed())
+			updated := graphCli.FindAll(dag, &corev1.Service{})
+			Expect(updated).To(HaveLen(2))
+			for _, obj := range updated {
+				Expect(obj.GetAnnotations()).To(HaveKeyWithValue("example.org/zone", "south"))
+				Expect(obj.GetAnnotations()).NotTo(HaveKey(serviceMetadataKey))
+				Expect(obj.GetLabels()).NotTo(HaveKey(key))
+				if obj.GetName() == current.Name {
+					Expect(obj.GetAnnotations()).To(HaveKeyWithValue(key, "manual"))
+				} else {
+					Expect(obj.GetAnnotations()).NotTo(HaveKey(key))
+				}
+			}
+			reader.Objects = updated
+			Expect(reconcile()).To(Succeed())
+			Expect(graphCli.FindAll(dag, &corev1.Service{})).To(BeEmpty())
+		})
+
+		It("does not change a previous owner's Service or clean up from an invalid record", func() {
+			transCtx.RunningWorkload = nil
+			transCtx.SynthesizeComponent.Replicas = 1
+			transCtx.Component.UID = "new"
+			transCtx.ComponentOrig.UID = "new"
+			current := podService(0)
+			current.OwnerReferences[0].Controller = truep()
+			current.OwnerReferences[0].UID = "old"
+			current.Annotations = map[string]string{serviceMetadataKey: "invalid"}
+			reader.Objects = append(reader.Objects, current)
+			graphCli := transCtx.Client.(model.GraphClient)
+			transformer := &componentServiceTransformer{}
+			Expect(transformer.Transform(transCtx, dag)).To(Succeed())
+			Expect(graphCli.FindAll(dag, &corev1.Service{})).To(BeEmpty())
+			current.OwnerReferences[0].UID = transCtx.Component.UID
+			Expect(transformer.Transform(transCtx, dag)).To(MatchError(ContainSubstring(serviceMetadataKey)))
+			Expect(graphCli.FindAll(dag, &corev1.Service{})).To(BeEmpty())
+		})
+
+		It("keeps static annotations literal and skips unchanged pod services", func() {
+			transCtx.RunningWorkload = nil
+			transCtx.SynthesizeComponent.Replicas = 1
+			service := &transCtx.SynthesizeComponent.ComponentServices[0]
+			service.Annotations = map[string]string{"example.org/host": "$(KB_POD_NAME)"}
+			graphCli := transCtx.Client.(model.GraphClient)
+			reconcile := func() []client.Object {
+				dag = newDAG(graphCli, transCtx.Component)
+				Expect((&componentServiceTransformer{}).Transform(transCtx, dag)).To(Succeed())
+				return graphCli.FindAll(dag, &corev1.Service{})
+			}
+
+			created := reconcile()
+			Expect(created).To(HaveLen(1))
+			current := created[0].(*corev1.Service)
+			Expect(current.Annotations).To(HaveKeyWithValue("example.org/host", "$(KB_POD_NAME)"))
+			current.Annotations["example.org/provider"] = "keep"
+			reader.Objects = created
+			Expect(reconcile()).To(BeEmpty())
+
+			service.Annotations["example.org/host"] = "updated"
+			updated := reconcile()
+			Expect(updated).To(HaveLen(1))
+			Expect(graphCli.IsAction(dag, current, model.ActionUpdatePtr())).To(BeTrue())
+			Expect(updated[0].GetAnnotations()).To(HaveKeyWithValue("example.org/host", "updated"))
+			Expect(updated[0].GetAnnotations()).To(HaveKeyWithValue("example.org/provider", "keep"))
+			Expect(current.Annotations).To(HaveKeyWithValue("example.org/host", "$(KB_POD_NAME)"))
+			reader.Objects = updated
+			Expect(reconcile()).To(BeEmpty())
 		})
 
 		It("provision", func() {

@@ -104,38 +104,34 @@ type asyncResult struct {
 }
 
 func blockingCallAction(ctx context.Context, action *kbaproto.Action, parameters map[string]string, arguments []string, timeout *int32) ([]byte, error) {
-	return blockingCallActionWithTimeoutCap(ctx, action, parameters, arguments, timeout, true)
+	return blockingCallActionWithTimeoutCap(ctx, action, parameters, arguments, timeout, true).response()
 }
 
 func blockingCallActionWithTimeoutCap(ctx context.Context, action *kbaproto.Action, parameters map[string]string,
-	arguments []string, timeout *int32, capTimeout bool) ([]byte, error) {
+	arguments []string, timeout *int32, capTimeout bool) *asyncResult {
 	resultChan, err := nonBlockingCallActionWithTimeoutCap(ctx, action, parameters, arguments, timeout, capTimeout)
 	if err != nil {
-		return nil, err
+		return &asyncResult{err: err}
 	}
-	result := <-resultChan
-	err = result.err
-	if err != nil {
-		if isReconfigureExec(action) {
-			if ctx.Err() != nil {
-				err = ctx.Err()
-			}
-			return nil, reconfigureExecFailure(err, result.stderr.String())
-		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			errMsg := fmt.Sprintf("exit code: %d", exitErr.ExitCode())
-			if stderrMsg := result.stderr.String(); len(stderrMsg) > 0 {
-				errMsg += fmt.Sprintf(", stderr: %s", stderrMsg)
-			}
-			return nil, errors.Wrapf(kbaproto.ErrFailed, "%s", errMsg)
-		}
-		if errMsg := result.stderr.String(); len(errMsg) > 0 {
-			return nil, errors.Wrapf(err, "%s", errMsg)
-		}
-		return nil, err
+	return <-resultChan
+}
+
+func (r *asyncResult) response() ([]byte, error) {
+	if r.err == nil {
+		return r.stdout.Bytes(), nil
 	}
-	return result.stdout.Bytes(), nil
+	var exitErr *exec.ExitError
+	if errors.As(r.err, &exitErr) {
+		errMsg := fmt.Sprintf("exit code: %d", exitErr.ExitCode())
+		if r.stderr != nil && r.stderr.Len() > 0 {
+			errMsg += fmt.Sprintf(", stderr: %s", r.stderr.String())
+		}
+		return nil, errors.Wrapf(kbaproto.ErrFailed, "%s", errMsg)
+	}
+	if r.stderr != nil && r.stderr.Len() > 0 {
+		return nil, errors.Wrap(r.err, r.stderr.String())
+	}
+	return nil, r.err
 }
 
 func nonBlockingCallAction(ctx context.Context, action *kbaproto.Action, parameters map[string]string, arguments []string, timeout *int32) (chan *asyncResult, error) {

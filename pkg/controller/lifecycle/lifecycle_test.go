@@ -165,41 +165,36 @@ var _ = Describe("lifecycle", func() {
 	})
 
 	It("extracts only the diagnostic without changing the action error", func() {
-		result := &reconfigureError{error: ErrActionFailed, diagnostic: "sql_mode: rejected"}
+		result := &actionError{error: ErrActionFailed, message: "sql_mode: rejected"}
 		wrapped := fmt.Errorf("internal detail: %w", result)
 		Expect(errors.Is(wrapped, ErrActionFailed)).To(BeTrue())
-		Expect(ReconfigureDiagnostic(wrapped)).To(Equal("sql_mode: rejected"))
-		Expect(ReconfigureDiagnostic(nil)).To(BeEmpty())
-		Expect(ReconfigureDiagnostic(fmt.Errorf("raw: %w", ErrActionFailed))).To(BeEmpty())
-		Expect(ReconfigureDiagnostic(newActionAggregateError([]error{result, ErrActionTimedOut}))).To(BeEmpty())
+		Expect(ActionMessage(wrapped)).To(Equal("sql_mode: rejected"))
+		Expect(ActionMessage(nil)).To(BeEmpty())
+		Expect(ActionMessage(fmt.Errorf("raw: %w", ErrActionFailed))).To(BeEmpty())
+		Expect(ActionMessage(newActionAggregateError([]error{result, ErrActionTimedOut}))).To(BeEmpty())
 	})
 
-	DescribeTable("does not publish raw agent errors", func(name string, spec *appsv1.Action, kind string, want error) {
+	DescribeTable("keeps terminal action messages separate from lifecycle context", func(spec *appsv1.Action, kind string, want error, message string) {
 		pods[0].Name = "demo-0"
-		lifecycleActions.Reconfigure = spec
 		lfa, err := New(namespace, clusterName, compName, lifecycleActions, nil, nil, pods)
 		Expect(err).NotTo(HaveOccurred())
 		mockKBAgentClient(func(r *kbacli.MockClientMockRecorder) {
 			r.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{
-				Error: kind, Message: "exit code: 1, stderr: private: failed",
+				Error: kind, Message: "agent message",
 			}, nil).Times(1)
 		})
-		opts := &Options{TargetPodName: pods[0].Name}
-		if name == "" {
-			err = lfa.Reconfigure(ctx, nil, opts, nil)
-		} else {
-			err = lfa.UserDefined(ctx, nil, opts, name, spec, nil)
-		}
+		err = lfa.UserDefined(ctx, nil, &Options{TargetPodName: pods[0].Name}, "backup", spec, nil)
 		Expect(errors.Is(err, want)).To(BeTrue())
-		Expect(ReconfigureDiagnostic(err)).To(BeEmpty())
+		Expect(ActionMessage(err)).To(Equal(message))
+		Expect(err.Error()).To(ContainSubstring("demo-0"))
 	},
-		Entry("ordinary Exec", "backup", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "failed", ErrActionFailed),
-		Entry("HTTP", "", &appsv1.Action{HTTP: &appsv1.HTTPAction{}}, "failed", ErrActionFailed),
-		Entry("gRPC", "reconfigure-cmpd-file", &appsv1.Action{GRPC: &appsv1.GRPCAction{}}, "failed", ErrActionFailed),
-		Entry("internal", "", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "internalError", ErrActionInternalError),
-		Entry("unrecognized", "", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "unexpected", proto.ErrUnknown),
-		Entry("in progress", "", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "inProgress", ErrActionInProgress),
-		Entry("precondition", "", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "preconditionFailed", ErrPreconditionFailed),
+		Entry("Exec", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "failed", ErrActionFailed, "agent message"),
+		Entry("HTTP", &appsv1.Action{HTTP: &appsv1.HTTPAction{}}, "unknown", proto.ErrUnknown, "agent message"),
+		Entry("gRPC", &appsv1.Action{GRPC: &appsv1.GRPCAction{}}, "timedOut", ErrActionTimedOut, "agent message"),
+		Entry("internal", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "internalError", ErrActionInternalError, ""),
+		Entry("unrecognized", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "unexpected", proto.ErrUnknown, ""),
+		Entry("in progress", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "inProgress", ErrActionInProgress, ""),
+		Entry("precondition", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "preconditionFailed", ErrPreconditionFailed, ""),
 	)
 
 	It("ignores a response when the client reports a transport error", func() {
@@ -214,7 +209,7 @@ var _ = Describe("lifecycle", func() {
 		err = lfa.Reconfigure(ctx, nil, nil, nil)
 		Expect(err).To(HaveOccurred())
 		Expect(errors.Is(err, ErrActionFailed)).To(BeFalse())
-		Expect(ReconfigureDiagnostic(err)).To(BeEmpty())
+		Expect(ActionMessage(err)).To(BeEmpty())
 	})
 
 	DescribeTable("preserves the Exec outcome and only the agent diagnostic through JSON",
@@ -251,7 +246,7 @@ var _ = Describe("lifecycle", func() {
 				err = lfa.UserDefined(ctx, nil, opts, name, customAction, nil)
 			}
 			Expect(errors.Is(err, want)).To(BeTrue())
-			Expect(ReconfigureDiagnostic(fmt.Errorf("internal: %w", err))).To(Equal(diagnostic))
+			Expect(ActionMessage(fmt.Errorf("internal: %w", err))).To(Equal(diagnostic))
 		},
 		Entry("lifecycle failure", "", "echo rejected >&2; exit 112", ErrActionFailed, "rejected"),
 		Entry("template failure", "reconfigure-cmpd-file", "echo 'sql_mode: refused' >&2; exit 119", ErrActionFailed, "sql_mode: refused"),

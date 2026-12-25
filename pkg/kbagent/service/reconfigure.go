@@ -30,7 +30,6 @@ import (
 	"github.com/pkg/errors"
 
 	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
-	"github.com/apecloud/kubeblocks/pkg/kbagent/util"
 )
 
 const (
@@ -40,7 +39,34 @@ const (
 )
 
 func isReconfigureExec(action *proto.Action) bool {
-	return action.Exec != nil && util.IsReconfigureAction(action.Name)
+	return action.Exec != nil && (action.Name == "reconfigure" ||
+		strings.HasPrefix(action.Name, "udf-reconfigure-cmpd-") ||
+		strings.HasPrefix(action.Name, "udf-reconfigure-user-"))
+}
+
+func checkReconfigureAction(ctx context.Context, action *proto.Action, req *proto.ActionRequest) error {
+	err := checkReconfigure(ctx, req)
+	// Filesystem errors can contain private paths.
+	if err != nil && isReconfigureExec(action) && proto.Error2Type(err) == "unknown" {
+		return reconfigureExecFailure(err, "")
+	}
+	return err
+}
+
+func executeReconfigure(ctx context.Context, run func() *asyncResult) ([]byte, error) {
+	result := run()
+	if result.err == nil {
+		return result.stdout.Bytes(), nil
+	}
+	err := result.err
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	var stderr string
+	if result.stderr != nil {
+		stderr = result.stderr.String()
+	}
+	return nil, reconfigureExecFailure(err, stderr)
 }
 
 type reconfigureExecError struct {

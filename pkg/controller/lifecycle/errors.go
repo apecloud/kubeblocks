@@ -42,19 +42,19 @@ func IgnoreNotDefined(err error) error {
 	return err
 }
 
-type reconfigureError struct {
+type actionError struct {
 	error
-	diagnostic string
+	message string
 }
 
-func (e *reconfigureError) Unwrap() error { return e.error }
+func (e *actionError) Unwrap() error { return e.error }
 
-// ReconfigureDiagnostic returns only a displayable diagnostic for one
-// Reconfigure call. Callers should use a safe default when it is empty.
-func ReconfigureDiagnostic(err error) string {
-	var result *reconfigureError
+// ActionMessage returns the agent's message for a single terminal action error.
+// The action defines its contents. Callers must decide whether to display it.
+func ActionMessage(err error) string {
+	var result *actionError
 	if errors.As(err, &result) {
-		return result.diagnostic
+		return result.message
 	}
 	return ""
 }

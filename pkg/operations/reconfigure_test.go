@@ -452,6 +452,7 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 		reset := ops.DeepCopy()
 		reset.Spec.Reconfigures[0].Parameters = []opsv1alpha1.ParameterPair{{Key: "max_connections"}}
 		afterReset := cp.DeepCopy()
+		afterReset.Status.Message = "max_connections must be positive"
 		afterReset.Spec.Initial = &parametersv1alpha1.ParameterInputs{
 			Assignments: map[string]*string{"max_connections": ptr.To("0")},
 		}
@@ -463,7 +464,7 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 			t.Fatalf("phase = %q, error = %v", phase, err)
 		}
 		result := reset.Status.Components["mysql"]
-		if result.Reason != opsv1alpha1.ReasonReconfigureFailed || !strings.Contains(result.Message, "max_connections is invalid") {
+		if result.Reason != opsv1alpha1.ReasonReconfigureFailed || result.Message != afterReset.Status.Message {
 			t.Fatalf("unexpected reset result: %s", result.Reason)
 		}
 		if err := cli.Get(ctx, client.ObjectKeyFromObject(afterReset), afterReset); err != nil {

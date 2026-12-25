@@ -1790,6 +1790,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		t.Helper()
 		cp.Status.ObservedGeneration = cp.Generation
 		cp.Status.Phase = parametersv1alpha1.CMergeFailedPhase
+		cp.Status.Message = "max_connections must be positive"
 		cp.Status.Validation = &parametersv1alpha1.ParameterValidationStatus{
 			ObservedGeneration: cp.Generation,
 			Errors: []parametersv1alpha1.ParameterValidationError{{
@@ -1898,7 +1899,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(blocked), blocked)).To(Succeed())
 		g.Expect(blocked.Spec.Desired.Assignments).NotTo(HaveKey("general_log"))
 		g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureFailed"))
-		g.Expect(ops.Status.Components["peer"].Message).To(ContainSubstring("invalid max_connections"))
+		g.Expect(ops.Status.Components["peer"].Message).To(Equal("Submitted changes could not be applied because other parameters are invalid: " + peer.Status.Message))
 
 		// Both targets now have the requested value, but only peer received it from this request.
 		blocked.Spec.Desired.Assignments["general_log"] = ptr.To("1")

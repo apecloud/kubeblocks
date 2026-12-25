@@ -363,35 +363,23 @@ func (t reconfigureTarget) result(snapshot *opsv1alpha1.LastParameters,
 	if previous.Reason == reconfigureRejected {
 		return reconfigureRejected, previous.Message, nil
 	}
-	reason, message = t.parameterResult(&cp.Status, !reflect.DeepEqual(current, snapshot))
+	reason, message = t.parameterResult(&cp.Status)
 	return reason, message, nil
 }
 
-func (t reconfigureTarget) parameterResult(status *parametersv1alpha1.ComponentParameterStatus, changed bool) (string, string) {
-	if status.Validation != nil {
-		return opsv1alpha1.ReasonReconfigureFailed, t.validationFailureMessage(status.Validation, changed)
-	}
+func (t reconfigureTarget) parameterResult(status *parametersv1alpha1.ComponentParameterStatus) (string, string) {
 	switch status.Phase {
 	case parametersv1alpha1.CFinishedPhase:
 		return reconfigureSucceeded, ""
 	case parametersv1alpha1.CMergeFailedPhase, parametersv1alpha1.CFailedAndPausePhase:
-		return opsv1alpha1.ReasonReconfigureFailed, reconfigureFailureMessage(status)
+		message := reconfigureFailureMessage(status)
+		if status.Validation != nil && len(t.assignments) > 0 && len(parameterValidationMessages(status.Validation, t.keys)) == 0 {
+			message = "Submitted changes could not be applied because other parameters are invalid: " + message
+		}
+		return opsv1alpha1.ReasonReconfigureFailed, message
 	default:
 		return reconfigureSubmitted, ""
 	}
-}
-
-func (t reconfigureTarget) validationFailureMessage(validation *parametersv1alpha1.ParameterValidationStatus, changed bool) string {
-	if !changed {
-		if failures := parameterValidationMessages(validation, t.keys); len(failures) > 0 {
-			return strings.Join(failures, "; ")
-		}
-	}
-	message := strings.Join(parameterValidationMessages(validation, nil), "; ")
-	if changed && len(t.assignments) == 0 {
-		return message
-	}
-	return "Submitted changes could not be applied because other parameters are invalid: " + message
 }
 
 func reconfigureFailureMessage(status *parametersv1alpha1.ComponentParameterStatus) string {
@@ -561,7 +549,7 @@ func parameterValidationMessages(validation *parametersv1alpha1.ParameterValidat
 	}
 	var messages []string
 	for _, failure := range validation.Errors {
-		if keys == nil || keys[failure.Parameter] {
+		if keys[failure.Parameter] {
 			messages = append(messages, failure.Message)
 		}
 	}

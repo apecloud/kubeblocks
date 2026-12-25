@@ -1635,6 +1635,21 @@ string
 <p>Records the name of the ComponentDefinition prior to any changes.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>parameters</code><br/>
+<em>
+<a href="#operations.kubeblocks.io/v1alpha1.LastParameters">
+LastParameters
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Parameters records the previous assignments and updates for the parameters targeted by the request.
+An empty object means none of the targeted parameters had an assignment or update.</p>
+</td>
+</tr>
 </tbody>
 </table>
 <h3 id="operations.kubeblocks.io/v1alpha1.LastConfiguration">LastConfiguration
@@ -1705,6 +1720,50 @@ string
 <td>
 <em>(Optional)</em>
 <p>TemplateName identifies its instance template. An empty name denotes the default template.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<h3 id="operations.kubeblocks.io/v1alpha1.LastParameters">LastParameters
+</h3>
+<p>
+(<em>Appears on:</em><a href="#operations.kubeblocks.io/v1alpha1.LastComponentConfiguration">LastComponentConfiguration</a>)
+</p>
+<div>
+<p>LastParameters records previous parameter settings.</p>
+</div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>assignments</code><br/>
+<em>
+map[string]*string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Assignments contains the explicitly assigned values.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>updates</code><br/>
+<em>
+<a href="parameters.md#parameters.kubeblocks.io/v1alpha1.ParameterUpdate">
+[]github.com/apecloud/kubeblocks/apis/parameters/v1alpha1.ParameterUpdate
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Updates records Set and Remove entries in their original order.</p>
 </td>
 </tr>
 </tbody>

@@ -80,8 +80,7 @@ func PatchOpsStatusWithOpsDeepCopy(ctx context.Context,
 	recordOpsEvents(opsRes, condition)
 	if opsRequest.IsComplete(phase) {
 		opsRequest.Status.CompletionTimestamp = metav1.Time{Time: time.Now()}
-		// when OpsRequest is completed, remove it from annotation
-		if err := DequeueOpsRequestInClusterAnnotation(ctx, cli, opsRes); err != nil {
+		if err := RemoveFromQueue(ctx, cli, opsRes.Cluster, opsRequest.Name); err != nil {
 			return err
 		}
 	}
@@ -173,11 +172,6 @@ func patchOpsRequestToCreating(reqCtx intctrlutil.RequestCtx,
 	}
 	*original = *candidate.OpsRequest
 	return nil
-}
-
-// isOpsRequestFailedPhase checks the OpsRequest phase is Failed
-func isOpsRequestFailedPhase(opsRequestPhase opsv1alpha1.OpsPhase) bool {
-	return opsRequestPhase == opsv1alpha1.OpsFailedPhase
 }
 
 // validateOpsWaitingPhase validates whether the current cluster phase is expected, and whether the waiting time exceeds the limit.

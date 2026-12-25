@@ -446,6 +446,13 @@ func indexPendingDependencies(obj client.Object) []string {
 // in the informer cache and enqueue each affected Pending request once.
 func (r *OpsRequestReconciler) dependentRequests(ctx context.Context, obj client.Object) []reconcile.Request {
 	root := client.ObjectKeyFromObject(obj)
+	clusters := map[string]bool{}
+	trackQueue := func(op *opsv1alpha1.OpsRequest) {
+		if op.Status.Phase == opsv1alpha1.OpsPendingPhase && len(operations.SuccessfulOpsDependencies(op)) > 0 {
+			clusters[op.Spec.ClusterName] = true
+		}
+	}
+	trackQueue(obj.(*opsv1alpha1.OpsRequest))
 	seen := map[string]bool{root.Name: true}
 	work := []reconcile.Request{{NamespacedName: root}}
 	for i := 0; i < len(work); i++ {
@@ -458,14 +465,32 @@ func (r *OpsRequestReconciler) dependentRequests(ctx context.Context, obj client
 			op := &dependents.Items[j]
 			if !seen[op.Name] {
 				seen[op.Name] = true
+				trackQueue(op)
 				work = append(work, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(op)})
+			}
+		}
+	}
+	// A dependency edit can change Stop/VolumeExpansion priority without
+	// writing the queue. The newly eligible waiter need not depend on root.
+	for name := range clusters {
+		cluster := &appsv1.Cluster{}
+		if err := r.Get(ctx, client.ObjectKey{Namespace: root.Namespace, Name: name}, cluster); err != nil {
+			if !apierrors.IsNotFound(err) {
+				log.FromContext(ctx).Error(err, "Cannot read OpsRequest queue", "cluster", name)
+			}
+			continue
+		}
+		for _, req := range queuedRequests(ctx, cluster) {
+			if !seen[req.Name] {
+				seen[req.Name] = true
+				work = append(work, req)
 			}
 		}
 	}
 	return work[1:]
 }
 
-// A reordered queue can unblock more than one scope, including forced
+// A queue update can unblock more than one scope, including forced
 // requests behind the head. Ordinary workload events keep their narrow fanout.
 func queuedRequests(_ context.Context, obj client.Object) []reconcile.Request {
 	queue, err := opsutil.GetOpsRequestSliceFromCluster(obj.(*appsv1.Cluster))

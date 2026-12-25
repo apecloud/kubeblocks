@@ -139,42 +139,46 @@ func queueStopTestCluster() *appsv1.Cluster {
 	return &appsv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: "default"}}
 }
 
-func TestOpsQueueStableOrder(t *testing.T) {
+func TestOpsQueueStopOrderThroughBackup(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		deps map[string]string
-		want string
+		deps string
+		wait bool
 	}{
-		{"fifo", nil, "abcd"},
-		{"earliest eligible first", map[string]string{"a": "c"}, "bcad"},
-		{"diamond", map[string]string{"a": "b,c,b", "b": "d", "c": "d"}, "dbca"},
-		{"cycle with dependent", map[string]string{"a": "b", "b": "c", "c": "b"}, "dabc"},
-		{"self", map[string]string{"a": "a"}, "bcda"},
+		{"earlier stop", "", true},
+		{"stop needs volume", "volume", false},
+		{"stop needs later stop", "last", false},
+		{"cycle", "first", false},
+		{"duplicate dependencies", "last,volume,last", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			cluster := queueStopTestCluster()
 			builder := fake.NewClientBuilder().WithScheme(queueStopTestScheme(t))
-			var queue []opsv1alpha1.OpsRecorder
-			var current *opsv1alpha1.OpsRequest
-			for _, name := range []string{"a", "b", "c", "d"} {
+			newOp := func(name string, kind opsv1alpha1.OpsType, deps string) *opsv1alpha1.OpsRequest {
 				op := &opsv1alpha1.OpsRequest{
-					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: cluster.Namespace, Annotations: map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: tc.deps[name]}},
-					Spec:       opsv1alpha1.OpsRequestSpec{Type: opsv1alpha1.RestartType, ClusterName: cluster.Name},
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: cluster.Namespace, Annotations: map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: deps}},
+					Spec:       opsv1alpha1.OpsRequestSpec{Type: kind, ClusterName: cluster.Name},
 					Status:     opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsPendingPhase},
 				}
-				queue = append(queue, opsv1alpha1.OpsRecorder{Name: name, Type: op.Spec.Type, InQueue: true})
 				builder.WithObjects(op)
-				if name == "c" {
-					current = op
-				}
+				return op
+			}
+			newOp("first", opsv1alpha1.StopType, "backup")
+			newOp("backup", opsv1alpha1.BackupType, tc.deps)
+			volume := newOp("volume", opsv1alpha1.VolumeExpansionType, "")
+			newOp("last", opsv1alpha1.StopType, "")
+			queue := []opsv1alpha1.OpsRecorder{
+				{Name: "first", Type: opsv1alpha1.StopType, InQueue: true},
+				{Name: "volume", Type: volume.Spec.Type, QueueBySelf: true, InQueue: true},
+				{Name: "last", Type: opsv1alpha1.StopType, InQueue: true},
 			}
 			opsutil.SetOpsRequestToCluster(cluster, queue)
 			cli := builder.WithObjects(cluster).Build()
 			reconcile := func() {
-				slot, err := enqueueOpsRequestToClusterAnnotation(t.Context(), cli, &OpsResource{Cluster: cluster, OpsRequest: current}, GetOpsManager().OpsMap[current.Spec.Type])
+				slot, err := enqueueOpsRequestToClusterAnnotation(t.Context(), cli, &OpsResource{Cluster: cluster, OpsRequest: volume}, GetOpsManager().OpsMap[volume.Spec.Type])
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(slot.InQueue).To(BeTrue(), "C must not jump the earlier eligible request")
+				g.Expect(slot.InQueue).To(Equal(tc.wait))
 			}
 			reconcile()
 			rv := cluster.ResourceVersion
@@ -182,12 +186,8 @@ func TestOpsQueueStableOrder(t *testing.T) {
 			g.Expect(cluster.ResourceVersion).To(Equal(rv))
 			got, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
 			g.Expect(err).NotTo(HaveOccurred())
-			var order string
-			for _, r := range got {
-				order += r.Name
-				g.Expect(r.InQueue).To(BeTrue())
-			}
-			g.Expect(order).To(Equal(tc.want))
+			queue[1].InQueue = tc.wait
+			g.Expect(got).To(Equal(queue))
 		})
 	}
 }

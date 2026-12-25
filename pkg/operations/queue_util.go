@@ -55,7 +55,6 @@ func RemoveFromQueue(ctx context.Context, cli client.Client, cluster *appsv1.Clu
 }
 
 // Only the Pending request being reconciled may acquire or return its slot.
-// Reordering moves complete records, including any grants still held by others.
 func enqueueOpsRequestToClusterAnnotation(ctx context.Context, cli client.Client, res *OpsResource, behaviour OpsBehaviour) (*opsv1alpha1.OpsRecorder, error) {
 	op := res.OpsRequest
 	if !op.DeletionTimestamp.IsZero() {
@@ -71,6 +70,7 @@ func enqueueOpsRequestToClusterAnnotation(ctx context.Context, cli client.Client
 		if len(queue) >= opsRequestQueueLimitSize {
 			return nil, intctrlutil.NewFatalError(fmt.Sprintf("The opsRequest queue is limited to a size of %d", opsRequestQueueLimitSize))
 		}
+		index = len(queue)
 		queue = append(queue, opsv1alpha1.OpsRecorder{
 			Name: op.Name, Type: op.Spec.Type, QueueBySelf: behaviour.QueueBySelf, InQueue: true,
 		})
@@ -80,14 +80,19 @@ func enqueueOpsRequestToClusterAnnotation(ctx context.Context, cli client.Client
 	if err != nil {
 		return nil, err
 	}
-	orderQueue(queue, deps)
-	index, current := GetOpsRecorderFromSlice(queue, op.Name)
+	node := deps[op.Name]
+	original := index
+	if !node.blocked && len(node.before) > 0 {
+		index = swapWithDirectPrerequisites(queue, index, SuccessfulOpsDependencies(op), node.before)
+	}
+	current := queue[index]
 	switch {
-	case deps[op.Name].blocked || deps[op.Name].waitsForSlot:
+	case index != original || node.blocked || node.waitsForSlot:
 		// A prerequisite may have joined the queue after we acquired the slot.
 		current.InQueue = true
 	case current.InQueue:
-		current.InQueue = !canAcquire(queue, index, op.Force() && !op.Spec.EnqueueOnForce)
+		force := op.Force() && !op.Spec.EnqueueOnForce
+		current.InQueue = (!force && len(node.before) > 0) || !canAcquire(queue, current, force, deps)
 	}
 	queue[index] = current
 	if !slices.Equal(queue, before) {
@@ -98,12 +103,23 @@ func enqueueOpsRequestToClusterAnnotation(ctx context.Context, cli client.Client
 	return &current, nil
 }
 
-func canAcquire(queue []opsv1alpha1.OpsRecorder, index int, force bool) bool {
-	current := queue[index]
-	for i, other := range queue {
-		// Grants are binding even when a dependency edit moved the holder
-		// behind us. Among waiters, only earlier conflicting requests win.
-		if i == index || (i > index && other.InQueue) {
+// Handlers use position to select preemption targets. Preserve the existing
+// direct swaps on retry, but never move records for indirect dependencies.
+func swapWithDirectPrerequisites(queue []opsv1alpha1.OpsRecorder, index int, direct []string, unfinished sets.Set[string]) int {
+	for i := index + 1; i < len(queue); i++ {
+		if unfinished.Has(queue[i].Name) && slices.Contains(direct, queue[i].Name) {
+			queue[index], queue[i] = queue[i], queue[index]
+			index = i
+		}
+	}
+	return index
+}
+
+func canAcquire(queue []opsv1alpha1.OpsRecorder, current opsv1alpha1.OpsRecorder, force bool, deps map[string]*queueDependencies) bool {
+	// Ordinary waiters do not reserve a slot. A grant anywhere in the queue
+	// is binding, even while its owner is still Pending.
+	for _, other := range queue {
+		if other.InQueue || other.Name == current.Name {
 			continue
 		}
 		if stopConflict(current.Type, other.Type) {
@@ -113,7 +129,11 @@ func canAcquire(queue []opsv1alpha1.OpsRecorder, index int, force bool) bool {
 			return false
 		}
 	}
-	return true
+	return !inStopQueue(current.Type) || hasStopQueuePriority(queue, current, deps)
+}
+
+func inStopQueue(kind opsv1alpha1.OpsType) bool {
+	return kind == opsv1alpha1.StopType || GetOpsManager().OpsMap[kind].QueueWithStop
 }
 
 func stopConflict(a, b opsv1alpha1.OpsType) bool {
@@ -233,6 +253,9 @@ func (purpose dependencyPurpose) pendingDependencies(ctx context.Context, reader
 		return nil, err
 	}
 	for _, record := range queue {
+		if purpose == forAdmission && (!inStopQueue(current.Spec.Type) || !inStopQueue(record.Type)) {
+			continue
+		}
 		if _, seen := nodes[record.Name]; seen {
 			continue
 		}
@@ -251,23 +274,31 @@ func (purpose dependencyPurpose) pendingDependencies(ctx context.Context, reader
 	return nodes, nil
 }
 
-// Choose the earliest eligible record across the whole queue. Pinning started
-// records to fixed indices would let a later prerequisite jump over them and
-// hide an active request from the operation's preemption checks.
-func orderQueue(queue []opsv1alpha1.OpsRecorder, deps map[string]*queueDependencies) {
-	placed := sets.New[string]()
-	for len(queue) > 0 {
-		next := slices.IndexFunc(queue, func(candidate opsv1alpha1.OpsRecorder) bool {
-			node := deps[candidate.Name]
-			return !node.blocked && placed.IsSuperset(node.before)
+// Only Stop and QueueWithStop have a pairwise ordering constraint. Walk
+// their stable topological order until we reach this request or a conflicting
+// waiter. Paths through other kinds count, but those kinds get no position.
+func hasStopQueuePriority(queue []opsv1alpha1.OpsRecorder, current opsv1alpha1.OpsRecorder, deps map[string]*queueDependencies) bool {
+	remaining := sets.New[string]()
+	for _, record := range queue {
+		if record.InQueue && inStopQueue(record.Type) && !deps[record.Name].blocked {
+			remaining.Insert(record.Name)
+		}
+	}
+	for len(remaining) > 0 {
+		next := slices.IndexFunc(queue, func(record opsv1alpha1.OpsRecorder) bool {
+			return remaining.Has(record.Name) && len(deps[record.Name].before.Intersection(remaining)) == 0
 		})
 		if next < 0 {
-			return // keep cycles and their dependents in their original order
+			return false
 		}
 		record := queue[next]
-		copy(queue[1:next+1], queue[:next])
-		queue[0] = record
-		placed.Insert(record.Name)
-		queue = queue[1:]
+		if record.Name == current.Name {
+			return true
+		}
+		if stopConflict(current.Type, record.Type) {
+			return false
+		}
+		remaining.Delete(record.Name)
 	}
+	return false
 }

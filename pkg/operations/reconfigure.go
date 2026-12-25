@@ -368,17 +368,8 @@ func (t reconfigureTarget) result(snapshot *opsv1alpha1.LastParameters,
 }
 
 func (t reconfigureTarget) parameterResult(status *parametersv1alpha1.ComponentParameterStatus, changed bool) (string, string) {
-	if validation := status.Validation; validation != nil {
-		if !changed {
-			if failures := parameterValidationMessages(validation, t.keys); len(failures) > 0 {
-				return opsv1alpha1.ReasonReconfigureFailed, strings.Join(failures, "; ")
-			}
-		}
-		message := strings.Join(parameterValidationMessages(validation, nil), "; ")
-		if len(t.assignments) == 0 && changed {
-			return opsv1alpha1.ReasonReconfigureFailed, message
-		}
-		return opsv1alpha1.ReasonReconfigureFailed, "Submitted changes could not be applied because other parameters are invalid: " + message
+	if status.Validation != nil {
+		return opsv1alpha1.ReasonReconfigureFailed, t.validationFailureMessage(status.Validation, changed)
 	}
 	switch status.Phase {
 	case parametersv1alpha1.CFinishedPhase:
@@ -388,6 +379,19 @@ func (t reconfigureTarget) parameterResult(status *parametersv1alpha1.ComponentP
 	default:
 		return reconfigureSubmitted, ""
 	}
+}
+
+func (t reconfigureTarget) validationFailureMessage(validation *parametersv1alpha1.ParameterValidationStatus, changed bool) string {
+	if !changed {
+		if failures := parameterValidationMessages(validation, t.keys); len(failures) > 0 {
+			return strings.Join(failures, "; ")
+		}
+	}
+	message := strings.Join(parameterValidationMessages(validation, nil), "; ")
+	if changed && len(t.assignments) == 0 {
+		return message
+	}
+	return "Submitted changes could not be applied because other parameters are invalid: " + message
 }
 
 func reconfigureFailureMessage(status *parametersv1alpha1.ComponentParameterStatus) string {

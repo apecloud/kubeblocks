@@ -1814,7 +1814,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterConflict"))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureAborted"))
 
 		// The repair is visible before the OpsRequest cache observes Running.
 		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
@@ -1832,7 +1832,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
-		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterConflict"))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureAborted"))
 	})
 
 	t.Run("publishes both submissions when entering Running", func(t *testing.T) {
@@ -1865,10 +1865,47 @@ func TestReconfigureSubmission(t *testing.T) {
 		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
 		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
-			g.Expect(ops.Status.Components[cp.Spec.ComponentName].Reason).To(Equal("ParametersSubmitted"))
+			g.Expect(ops.Status.Components[cp.Spec.ComponentName].Reason).To(Equal("ReconfigureSubmitted"))
 			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
 			g.Expect(cp.Spec.Desired).NotTo(BeNil())
 		}
+	})
+
+	t.Run("a blocked target can recover while another target is waiting", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db, peer := parameter("db", 1), parameter("peer", 1)
+		r, _, ops := start(t, db, peer)
+		reconcileOwnerTest(t, r, ops)
+		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+			cp.Generation++
+			if cp == peer {
+				cp.Spec.Desired.Assignments["max_connections"] = ptr.To("0")
+			}
+			g.Expect(r.Update(ctx, cp)).To(Succeed())
+		}
+		rejectMaxConnections(t, r.Client, peer)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureBlocked"))
+		g.Expect(ops.Status.Components["peer"].Message).To(ContainSubstring("invalid max_connections"))
+
+		delete(peer.Spec.Desired.Assignments, "max_connections")
+		peer.Generation++
+		g.Expect(r.Update(ctx, peer)).To(Succeed())
+		peer.Status = parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: peer.Generation, Phase: parametersv1alpha1.CFinishedPhase}
+		g.Expect(r.Status().Update(ctx, peer)).To(Succeed())
+		db.Status = parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: db.Generation, Phase: parametersv1alpha1.CFailedAndPausePhase, Message: "reload failed"}
+		g.Expect(r.Status().Update(ctx, db)).To(Succeed())
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+		g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureSucceeded"))
+		g.Expect(ops.Status.Components["peer"].Message).To(BeEmpty())
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureFailed"))
+		g.Expect(ops.Status.Components["db"].Message).To(Equal("reload failed"))
 	})
 
 	t.Run("rollback waits for the rejection to be saved", func(t *testing.T) {
@@ -1890,7 +1927,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		r.Client = interceptor.NewClient(base, interceptor.Funcs{
 			SubResourcePatch: func(ctx context.Context, cli client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 				op, ok := obj.(*opsv1alpha1.OpsRequest)
-				if ok && op.Status.Phase == opsv1alpha1.OpsRunningPhase && op.Status.Components["db"].Reason == "ParameterValidationFailed" {
+				if ok && op.Status.Phase == opsv1alpha1.OpsRunningPhase && op.Status.Components["db"].Reason == "ReconfigureRejected" {
 					g.Expect(cli.Get(ctx, key, ops)).To(Succeed())
 					ops.Labels["test"] = "updated"
 					g.Expect(cli.Update(ctx, ops)).To(Succeed())
@@ -1901,7 +1938,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
 		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
-		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParametersSubmitted"))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureSubmitted"))
 		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
 		g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
 
@@ -1909,7 +1946,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
-		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterValidationFailed"))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureRejected"))
 		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
 		g.Expect(db.Spec.Desired).To(BeNil())
 	})
@@ -1924,7 +1961,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
 		cached := ops.DeepCopy()
-		g.Expect(cached.Status.Components["db"].Reason).To(Equal("ParametersSubmitted"))
+		g.Expect(cached.Status.Components["db"].Reason).To(Equal("ReconfigureSubmitted"))
 		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
 			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
 			cp.Generation++
@@ -1934,7 +1971,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterValidationFailed"))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureRejected"))
 		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
 		g.Expect(db.Spec.Desired).To(BeNil())
 		db.Generation++
@@ -1946,7 +1983,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 		g.Expect(err == nil || apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
 		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
-		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterValidationFailed"))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureRejected"))
 		g.Expect(ops.Status.Components["db"].Message).To(ContainSubstring("invalid max_connections"))
 
 		r.Client = base
@@ -1955,7 +1992,9 @@ func TestReconfigureSubmission(t *testing.T) {
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
-		g.Expect(ops.Status.Conditions).To(ContainElement(HaveField("Message", ContainSubstring("invalid max_connections"))))
+		g.Expect(ops.Status.Components["db"].Message).To(ContainSubstring("invalid max_connections"))
+		g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureSucceeded"))
+		g.Expect(meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)).To(HaveField("Message", opsv1alpha1.NewFailedCondition(ops, nil).Message))
 	})
 
 	t.Run("a missing ComponentParameter fails preparation without saving partial values", func(t *testing.T) {
@@ -2034,7 +2073,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
 		g.Expect(ops.Status.LastConfiguration).To(Equal(*saved))
-		g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ParameterConflict"))
+		g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureAborted"))
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
 		g.Expect(db.Spec.Desired).To(Equal(previous))
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(rest), rest)).To(Succeed())
@@ -2087,7 +2126,7 @@ func TestReconfigureSubmission(t *testing.T) {
 					if err := cli.SubResource(subresource).Patch(ctx, obj, patch, opts...); err != nil {
 						return err
 					}
-					if request, ok := obj.(*opsv1alpha1.OpsRequest); ok && request.Status.Components[removed].Reason == "ParameterConflict" {
+					if request, ok := obj.(*opsv1alpha1.OpsRequest); ok && request.Status.Components[removed].Reason == "ReconfigureAborted" {
 						return lost
 					}
 					return nil
@@ -2097,11 +2136,11 @@ func TestReconfigureSubmission(t *testing.T) {
 			g.Expect(err).To(MatchError(interrupted))
 			g.Expect(base.Get(ctx, req.NamespacedName, ops)).To(Succeed())
 			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
-			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParametersSubmitted"))
+			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureSubmitted"))
 			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
 			cluster.Generation++
 			if shrink {
-				g.Expect(ops.Status.Components[removed].Reason).To(Equal("ParametersSubmitted"))
+				g.Expect(ops.Status.Components[removed].Reason).To(Equal("ReconfigureSubmitted"))
 				cluster.Spec.Shardings[0].Shards--
 				g.Expect(base.Delete(ctx, shard)).To(Succeed())
 				g.Expect(base.Get(ctx, client.ObjectKeyFromObject(shard), shard)).To(Succeed())
@@ -2116,8 +2155,8 @@ func TestReconfigureSubmission(t *testing.T) {
 			g.Expect(base.Get(ctx, req.NamespacedName, stored)).To(Succeed())
 			g.Expect(stored.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
 			g.Expect(stored.Status.ClusterGeneration).To(Equal(cluster.Generation))
-			g.Expect(stored.Status.Components[removed].Reason).To(Equal("ParameterConflict"))
-			g.Expect(stored.Status.Components["peer"].Reason).To(Equal("ParameterConflict"))
+			g.Expect(stored.Status.Components[removed].Reason).To(Equal("ReconfigureAborted"))
+			g.Expect(stored.Status.Components["peer"].Reason).To(Equal("ReconfigureAborted"))
 			g.Expect(stored.Status.Components["peer"].Message).To(ContainSubstring(removed))
 			if !shrink {
 				cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: removed})
@@ -2162,7 +2201,7 @@ func TestReconfigureSubmission(t *testing.T) {
 			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 			g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
 			g.Expect(base.Get(ctx, key, ops)).To(Succeed())
-			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParametersSubmitted"))
+			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureSubmitted"))
 			g.Expect(ops.Status.Components).NotTo(HaveKey("peer"))
 			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
 			g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
@@ -2204,7 +2243,7 @@ func TestReconfigureSubmission(t *testing.T) {
 			}
 			reconcileOwnerTest(t, r, ops)
 			g.Expect(base.Get(ctx, key, ops)).To(Succeed())
-			g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ParametersSubmitted"))
+			g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureSubmitted"))
 			g.Expect(writes[peer.Name]).To(Equal(2))
 			g.Expect(writes[db.Name]).To(Equal(1))
 			r.Client = base
@@ -2212,10 +2251,10 @@ func TestReconfigureSubmission(t *testing.T) {
 			g.Expect(base.Get(ctx, key, ops)).To(Succeed())
 			if next == "external reset" {
 				g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
-				g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterConflict"))
+				g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureAborted"))
 			} else {
 				g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
-				g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterValidationFailed"))
+				g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureRejected"))
 			}
 			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
 			g.Expect(db.Spec.Desired).To(BeNil())

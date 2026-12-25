@@ -527,7 +527,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 					g.Expect(k8sClient.Get(ctx, key, request)).To(Succeed())
 					g.Expect(request.Status.Phase).To(Equal(phase), "conditions: %v", request.Status.Conditions)
 					if phase == opsv1alpha1.OpsRunningPhase {
-						g.Expect(request.Status.Components[defaultCompName].Reason).To(Equal("ParametersSubmitted"))
+						g.Expect(request.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureSubmitted"))
 					}
 				}).Should(Succeed())
 			}
@@ -648,7 +648,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 					g.Expect(k8sClient.Get(ctx, key, request)).To(Succeed())
 					g.Expect(request.Status.Phase).To(Equal(phase), "conditions: %v", request.Status.Conditions)
 					if phase == opsv1alpha1.OpsRunningPhase {
-						g.Expect(request.Status.Components[defaultCompName].Reason).To(Equal("ParametersSubmitted"))
+						g.Expect(request.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureSubmitted"))
 					}
 				}).Should(Succeed())
 				return request
@@ -751,7 +751,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 					HaveKeyWithValue("@@max_connections", cfgutil.ToPointer("1")),
 				))
 				rejected := advance(prefixed, opsv1alpha1.OpsFailedPhase)
-				Expect(rejected.Status.Components[defaultCompName].Reason).To(Equal("ParameterValidationFailed"))
+				Expect(rejected.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureRejected"))
 				Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
 				Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("2000")))
 				Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("@@max_connections"))
@@ -768,15 +768,18 @@ var _ = Describe("ComponentParameter Controller", func() {
 				bad := newRequest("invalid-override", invalid, set(shardingCompName, "max_connections", "0"))
 				running := advance(bad, opsv1alpha1.OpsRunningPhase)
 				for _, name := range names[1:] {
-					Expect(running.Status.Components[name].Reason).To(Equal("ParametersSubmitted"))
+					Expect(running.Status.Components[name].Reason).To(Equal("ReconfigureSubmitted"))
 					cp := &parametersv1alpha1.ComponentParameter{}
 					Expect(k8sClient.Get(ctx, parameterKey(name), cp)).To(Succeed())
 					Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("0")))
 				}
 				result := advance(bad, opsv1alpha1.OpsFailedPhase)
-				Expect(result.Status.Conditions).To(ContainElement(HaveField("Message", ContainSubstring("max_connections"))))
+				Expect(result.Status.Conditions).To(ContainElement(And(
+					HaveField("Type", opsv1alpha1.ConditionTypeFailed),
+					HaveField("Message", opsv1alpha1.NewFailedCondition(result, nil).Message),
+				)))
 				report := result.Status.Components[defaultCompName]
-				Expect(report.Reason).To(Equal("ParameterValidationFailed"))
+				Expect(report.Reason).To(Equal("ReconfigureRejected"))
 				Expect(report.Message).To(And(ContainSubstring("max_connections"), ContainSubstring("max_connectionz")))
 				Expect(waitConfig(defaultCompName, "max_connections=2000")).To(Equal(previousHash))
 				for _, name := range names {
@@ -787,7 +790,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 						Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("max_connectionz"))
 					} else {
 						Expect(cp.Spec.Desired).To(BeNil())
-						Expect(result.Status.Components[name].Reason).To(Equal("ParameterValidationFailed"))
+						Expect(result.Status.Components[name].Reason).To(Equal("ReconfigureRejected"))
 					}
 				}
 
@@ -818,7 +821,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 				})).Should(Succeed())
 
 				failed := advance(key, opsv1alpha1.OpsFailedPhase)
-				Expect(failed.Status.Components[defaultCompName].Reason).To(Equal("ParameterValidationFailed"))
+				Expect(failed.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureRejected"))
 				Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
 				Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("2000")))
 				apply("general_log", "1")
@@ -840,7 +843,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 				})).Should(Succeed())
 				interruptedRequest := advance(interrupted, opsv1alpha1.OpsAbortedPhase)
 				interruptedResult := interruptedRequest.Status.Components[defaultCompName]
-				Expect(interruptedResult.Reason).To(Equal("ParameterConflict"))
+				Expect(interruptedResult.Reason).To(Equal("ReconfigureAborted"))
 				Expect(interruptedRequest.Status.LastConfiguration.Components[defaultCompName].Parameters.Assignments).To(HaveKeyWithValue("general_log", cfgutil.ToPointer("1")))
 
 				By("rejecting an unrelated update before it writes new overrides")
@@ -854,7 +857,8 @@ var _ = Describe("ComponentParameter Controller", func() {
 				))
 
 				partial := advance(reset("clear-first-rejected-override", "max_connectionz"), opsv1alpha1.OpsFailedPhase)
-				Expect(partial.Status.Conditions).To(ContainElement(HaveField("Message", ContainSubstring("max_connectionzz"))))
+				Expect(partial.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureFailed"))
+				Expect(partial.Status.Components[defaultCompName].Message).To(ContainSubstring("max_connectionzz"))
 				Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
 				Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("max_connectionz"))
 				Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connectionzz", cfgutil.ToPointer("1")))
@@ -891,10 +895,15 @@ var _ = Describe("ComponentParameter Controller", func() {
 				shardHash := waitConfig(readyShard, "general_log=1")
 				mockReconfigureDone(cluster.Namespace, constant.GenerateClusterComponentName(cluster.Name, readyShard), configSpecName, shardHash)
 				multiResult := advance(multi, opsv1alpha1.OpsFailedPhase)
-				Expect(multiResult.Status.Components[defaultCompName].Reason).To(Equal("ParameterValidationFailed"))
+				Expect(multiResult.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureRejected"))
+				Expect(multiResult.Status.Components[defaultCompName].Message).To(ContainSubstring("max_connections"))
+				Expect(multiResult.Status.Components[blockedShard].Reason).To(Equal("ReconfigureBlocked"))
+				Expect(multiResult.Status.Components[blockedShard].Message).To(ContainSubstring("max_connections"))
+				Expect(multiResult.Status.Components[readyShard].Reason).To(Equal("ReconfigureSucceeded"))
+				Expect(multiResult.Status.Components[readyShard].Message).To(BeEmpty())
 				Expect(multiResult.Status.Conditions).To(ContainElement(And(
 					HaveField("Type", opsv1alpha1.ConditionTypeFailed),
-					HaveField("Message", And(ContainSubstring(defaultCompName), ContainSubstring(blockedShard))),
+					HaveField("Message", opsv1alpha1.NewFailedCondition(multiResult, nil).Message),
 				)))
 				Expect(k8sClient.Get(ctx, parameterKey(blockedShard), cp)).To(Succeed())
 				Expect(cp.Status.ObservedGeneration).To(Equal(cp.Generation))
@@ -922,8 +931,11 @@ var _ = Describe("ComponentParameter Controller", func() {
 					cluster.Spec.Shardings = nil
 				})()).To(Succeed())
 				removedResult := advance(removed, opsv1alpha1.OpsFailedPhase)
-				Expect(removedResult.Status.Components[defaultCompName].Reason).To(Equal("ParameterValidationFailed"))
-				Expect(removedResult.Status.Conditions).To(ContainElement(HaveField("Message", ContainSubstring("is no longer targeted"))))
+				Expect(removedResult.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureRejected"))
+				for _, name := range names[1:] {
+					Expect(removedResult.Status.Components[name].Reason).To(Equal("ReconfigureAborted"))
+					Expect(removedResult.Status.Components[name].Message).To(ContainSubstring("is no longer targeted"))
+				}
 				Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
 				Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("2000")))
 				Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("max_connectionz"))
@@ -961,9 +973,11 @@ var _ = Describe("ComponentParameter Controller", func() {
 				}).Should(Succeed())
 
 				aborted := advance(head, opsv1alpha1.OpsAbortedPhase)
+				Expect(aborted.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureBlocked"))
+				Expect(aborted.Status.Components[defaultCompName].Message).To(ContainSubstring("max_connections"))
 				Expect(aborted.Status.Conditions).To(ContainElement(And(
 					HaveField("Type", opsv1alpha1.ConditionTypeAborted),
-					HaveField("Message", ContainSubstring("max_connections")),
+					HaveField("Message", "reconfiguration aborted, see status.components for details"),
 				)))
 				Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
 				Expect(cp.Spec.Desired.Assignments).To(And(
@@ -989,7 +1003,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 				conflictHash := waitConfig(defaultCompName, "max_connections=2500")
 				mockReconfigureDone(comp.Namespace, comp.Name, configSpecName, conflictHash)
 				conflictResult := advance(conflicting, opsv1alpha1.OpsAbortedPhase)
-				Expect(conflictResult.Status.Components[defaultCompName].Reason).To(Equal("ParameterConflict"))
+				Expect(conflictResult.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureAborted"))
 				Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
 				Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("2500")))
 			})

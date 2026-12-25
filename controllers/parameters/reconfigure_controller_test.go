@@ -627,7 +627,7 @@ var _ = Describe("Reconfigure Controller", func() {
 					Spec:       opsv1alpha1.OpsRequestSpec{ClusterName: clusterName, Type: opsv1alpha1.ReconfiguringType},
 					Status: opsv1alpha1.OpsRequestStatus{
 						Phase:      opsv1alpha1.OpsRunningPhase,
-						Components: map[string]opsv1alpha1.OpsRequestComponentStatus{componentName: {Reason: "ParametersSubmitted"}},
+						Components: map[string]opsv1alpha1.OpsRequestComponentStatus{componentName: {Reason: "ReconfigureSubmitted"}},
 						LastConfiguration: opsv1alpha1.LastConfiguration{
 							Components: map[string]opsv1alpha1.LastComponentConfiguration{
 								componentName: {Parameters: &opsv1alpha1.LastParameters{Assignments: map[string]*string{"enabled": ptr.To("nonsense")}}},

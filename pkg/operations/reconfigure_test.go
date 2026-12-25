@@ -284,7 +284,9 @@ parameter: {
 				g.Expect(fetched.Status.Phase).Should(Equal(opsv1alpha1.OpsFailedPhase))
 				condition := meta.FindStatusCondition(fetched.Status.Conditions, opsv1alpha1.ConditionTypeFailed)
 				g.Expect(condition).ShouldNot(BeNil())
-				g.Expect(condition.Message).Should(ContainSubstring("maxmemory-samples"))
+				g.Expect(condition.Message).Should(Equal(opsv1alpha1.NewFailedCondition(fetched, nil).Message))
+				g.Expect(fetched.Status.Components[defaultCompName].Reason).To(Equal(opsv1alpha1.ReasonReconfigureFailed))
+				g.Expect(fetched.Status.Components[defaultCompName].Message).To(ContainSubstring("maxmemory-samples"))
 			})).Should(Succeed())
 		})
 	})
@@ -417,7 +419,7 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 		},
 		Status: opsv1alpha1.OpsRequestStatus{
 			Phase:      opsv1alpha1.OpsRunningPhase,
-			Components: map[string]opsv1alpha1.OpsRequestComponentStatus{"mysql": {Reason: parametersSubmitted}},
+			Components: map[string]opsv1alpha1.OpsRequestComponentStatus{"mysql": {Reason: reconfigureSubmitted}},
 			LastConfiguration: opsv1alpha1.LastConfiguration{
 				Components: map[string]opsv1alpha1.LastComponentConfiguration{"mysql": {Parameters: &opsv1alpha1.LastParameters{
 					Assignments: map[string]*string{
@@ -457,8 +459,12 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 		cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(reset, afterReset).WithStatusSubresource(reset, afterReset).Build()
 		resource := &OpsResource{OpsRequest: reset, Cluster: cluster}
 		phase, _, err := (&reconfigureAction{}).ReconcileAction(intctrlutil.RequestCtx{Ctx: ctx}, cli, resource)
-		if phase != opsv1alpha1.OpsFailedPhase || err == nil || !strings.Contains(err.Error(), "max_connections is invalid") {
+		if phase != opsv1alpha1.OpsFailedPhase || err != nil {
 			t.Fatalf("phase = %q, error = %v", phase, err)
+		}
+		result := reset.Status.Components["mysql"]
+		if result.Reason != opsv1alpha1.ReasonReconfigureFailed || !strings.Contains(result.Message, "max_connections is invalid") {
+			t.Fatalf("unexpected reset result: %s", result.Reason)
 		}
 		if err := cli.Get(ctx, client.ObjectKeyFromObject(afterReset), afterReset); err != nil {
 			t.Fatal(err)
@@ -517,10 +523,14 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 		}
 		resource.OpsRequest = restarted
 		phase, _, err := (&reconfigureAction{}).ReconcileAction(reqCtx, cli, resource)
-		if phase != opsv1alpha1.OpsFailedPhase || err == nil || !strings.Contains(err.Error(), "max_connections is invalid") {
+		if phase != opsv1alpha1.OpsFailedPhase || err != nil {
 			t.Fatalf("phase = %q, error = %v", phase, err)
 		}
-		if message := resource.OpsRequest.Status.Components["mysql"].Message; len(message) > 32768 || len(err.Error()) > 32768 {
+		result := restarted.Status.Components["mysql"]
+		if result.Reason != reconfigureRejected || !strings.Contains(result.Message, "max_connections is invalid") {
+			t.Fatalf("unexpected rollback result: %s", result.Reason)
+		}
+		if len(result.Message) > 32768 {
 			t.Fatal("reconfiguration diagnosis exceeds the status message limit")
 		}
 	}
@@ -634,12 +644,11 @@ func TestReconfigureSubmissionPreconditions(t *testing.T) {
 	if err := action.Action(reqCtx, cli, resource); err != nil {
 		t.Fatal(err)
 	}
-	if got := ops.Status.Components["db"].Reason; got != parametersSubmitted {
-		t.Fatalf("db submission after waiting: got %q, want %q", got, parametersSubmitted)
+	if got := ops.Status.Components["db"].Reason; got != reconfigureSubmitted {
+		t.Fatalf("db submission after waiting: got %q, want %q", got, reconfigureSubmitted)
 	}
-	phase, _, err := action.ReconcileAction(reqCtx, cli, resource)
-	if phase != opsv1alpha1.OpsAbortedPhase || err == nil || !strings.Contains(err.Error(), "max_connections is invalid") {
-		t.Fatalf("phase = %q, error = %v", phase, err)
+	if result := ops.Status.Components["mysql"]; result.Reason != reconfigureAborted || !strings.Contains(result.Message, cp.Status.Message) {
+		t.Fatalf("unexpected submission result: %+v", result)
 	}
 	if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
 		t.Fatal(err)
@@ -686,9 +695,8 @@ func TestReconfigureSubmissionPreconditions(t *testing.T) {
 				}
 				return
 			}
-			phase, _, err := action.ReconcileAction(reqCtx, cli, resource)
-			if phase != opsv1alpha1.OpsAbortedPhase || err == nil || !strings.Contains(err.Error(), cp.Status.Message) {
-				t.Fatalf("phase = %q, error = %v", phase, err)
+			if result := request.Status.Components["mysql"]; result.Reason != reconfigureAborted || !strings.Contains(result.Message, cp.Status.Message) {
+				t.Fatalf("unexpected submission result: %+v", result)
 			}
 			if !reflect.DeepEqual(cp.Spec.Desired, before) {
 				t.Fatalf("blocked submission changed desired: got %#v, want %#v", cp.Spec.Desired, before)

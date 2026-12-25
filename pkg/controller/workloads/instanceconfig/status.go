@@ -108,8 +108,13 @@ func updateReloadError(observed *[]workloads.InstanceConfigStatus, config worklo
 		failure.Reason = "ActionTimedOut"
 		failure.Message = "The reconfigure action timed out."
 	}
-	if message := lifecycle.ReconfigureDiagnostic(err); message != "" {
-		failure.Message = message
+	// Only the default reload and this template's generated actions provide
+	// user-facing diagnostics. Other custom actions may return raw errors.
+	switch config.ReconfigureActionName {
+	case "", "reconfigure-cmpd-" + config.Name, "reconfigure-user-" + config.Name:
+		if message := lifecycle.ActionMessage(err); message != "" {
+			failure.Message = message
+		}
 	}
 	entry := workloads.InstanceConfigStatus{Name: config.Name, Reconfigure: failure}
 	for i := range *observed {

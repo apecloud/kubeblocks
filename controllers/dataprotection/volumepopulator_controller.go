@@ -2370,6 +2370,10 @@ func (r *VolumePopulatorReconciler) getPopulatePVC(reqCtx intctrlutil.RequestCtx
 					return nil, intctrlutil.NewFatalError(message)
 				}
 				vsName = snapshotGroup[prepareDataConfig.DataSourceRef.VolumeSource]
+				if vsName == "" {
+					return nil, intctrlutil.NewFatalError(fmt.Sprintf(`backup "%s" has no volumeSnapshot of volume "%s"`,
+						backupSet.Backup.Name, prepareDataConfig.DataSourceRef.VolumeSource))
+				}
 			}
 			// restore from volume snapshot.
 			populatePVC.Spec.DataSourceRef = &corev1.TypedObjectReference{

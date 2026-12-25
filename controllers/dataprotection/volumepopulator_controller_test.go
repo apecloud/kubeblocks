@@ -1637,6 +1637,36 @@ func TestProvisionOnlyCreatesPopulatePVCWithoutJob(t *testing.T) {
 	require.Empty(t, jobs.Items)
 }
 
+func TestGetPopulatePVCFromVolumeSnapshot(t *testing.T) {
+	scheme := policyTestScheme(t)
+	backup := &dpv1alpha1.Backup{ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: "default"}, Status: dpv1alpha1.BackupStatus{
+		Actions: []dpv1alpha1.ActionStatus{{VolumeSnapshots: []dpv1alpha1.VolumeSnapshotStatus{{Name: "snap-data", VolumeName: "data"}}}},
+	}}
+	target := &dpv1alpha1.BackupStatusTarget{BackupTarget: dpv1alpha1.BackupTarget{PodSelector: &dpv1alpha1.PodSelector{Strategy: dpv1alpha1.PodSelectionStrategyAny}}}
+	getPopulatePVC := func(volumeSource string) (client.Client, *corev1.PersistentVolumeClaim, error) {
+		cli := fake.NewClientBuilder().WithScheme(scheme).Build()
+		r := &VolumePopulatorReconciler{Client: cli, Scheme: scheme, Recorder: record.NewFakeRecorder(10)}
+		restore := &dpv1alpha1.Restore{Spec: dpv1alpha1.RestoreSpec{PrepareDataConfig: &dpv1alpha1.PrepareDataConfig{
+			DataSourceRef: &dpv1alpha1.VolumeConfig{VolumeSource: volumeSource},
+		}}}
+		pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: volumeSource + "-0", Namespace: "default", UID: "pvc-uid"}}
+		populatePVC, err := r.getPopulatePVC(intctrlutil.RequestCtx{Ctx: context.Background()}, pvc,
+			dprestore.BackupActionSet{Backup: backup, UseVolumeSnapshot: true}, restore, target, "")
+		return cli, populatePVC, err
+	}
+
+	_, populatePVC, err := getPopulatePVC("data")
+	require.NoError(t, err)
+	require.Equal(t, "snap-data", populatePVC.Spec.DataSourceRef.Name)
+
+	cli, _, err := getPopulatePVC("log")
+	require.ErrorContains(t, err, `backup "backup" has no volumeSnapshot of volume "log"`)
+	require.True(t, intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal))
+	pvcs := &corev1.PersistentVolumeClaimList{}
+	require.NoError(t, cli.List(context.Background(), pvcs))
+	require.Empty(t, pvcs.Items)
+}
+
 func TestDispatchUnboundPVCFallsBackToProvisionOnlyWhenOnlyPostReadyExists(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))

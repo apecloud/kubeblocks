@@ -386,6 +386,9 @@ func (r *RestoreManager) RestorePVCFromSnapshot(reqCtx intctrlutil.RequestCtx, c
 				return intctrlutil.NewFatalError(message)
 			}
 			volumeSnapshotName = snapshotGroup[claim.VolumeSource]
+			if volumeSnapshotName == "" {
+				return intctrlutil.NewFatalError(fmt.Sprintf(`backup "%s" has no volumeSnapshot of volume "%s"`, backupSet.Backup.Name, claim.VolumeSource))
+			}
 		}
 		if volumeSnapshotName != "" {
 			// get volumeSnapshot by backup and volumeSource.

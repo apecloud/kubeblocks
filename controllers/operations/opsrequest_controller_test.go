@@ -30,6 +30,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/golang/mock/gomock"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -59,6 +60,8 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	ctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/generics"
+	kbacli "github.com/apecloud/kubeblocks/pkg/kbagent/client"
+	kbagentproto "github.com/apecloud/kubeblocks/pkg/kbagent/proto"
 	kboperations "github.com/apecloud/kubeblocks/pkg/operations"
 	customops "github.com/apecloud/kubeblocks/pkg/operations/custom"
 	opsutil "github.com/apecloud/kubeblocks/pkg/operations/util"
@@ -1827,6 +1830,103 @@ func TestOpsRequestSwitchoverKeepsPrecheckOrder(t *testing.T) {
 	g.Expect(condition.Message).To(ContainSubstring("demo-shards-abc-0"))
 	g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
 	g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+}
+
+func TestOpsRequestSwitchoverHA(t *testing.T) {
+	for _, next := range []string{"force stop", "delete", "retry"} {
+		t.Run(next, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			cluster, ops := pendingTargetOps(opsv1alpha1.SwitchoverType)
+			cluster.Spec.ComponentSpecs[0].Replicas = 2
+			def := testapps.NewComponentDefinitionFactory("database").SetDefaultSpec().
+				SetLifecycleAction("Switchover", testapps.NewLifecycleAction("switchover")).GetObject()
+			comp := testapps.NewComponentFactory(cluster.Namespace, "demo-db", def.Name).
+				AddAppInstanceLabel(cluster.Name).AddAppComponentLabel("db").AddAppManagedByLabel().
+				AddAnnotations(constant.KBAppClusterUIDKey, string(cluster.UID)).GetObject()
+			comp.Spec.Replicas = 2
+			source := testapps.NewPodFactory(cluster.Namespace, "demo-db-0").AddLabelsInMap(comp.Labels).GetObject()
+			candidate := testapps.NewPodFactory(cluster.Namespace, "demo-db-1").AddLabelsInMap(comp.Labels).AddRoleLabel(testapps.Follower).GetObject()
+			ops.Spec.SwitchoverList = []opsv1alpha1.Switchover{{ComponentName: "db", InstanceName: source.Name, CandidateName: candidate.Name}}
+			ha := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ha", Namespace: cluster.Namespace, Annotations: map[string]string{"enable": "true"}}}
+			ops.Annotations = map[string]string{constant.DisableHAAnnotationKey: ha.Name}
+			r := ownerTestReconciler(t, cluster, ops, def, comp, source, candidate, ha)
+			check := func(phase opsv1alpha1.OpsPhase, enabled string) {
+				t.Helper()
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+				g.Expect(ops.Status.Phase).To(Equal(phase))
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ha), ha)).To(Succeed())
+				g.Expect(ha.Annotations["enable"]).To(Equal(enabled))
+			}
+
+			// The source role is not visible yet. No switch can be dispatched.
+			reconcileOwnerTest(t, r, ops)
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+			result, err := r.Reconcile(ctx, req)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+			check(opsv1alpha1.OpsCreatingPhase, "true")
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(source), source)).To(Succeed())
+			source.Labels[constant.RoleLabelKey] = testapps.Leader
+			g.Expect(r.Update(ctx, source)).To(Succeed())
+
+			agent := kbacli.NewMockClient(gomock.NewController(t))
+			kbacli.SetMockClient(agent, nil)
+			t.Cleanup(kbacli.UnsetMockClient)
+			base := r.Client.(client.WithWatch)
+			writeErr := errors.New("HA update unavailable")
+			r.Client = interceptor.NewClient(base, interceptor.Funcs{
+				Update: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if _, ok := obj.(*corev1.ConfigMap); ok {
+						return writeErr
+					}
+					return cli.Update(ctx, obj, opts...)
+				},
+			})
+			_, err = r.Reconcile(ctx, req)
+			g.Expect(err).To(MatchError(writeErr))
+			check(opsv1alpha1.OpsCreatingPhase, "true")
+			r.Client = base
+
+			switch next {
+			case "delete":
+				g.Expect(r.Delete(ctx, ops)).To(Succeed())
+				reconcileOwnerTest(t, r, ops)
+				g.Expect(apierrors.IsNotFound(r.Get(ctx, req.NamespacedName, ops))).To(BeTrue())
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+				g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+				return
+			case "force stop":
+				_, forceStop := pendingTargetOps(opsv1alpha1.StopType)
+				forceStop.Spec.Force = true
+				g.Expect(r.Create(ctx, forceStop)).To(Succeed())
+				reconcileOwnerTest(t, r, forceStop)
+				reconcileOwnerTest(t, r, forceStop)
+				reconcileOwnerTest(t, r, ops)
+				check(opsv1alpha1.OpsFailedPhase, "true")
+				condition := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeValidated)
+				g.Expect(condition).NotTo(BeNil())
+				g.Expect(condition.Reason).To(Equal(opsv1alpha1.ReasonValidateFailed))
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+				g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ConsistOf(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(forceStop)}))
+				return
+			}
+
+			reconcileOwnerTest(t, r, ops)
+			check(opsv1alpha1.OpsRunningPhase, "false")
+			agent.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, kbagentproto.ActionRequest) (kbagentproto.ActionResponse, error) {
+				check(opsv1alpha1.OpsRunningPhase, "false")
+				return kbagentproto.ActionResponse{}, nil
+			})
+			reconcileOwnerTest(t, r, ops)
+			check(opsv1alpha1.OpsRunningPhase, "false")
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(candidate), candidate)).To(Succeed())
+			candidate.Labels[constant.RoleLabelKey] = testapps.Leader
+			g.Expect(r.Update(ctx, candidate)).To(Succeed())
+			reconcileOwnerTest(t, r, ops)
+			check(opsv1alpha1.OpsSucceedPhase, "true")
+		})
+	}
 }
 
 func TestOpsRequestTimeoutBeforeActionRetry(t *testing.T) {

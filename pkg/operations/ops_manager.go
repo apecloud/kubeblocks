@@ -99,10 +99,13 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 	if stopped != "" {
 		return &ctrl.Result{}, patchValidateErrorCondition(reqCtx.Ctx, cli, opsRes, stoppedTargetMessage(opsRequest, stopped))
 	}
-	if err == nil {
+	// Switchover disables HA in Action after all targets pass their role checks.
+	if err == nil && opsRequest.Spec.Type != opsv1alpha1.SwitchoverType {
 		if err = updateHAConfigIfNecessary(reqCtx, cli, opsRequest, "false"); err != nil {
 			return nil, err
 		}
+	}
+	if err == nil {
 		err = opsBehaviour.OpsHandler.Action(reqCtx, cli, opsRes)
 	}
 	if err != nil {

@@ -767,12 +767,24 @@ var _ = Describe("Reconfigure Controller", func() {
 					cp.Status.ObservedGeneration = cp.Generation
 					cp.Status.ConfigurationItemStatus[0].Phase = parametersv1alpha1.CFinishedPhase
 				}
+				// A reset has already removed the override. Ops waits for the restored configuration to take effect.
 				ops := &opsv1alpha1.OpsRequest{
 					ObjectMeta: metav1.ObjectMeta{Name: "restore", Namespace: namespace},
 					Spec:       opsv1alpha1.OpsRequestSpec{ClusterName: clusterName, Type: opsv1alpha1.ReconfiguringType},
-					Status:     opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsRunningPhase},
+					Status: opsv1alpha1.OpsRequestStatus{
+						Phase:      opsv1alpha1.OpsRunningPhase,
+						Components: map[string]opsv1alpha1.OpsRequestComponentStatus{componentName: {Reason: "ReconfigureSubmitted"}},
+						LastConfiguration: opsv1alpha1.LastConfiguration{
+							Components: map[string]opsv1alpha1.LastComponentConfiguration{
+								componentName: {Parameters: &opsv1alpha1.LastParameters{Assignments: map[string]*string{"enabled": ptr.To("nonsense")}}},
+							},
+						},
+					},
 				}
-				ops.Spec.Reconfigures = []opsv1alpha1.Reconfigure{{ComponentOps: opsv1alpha1.ComponentOps{ComponentName: componentName}}}
+				ops.Spec.Reconfigures = []opsv1alpha1.Reconfigure{{
+					ComponentOps: opsv1alpha1.ComponentOps{ComponentName: componentName},
+					Parameters:   []opsv1alpha1.ParameterPair{{Key: "enabled"}},
+				}}
 				tpl := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: template.Template, Namespace: namespace}, Data: cm.Data}
 				cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(cp, ops, its).
 					WithObjects(cm, cluster, cp, component, definition, pd, its, ops, tpl).Build()
@@ -888,12 +900,14 @@ var _ = Describe("Reconfigure Controller", func() {
 					Expect(cli.Get(ctx, client.ObjectKeyFromObject(cp), cp)).Should(Succeed())
 					Expect(cp.Status.Phase == parametersv1alpha1.CFinishedPhase).Should(Equal(finished))
 					resource := &operations.OpsResource{Cluster: cluster, OpsRequest: ops, Recorder: record.NewFakeRecorder(10)}
-					phase, _, err := operations.GetOpsManager().OpsMap[opsv1alpha1.ReconfiguringType].OpsHandler.ReconcileAction(
-						intctrlutil.RequestCtx{Ctx: ctx}, cli, resource)
+					_, err = operations.GetOpsManager().Reconcile(intctrlutil.RequestCtx{Ctx: ctx}, cli, resource)
 					Expect(err).Should(Succeed())
-					Expect(phase == opsv1alpha1.OpsSucceedPhase).Should(Equal(finished))
 					Expect(cli.Get(ctx, client.ObjectKeyFromObject(ops), ops)).Should(Succeed())
-					Expect(ops.Status.Phase).Should(Equal(phase))
+					if finished {
+						Expect(ops.Status.Phase).Should(Equal(opsv1alpha1.OpsSucceedPhase))
+					} else {
+						Expect(ops.Status.Phase).Should(Equal(opsv1alpha1.OpsRunningPhase))
+					}
 				}
 				checkCompletion(false)
 				its.Spec.Configs = []workloads.ConfigTemplate{{Name: configName, ConfigHash: cfg.ConfigHash}}

@@ -22,6 +22,7 @@ package parameters
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -46,6 +47,7 @@ import (
 	parametersv1alpha1 "github.com/apecloud/kubeblocks/apis/parameters/v1alpha1"
 	opscontroller "github.com/apecloud/kubeblocks/controllers/operations"
 	"github.com/apecloud/kubeblocks/pkg/constant"
+	opsutil "github.com/apecloud/kubeblocks/pkg/operations/util"
 	"github.com/apecloud/kubeblocks/pkg/parameters"
 	"github.com/apecloud/kubeblocks/pkg/parameters/core"
 	"github.com/apecloud/kubeblocks/pkg/parameters/unstructured"
@@ -53,6 +55,28 @@ import (
 	testapps "github.com/apecloud/kubeblocks/pkg/testutil/apps"
 	testparameters "github.com/apecloud/kubeblocks/pkg/testutil/parameters"
 )
+
+type componentParameterPatchClient struct {
+	client.Client
+	beforePatch func() error
+	afterPatch  func() error
+}
+
+func (c componentParameterPatchClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	_, parameter := obj.(*parametersv1alpha1.ComponentParameter)
+	if parameter && c.beforePatch != nil {
+		if err := c.beforePatch(); err != nil {
+			return err
+		}
+	}
+	if err := c.Client.Patch(ctx, obj, patch, opts...); err != nil {
+		return err
+	}
+	if parameter && c.afterPatch != nil {
+		return c.afterPatch()
+	}
+	return nil
+}
 
 var _ = Describe("ComponentParameter Controller", func() {
 	BeforeEach(cleanEnv)
@@ -502,6 +526,9 @@ var _ = Describe("ComponentParameter Controller", func() {
 					request := &opsv1alpha1.OpsRequest{}
 					g.Expect(k8sClient.Get(ctx, key, request)).To(Succeed())
 					g.Expect(request.Status.Phase).To(Equal(phase), "conditions: %v", request.Status.Conditions)
+					if phase == opsv1alpha1.OpsRunningPhase {
+						g.Expect(request.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureSubmitted"))
+					}
 				}).Should(Succeed())
 			}
 			waitForValues := func(expected map[string]any) string {
@@ -567,6 +594,436 @@ var _ = Describe("ComponentParameter Controller", func() {
 			Expect(after.Spec.Desired).To(Equal(before.Spec.Desired))
 			Expect(after.Generation).To(Equal(before.Generation))
 			waitForValues(map[string]any{"gtid_mode": "OFF", "report_host": nil, "slow_query_log": nil, "general_log": "0"})
+		})
+
+		Context("Reconfiguring", func() {
+			var (
+				cluster    *appsv1.Cluster
+				comp       *appsv1.Component
+				cp         *parametersv1alpha1.ComponentParameter
+				reconciler *opscontroller.OpsRequestReconciler
+			)
+			names := []string{defaultCompName, shardingCompName + "-0", shardingCompName + "-1"}
+			parameterKey := func(name string) client.ObjectKey {
+				return client.ObjectKey{Namespace: cluster.Namespace, Name: core.GenerateComponentConfigurationName(cluster.Name, name)}
+			}
+			waitConfig := func(name, entry string) string {
+				GinkgoHelper()
+				key := client.ObjectKey{Namespace: cluster.Namespace, Name: core.GetComponentCfgName(cluster.Name, name, configSpecName)}
+				var hash string
+				Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, cm *corev1.ConfigMap) {
+					g.Expect(cm.Data[testparameters.MysqlConfigFile]).To(ContainSubstring(entry))
+					configHash := computeTargetConfigHash(nil, cm.Data)
+					g.Expect(configHash).NotTo(BeNil())
+					hash = *configHash
+				})).Should(Succeed())
+				return hash
+			}
+
+			newRequest := func(name string, reconfigures ...opsv1alpha1.Reconfigure) client.ObjectKey {
+				GinkgoHelper()
+				request := &opsv1alpha1.OpsRequest{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: cluster.Namespace},
+					Spec: opsv1alpha1.OpsRequestSpec{
+						ClusterName: cluster.Name, Type: opsv1alpha1.ReconfiguringType,
+						SpecificOpsRequest: opsv1alpha1.SpecificOpsRequest{Reconfigures: reconfigures},
+					},
+				}
+				Expect(k8sClient.Create(ctx, request)).To(Succeed())
+				key := client.ObjectKeyFromObject(request)
+				DeferCleanup(func() {
+					Expect(k8sClient.Get(ctx, key, request)).To(Succeed())
+					request.Finalizers = nil
+					Expect(k8sClient.Update(ctx, request)).To(Succeed())
+					Expect(k8sClient.Delete(ctx, request)).To(Succeed())
+				})
+				return key
+			}
+			advance := func(key client.ObjectKey, phase opsv1alpha1.OpsPhase) *opsv1alpha1.OpsRequest {
+				GinkgoHelper()
+				request := &opsv1alpha1.OpsRequest{}
+				Eventually(func(g Gomega) {
+					_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(k8sClient.Get(ctx, key, request)).To(Succeed())
+					g.Expect(request.Status.Phase).To(Equal(phase), "conditions: %v", request.Status.Conditions)
+					if phase == opsv1alpha1.OpsRunningPhase {
+						g.Expect(request.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureSubmitted"))
+					}
+				}).Should(Succeed())
+				return request
+			}
+			set := func(component, parameter, value string) opsv1alpha1.Reconfigure {
+				return opsv1alpha1.Reconfigure{
+					ComponentOps: opsv1alpha1.ComponentOps{ComponentName: component},
+					Parameters:   []opsv1alpha1.ParameterPair{{Key: parameter, Value: cfgutil.ToPointer(value)}},
+				}
+			}
+			ready := func(name string) {
+				GinkgoHelper()
+				hash := waitConfig(name, "general_log=0")
+				mockReconfigureDone(cluster.Namespace, constant.GenerateClusterComponentName(cluster.Name, name), configSpecName, hash)
+				Eventually(testapps.CheckObj(&testCtx, parameterKey(name), func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
+					g.Expect(cp.Status.Phase).To(Equal(parametersv1alpha1.CFinishedPhase))
+				})).Should(Succeed())
+			}
+
+			BeforeEach(func() {
+				_, cluster, comp, _, _ = mockReconcileResource()
+				Expect(testapps.GetAndChangeObjStatus(&testCtx, client.ObjectKeyFromObject(cluster), func(cluster *appsv1.Cluster) {
+					cluster.Status.Phase = appsv1.RunningClusterPhase
+				})()).To(Succeed())
+
+				cp = &parametersv1alpha1.ComponentParameter{}
+				reconciler = &opscontroller.OpsRequestReconciler{
+					Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: record.NewFakeRecorder(100),
+				}
+				ready(defaultCompName)
+			})
+			createShards := func() {
+				GinkgoHelper()
+				for _, name := range names[1:] {
+					fullName := constant.GenerateClusterComponentName(cluster.Name, name)
+					testapps.NewComponentFactory(cluster.Namespace, fullName, comp.Spec.CompDef).
+						AddAnnotations(constant.KBAppClusterUIDKey, comp.Annotations[constant.KBAppClusterUIDKey]).
+						AddAppManagedByLabel().
+						AddLabels(constant.AppInstanceLabelKey, cluster.Name).
+						AddLabels(constant.KBAppShardingNameLabelKey, shardingCompName).
+						SetReplicas(1).
+						Create(&testCtx)
+					mockCreateITSObject(cluster.Namespace, fullName, cluster.Name, name)
+				}
+
+				for _, name := range names[1:] {
+					ready(name)
+				}
+			}
+			apply := func(parameter, value string) string {
+				GinkgoHelper()
+				key := newRequest("set-"+strings.ReplaceAll(parameter, "_", "-"), set(defaultCompName, parameter, value))
+				advance(key, opsv1alpha1.OpsRunningPhase)
+				hash := waitConfig(defaultCompName, parameter+"="+value)
+				mockReconfigureDone(comp.Namespace, comp.Name, configSpecName, hash)
+				advance(key, opsv1alpha1.OpsSucceedPhase)
+				return hash
+			}
+			reset := func(name, parameter string) client.ObjectKey {
+				return newRequest(name, opsv1alpha1.Reconfigure{
+					ComponentOps: opsv1alpha1.ComponentOps{ComponentName: defaultCompName},
+					Parameters:   []opsv1alpha1.ParameterPair{{Key: parameter}},
+				})
+			}
+			submitWithConcurrentChange := func(key client.ObjectKey, update func(*parametersv1alpha1.ComponentParameter), interrupt error) error {
+				GinkgoHelper()
+				advance(key, opsv1alpha1.OpsCreatingPhase)
+				reconciler.Client = componentParameterPatchClient{
+					Client: k8sClient,
+					beforePatch: func() error {
+						Expect(testapps.GetAndChangeObj(&testCtx, parameterKey(defaultCompName), update)()).To(Succeed())
+						return interrupt
+					},
+				}
+				_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+				reconciler.Client = k8sClient
+				return err
+			}
+			interruptBeforeSubmit := func(key client.ObjectKey, update func(*parametersv1alpha1.ComponentParameter)) {
+				GinkgoHelper()
+				writeInterrupted := errors.New("interrupted before sending parameter patch")
+				Expect(submitWithConcurrentChange(key, update, writeInterrupted)).To(MatchError(writeInterrupted))
+			}
+			conflictOnSubmit := func(key client.ObjectKey, value string) {
+				GinkgoHelper()
+				err := submitWithConcurrentChange(key, func(cp *parametersv1alpha1.ComponentParameter) {
+					cp.Spec.Desired.Assignments["max_connections"] = cfgutil.ToPointer(value)
+				}, nil)
+				Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected a parameter write conflict, got %v", err)
+			}
+
+			It("restores a prefixed key without changing a distinct parameter", func() {
+				apply("max_connections", "2000")
+				prefixed := newRequest("invalid-prefixed-key", set(defaultCompName, "@@max_connections", "1"))
+				advance(prefixed, opsv1alpha1.OpsRunningPhase)
+
+				Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
+				Expect(cp.Spec.Desired.Assignments).To(And(
+					HaveKeyWithValue("max_connections", cfgutil.ToPointer("2000")),
+					HaveKeyWithValue("@@max_connections", cfgutil.ToPointer("1")),
+				))
+				rejected := advance(prefixed, opsv1alpha1.OpsFailedPhase)
+				Expect(rejected.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureRejected"))
+				Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
+				Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("2000")))
+				Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("@@max_connections"))
+			})
+
+			It("restores an ordinary component and both shards and accepts a subsequent change", func() {
+				createShards()
+				previousHash := apply("max_connections", "2000")
+				invalid := set(defaultCompName, "max_connections", "0")
+				invalid.Parameters = append(invalid.Parameters, opsv1alpha1.ParameterPair{
+					Key:   "max_connectionz",
+					Value: cfgutil.ToPointer("1"),
+				})
+				bad := newRequest("invalid-override", invalid, set(shardingCompName, "max_connections", "0"))
+				running := advance(bad, opsv1alpha1.OpsRunningPhase)
+				for _, name := range names[1:] {
+					Expect(running.Status.Components[name].Reason).To(Equal("ReconfigureSubmitted"))
+					cp := &parametersv1alpha1.ComponentParameter{}
+					Expect(k8sClient.Get(ctx, parameterKey(name), cp)).To(Succeed())
+					Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("0")))
+				}
+				result := advance(bad, opsv1alpha1.OpsFailedPhase)
+				Expect(result.Status.Conditions).To(ContainElement(And(
+					HaveField("Type", opsv1alpha1.ConditionTypeFailed),
+					HaveField("Message", opsv1alpha1.NewFailedCondition(result, nil).Message),
+				)))
+				report := result.Status.Components[defaultCompName]
+				Expect(report.Reason).To(Equal("ReconfigureRejected"))
+				Expect(report.Message).To(And(ContainSubstring("max_connections"), ContainSubstring("max_connectionz")))
+				Expect(waitConfig(defaultCompName, "max_connections=2000")).To(Equal(previousHash))
+				for _, name := range names {
+					cp := &parametersv1alpha1.ComponentParameter{}
+					Expect(k8sClient.Get(ctx, parameterKey(name), cp)).To(Succeed())
+					if name == defaultCompName {
+						Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("2000")))
+						Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("max_connectionz"))
+					} else {
+						Expect(cp.Spec.Desired).To(BeNil())
+						Expect(result.Status.Components[name].Reason).To(Equal("ReconfigureRejected"))
+					}
+				}
+
+				By("successfully applying another parameter after the rejected request")
+				apply("general_log", "1")
+			})
+
+			It("recovers a rejected submission after losing the write response", func() {
+				apply("max_connections", "2000")
+				key := newRequest("lost-response", set(defaultCompName, "max_connections", "0"))
+				advance(key, opsv1alpha1.OpsCreatingPhase)
+				lost := errors.New("lost parameter patch response")
+				reconciler.Client = componentParameterPatchClient{
+					Client:     k8sClient,
+					afterPatch: func() error { return lost },
+				}
+				_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+				reconciler.Client = k8sClient
+				Expect(err).To(MatchError(lost))
+				request := &opsv1alpha1.OpsRequest{}
+				Expect(k8sClient.Get(ctx, key, request)).To(Succeed())
+				Expect(request.Status.Components).NotTo(HaveKey(defaultCompName))
+				cpKey := parameterKey(defaultCompName)
+				Eventually(testapps.CheckObj(&testCtx, cpKey, func(g Gomega, current *parametersv1alpha1.ComponentParameter) {
+					g.Expect(current.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("0")))
+					g.Expect(current.Status.ObservedGeneration).To(Equal(current.Generation))
+					g.Expect(current.Status.Validation).NotTo(BeNil())
+				})).Should(Succeed())
+
+				failed := advance(key, opsv1alpha1.OpsFailedPhase)
+				Expect(failed.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureRejected"))
+				Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
+				Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("2000")))
+				apply("general_log", "1")
+			})
+
+			It("preserves partial matches and allows rejected keys to be reset one at a time", func() {
+				originalHash := apply("general_log", "1")
+				change := set(defaultCompName, "max_connectionz", "1")
+				change.Parameters = append(change.Parameters, opsv1alpha1.ParameterPair{Key: "general_log", Value: cfgutil.ToPointer("0")})
+				interrupted := newRequest("interrupted-before-write", change)
+				interruptBeforeSubmit(interrupted, func(cp *parametersv1alpha1.ComponentParameter) {
+					cp.Spec.Desired.Assignments["max_connectionz"] = cfgutil.ToPointer("1")
+					cp.Spec.Desired.Assignments["max_connectionzz"] = cfgutil.ToPointer("1")
+				})
+				Eventually(testapps.CheckObj(&testCtx, parameterKey(defaultCompName), func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
+					g.Expect(cp.Status.ObservedGeneration).To(Equal(cp.Generation))
+					g.Expect(cp.Status.Validation).NotTo(BeNil())
+					g.Expect(cp.Status.Validation.Errors).To(ContainElement(HaveField("Parameter", "max_connectionz")))
+				})).Should(Succeed())
+				interruptedRequest := advance(interrupted, opsv1alpha1.OpsAbortedPhase)
+				interruptedResult := interruptedRequest.Status.Components[defaultCompName]
+				Expect(interruptedResult.Reason).To(Equal("ReconfigureAborted"))
+				Expect(interruptedRequest.Status.LastConfiguration.Components[defaultCompName].Parameters.Assignments).To(HaveKeyWithValue("general_log", cfgutil.ToPointer("1")))
+
+				By("rejecting an unrelated update before it writes new overrides")
+				blocked := newRequest("blocked-by-existing-error", set(defaultCompName, "general_log", "0"))
+				blockedResult := advance(blocked, opsv1alpha1.OpsFailedPhase).Status.Components[defaultCompName]
+				Expect(blockedResult.Reason).To(Equal("ReconfigureBlocked"))
+				Expect(blockedResult.Message).To(ContainSubstring("max_connectionz"))
+				Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
+				Expect(cp.Spec.Desired.Assignments).To(And(
+					HaveKeyWithValue("max_connectionz", cfgutil.ToPointer("1")),
+					HaveKeyWithValue("general_log", cfgutil.ToPointer("1")),
+				))
+
+				partial := advance(reset("clear-first-rejected-override", "max_connectionz"), opsv1alpha1.OpsFailedPhase)
+				Expect(partial.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureFailed"))
+				Expect(partial.Status.Components[defaultCompName].Message).To(ContainSubstring("max_connectionzz"))
+				Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
+				Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("max_connectionz"))
+				Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connectionzz", cfgutil.ToPointer("1")))
+				advance(reset("clear-remaining-rejected-override", "max_connectionzz"), opsv1alpha1.OpsSucceedPhase)
+				Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
+				Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("max_connectionzz"))
+				Expect(cp.Status.Validation).To(BeNil())
+				Expect(waitConfig(defaultCompName, "general_log=1")).To(Equal(originalHash))
+			})
+
+			It("retries an interrupted write after an unrelated edit", func() {
+				apply("general_log", "1")
+				retried := newRequest("interrupted-with-unrelated-change", set(defaultCompName, "max_connections", "3000"))
+				interruptBeforeSubmit(retried, func(cp *parametersv1alpha1.ComponentParameter) {
+					cp.Spec.Desired.Assignments["general_log"] = cfgutil.ToPointer("0")
+				})
+				advance(retried, opsv1alpha1.OpsRunningPhase)
+				retriedHash := waitConfig(defaultCompName, "max_connections=3000")
+				mockReconfigureDone(comp.Namespace, comp.Name, configSpecName, retriedHash)
+				advance(retried, opsv1alpha1.OpsSucceedPhase)
+				Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
+				Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", cfgutil.ToPointer("0")))
+			})
+
+			It("restores a rejected change while a shard has an unrelated error", func() {
+				createShards()
+				invalid := set(defaultCompName, "max_connections", "0")
+				blockedShard, readyShard := names[1], names[2]
+				multi := newRequest("invalid-with-blocked-shard", invalid, set(shardingCompName, "general_log", "1"))
+				advance(multi, opsv1alpha1.OpsRunningPhase)
+				Expect(testapps.GetAndChangeObj(&testCtx, parameterKey(blockedShard), func(cp *parametersv1alpha1.ComponentParameter) {
+					cp.Spec.Desired.Assignments["max_connections"] = cfgutil.ToPointer("0")
+				})()).To(Succeed())
+				shardHash := waitConfig(readyShard, "general_log=1")
+				mockReconfigureDone(cluster.Namespace, constant.GenerateClusterComponentName(cluster.Name, readyShard), configSpecName, shardHash)
+				multiResult := advance(multi, opsv1alpha1.OpsFailedPhase)
+				Expect(multiResult.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureRejected"))
+				Expect(multiResult.Status.Components[defaultCompName].Message).To(ContainSubstring("max_connections"))
+				Expect(multiResult.Status.Components[blockedShard].Reason).To(Equal("ReconfigureFailed"))
+				Expect(multiResult.Status.Components[blockedShard].Message).To(ContainSubstring("max_connections"))
+				Expect(multiResult.Status.Components[readyShard].Reason).To(Equal("ReconfigureSucceeded"))
+				Expect(multiResult.Status.Components[readyShard].Message).To(BeEmpty())
+				Expect(multiResult.Status.Conditions).To(ContainElement(And(
+					HaveField("Type", opsv1alpha1.ConditionTypeFailed),
+					HaveField("Message", opsv1alpha1.NewFailedCondition(multiResult, nil).Message),
+				)))
+				Expect(k8sClient.Get(ctx, parameterKey(blockedShard), cp)).To(Succeed())
+				Expect(cp.Status.ObservedGeneration).To(Equal(cp.Generation))
+				Expect(cp.Spec.Desired.Assignments).To(And(
+					HaveKeyWithValue("general_log", cfgutil.ToPointer("1")),
+					HaveKeyWithValue("max_connections", cfgutil.ToPointer("0")),
+				))
+			})
+
+			It("restores the remaining target after a sharding is removed", func() {
+				createShards()
+				apply("max_connections", "2000")
+				invalid := set(defaultCompName, "max_connections", "0")
+				invalid.Parameters = append(invalid.Parameters, opsv1alpha1.ParameterPair{
+					Key:   "max_connectionz",
+					Value: cfgutil.ToPointer("1"),
+				})
+				removed := newRequest("invalid-with-removed-sharding", invalid, set(shardingCompName, "general_log", "1"))
+				advance(removed, opsv1alpha1.OpsRunningPhase)
+				Eventually(testapps.CheckObj(&testCtx, parameterKey(defaultCompName), func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
+					g.Expect(cp.Status.ObservedGeneration).To(Equal(cp.Generation))
+					g.Expect(cp.Status.Validation).NotTo(BeNil())
+				})).Should(Succeed())
+				Expect(testapps.GetAndChangeObj(&testCtx, client.ObjectKeyFromObject(cluster), func(cluster *appsv1.Cluster) {
+					cluster.Spec.Shardings = nil
+				})()).To(Succeed())
+				removedResult := advance(removed, opsv1alpha1.OpsFailedPhase)
+				Expect(removedResult.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureRejected"))
+				for _, name := range names[1:] {
+					Expect(removedResult.Status.Components[name].Reason).To(Equal("ReconfigureAborted"))
+					Expect(removedResult.Status.Components[name].Message).To(ContainSubstring("is no longer targeted"))
+				}
+				Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
+				Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("2000")))
+				Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("max_connectionz"))
+			})
+
+			It("releases the queue so a reset can clear an unrelated validation error", func() {
+				waitConfig(defaultCompName, "general_log=0")
+				head := newRequest("blocked-after-submit", set(defaultCompName, "general_log", "1"))
+				advance(head, opsv1alpha1.OpsRunningPhase)
+				cpKey := parameterKey(defaultCompName)
+				Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
+				Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", cfgutil.ToPointer("1")))
+				Expect(testapps.GetAndChangeObj(&testCtx, cpKey, func(cp *parametersv1alpha1.ComponentParameter) {
+					cp.Spec.Desired.Assignments["max_connections"] = cfgutil.ToPointer("0")
+				})()).To(Succeed())
+				Eventually(testapps.CheckObj(&testCtx, cpKey, func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
+					g.Expect(cp.Status.ObservedGeneration).To(Equal(cp.Generation))
+					g.Expect(cp.Status.Phase).To(Equal(parametersv1alpha1.CMergeFailedPhase))
+					g.Expect(cp.Status.Validation).NotTo(BeNil())
+					g.Expect(cp.Status.Validation.Errors).To(ConsistOf(HaveField("Parameter", "max_connections")))
+				})).Should(Succeed())
+
+				queuedReset := reset("reset-queued-behind-blocked-request", "max_connections")
+				Eventually(func(g Gomega) {
+					_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: queuedReset})
+					g.Expect(err).NotTo(HaveOccurred())
+					currentCluster := &appsv1.Cluster{}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), currentCluster)).To(Succeed())
+					queue, err := opsutil.GetOpsRequestSliceFromCluster(currentCluster)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(queue).To(ConsistOf(
+						And(HaveField("Name", head.Name), HaveField("InQueue", false)),
+						And(HaveField("Name", queuedReset.Name), HaveField("InQueue", true)),
+					))
+				}).Should(Succeed())
+
+				failed := advance(head, opsv1alpha1.OpsFailedPhase)
+				Expect(failed.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureFailed"))
+				Expect(failed.Status.Components[defaultCompName].Message).To(And(ContainSubstring("Submitted changes"), ContainSubstring("max_connections")))
+				Expect(failed.Status.Conditions).To(ContainElement(And(
+					HaveField("Type", opsv1alpha1.ConditionTypeFailed),
+					HaveField("Message", opsv1alpha1.NewFailedCondition(failed, nil).Message),
+				)))
+				Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
+				Expect(cp.Spec.Desired.Assignments).To(And(
+					HaveKeyWithValue("general_log", cfgutil.ToPointer("1")),
+					HaveKeyWithValue("max_connections", cfgutil.ToPointer("0")),
+				))
+
+				advance(queuedReset, opsv1alpha1.OpsRunningPhase)
+				resetHash := waitConfig(defaultCompName, "general_log=1")
+				mockReconfigureDone(comp.Namespace, comp.Name, configSpecName, resetHash)
+				advance(queuedReset, opsv1alpha1.OpsSucceedPhase)
+				Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
+				Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", cfgutil.ToPointer("1")))
+				Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("max_connections"))
+				Expect(cp.Status.Validation).To(BeNil())
+			})
+
+			It("preserves a concurrent edit to the same key after a write conflict", func() {
+				apply("max_connections", "2000")
+				cpKey := parameterKey(defaultCompName)
+				conflicting := newRequest("same-key-conflict", set(defaultCompName, "max_connections", "3000"))
+				conflictOnSubmit(conflicting, "2500")
+				conflictHash := waitConfig(defaultCompName, "max_connections=2500")
+				mockReconfigureDone(comp.Namespace, comp.Name, configSpecName, conflictHash)
+				conflictResult := advance(conflicting, opsv1alpha1.OpsAbortedPhase)
+				Expect(conflictResult.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureAborted"))
+				Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
+				Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", cfgutil.ToPointer("2500")))
+			})
+
+			It("retries a write conflict after a change to a different key", func() {
+				apply("general_log", "1")
+				cpKey := parameterKey(defaultCompName)
+				unrelated := newRequest("different-key-conflict", set(defaultCompName, "general_log", "0"))
+				conflictOnSubmit(unrelated, "3000")
+				advance(unrelated, opsv1alpha1.OpsRunningPhase)
+				hash := waitConfig(defaultCompName, "general_log=0")
+				mockReconfigureDone(comp.Namespace, comp.Name, configSpecName, hash)
+				advance(unrelated, opsv1alpha1.OpsSucceedPhase)
+				Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
+				Expect(cp.Spec.Desired.Assignments).To(And(
+					HaveKeyWithValue("max_connections", cfgutil.ToPointer("3000")),
+					HaveKeyWithValue("general_log", cfgutil.ToPointer("0")),
+				))
+			})
 		})
 
 		It("should let explicit desired remove override assignments", func() {

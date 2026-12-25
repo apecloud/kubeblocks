@@ -138,8 +138,14 @@ func TestRestartReplacedTrigger(t *testing.T) {
 			if persisted.Status.Phase != tc.want {
 				t.Fatalf("phase=%s, want %s", persisted.Status.Phase, tc.want)
 			}
-			if tc.want == opsv1alpha1.OpsAbortedPhase && persisted.Status.CompletionTimestamp.IsZero() {
-				t.Fatal("abort was not persisted as terminal")
+			if tc.want == opsv1alpha1.OpsAbortedPhase {
+				if persisted.Status.CompletionTimestamp.IsZero() {
+					t.Fatal("abort was not persisted as terminal")
+				}
+				condition := meta.FindStatusCondition(persisted.Status.Conditions, opsv1alpha1.ConditionTypeAborted)
+				if condition == nil || condition.Message != "Aborted because the Cluster spec fields managed by this OpsRequest were overwritten" {
+					t.Fatalf("unexpected abort condition: %#v", condition)
+				}
 			}
 		})
 	}

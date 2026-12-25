@@ -437,23 +437,29 @@ func TestVolumeExpansionStopsUntilTargetForwardedAfterStart(t *testing.T) {
 }
 
 func TestVolumeExpansionTimeoutOrdering(t *testing.T) {
-	for _, state := range []string{"failed-30m", "aborted-generic", "completed-after-deadline"} {
-		t.Run(state, func(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		elapsed   time.Duration
+		timeout   int32
+		completed bool
+		want      opsv1alpha1.OpsPhase
+	}{
+		{"failed-30m", VolumeExpansionTimeOut + time.Minute, 0, false, opsv1alpha1.OpsFailedPhase},
+		{"aborted-generic", time.Minute, 1, false, opsv1alpha1.OpsAbortedPhase},
+		{"both-expired", VolumeExpansionTimeOut + time.Minute, 1, false, opsv1alpha1.OpsAbortedPhase},
+		{"completed-after-deadline", time.Minute, 1, true, opsv1alpha1.OpsAbortedPhase},
+		{"completed-before-deadline", time.Minute, 120, true, opsv1alpha1.OpsSucceedPhase},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			f := newVolumeExpansionFixture(t)
-			f.res.OpsRequest.Status.StartTimestamp = metav1.NewTime(time.Now().Add(-VolumeExpansionTimeOut - time.Minute))
-			f.res.OpsRequest.Spec.TimeoutSeconds = ptr.To(int32(1))
-			want := opsv1alpha1.OpsFailedPhase
-			if state == "aborted-generic" {
-				f.res.OpsRequest.Status.StartTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
-				want = opsv1alpha1.OpsAbortedPhase
-			}
-			if state == "completed-after-deadline" {
+			f.res.OpsRequest.Status.StartTimestamp = metav1.NewTime(time.Now().Add(-tc.elapsed))
+			f.res.OpsRequest.Spec.TimeoutSeconds = &tc.timeout
+			if tc.completed {
 				f.forward(t)
 				for i := range f.its.Status.InstanceStatus {
 					f.its.Status.InstanceStatus[i].UpToDate = true
 				}
 				f.publish(t)
-				want = opsv1alpha1.OpsSucceedPhase
 			}
 			status := f.res.OpsRequest.Status.DeepCopy()
 			if err := f.cli.Update(f.req.Ctx, f.res.OpsRequest); err != nil {
@@ -467,8 +473,11 @@ func TestVolumeExpansionTimeoutOrdering(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.reload(t)
-			if f.res.OpsRequest.Status.Phase != want {
-				t.Fatalf("phase=%s, want %s", f.res.OpsRequest.Status.Phase, want)
+			if f.res.OpsRequest.Status.Phase != tc.want {
+				t.Fatalf("phase=%s, want %s", f.res.OpsRequest.Status.Phase, tc.want)
+			}
+			if tc.want == opsv1alpha1.OpsAbortedPhase && f.res.OpsRequest.Status.Progress != status.Progress {
+				t.Fatal("expired request published new expansion progress")
 			}
 		})
 	}

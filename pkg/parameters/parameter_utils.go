@@ -21,6 +21,7 @@ package parameters
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -74,6 +75,89 @@ func MergeManagedParameterInputs(inputs *parametersv1alpha1.ParameterInputs, pat
 		merged.Assignments[key] = &copied
 	}
 	return merged
+}
+
+// SelectManagedParameterInputs copies assignments and ordered updates for the given
+// logical field names, preserving the original spelling of each key.
+func SelectManagedParameterInputs(inputs *parametersv1alpha1.ParameterInputs, fields map[string]bool) *parametersv1alpha1.ParameterInputs {
+	selected := &parametersv1alpha1.ParameterInputs{}
+	if inputs == nil || len(fields) == 0 {
+		return selected
+	}
+	for key, value := range inputs.Assignments {
+		if fields[parameterscore.GetValidFieldName(key)] {
+			copyAssignment(selected, key, value)
+		}
+	}
+	for _, update := range inputs.Updates {
+		if fields[parameterscore.GetValidFieldName(update.Key)] {
+			selected.Updates = append(selected.Updates, *update.DeepCopy())
+		}
+	}
+	return selected
+}
+
+// GroupManagedParameterInputs groups assignments and ordered updates by logical field name.
+func GroupManagedParameterInputs(inputs *parametersv1alpha1.ParameterInputs) map[string]parametersv1alpha1.ParameterInputs {
+	grouped := make(map[string]parametersv1alpha1.ParameterInputs)
+	if inputs == nil {
+		return grouped
+	}
+	for key, value := range inputs.Assignments {
+		field := parameterscore.GetValidFieldName(key)
+		entry := grouped[field]
+		copyAssignment(&entry, key, value)
+		grouped[field] = entry
+	}
+	for _, update := range inputs.Updates {
+		field := parameterscore.GetValidFieldName(update.Key)
+		entry := grouped[field]
+		entry.Updates = append(entry.Updates, *update.DeepCopy())
+		grouped[field] = entry
+	}
+	return grouped
+}
+
+func copyAssignment(inputs *parametersv1alpha1.ParameterInputs, key string, value *string) {
+	if inputs.Assignments == nil {
+		inputs.Assignments = make(map[string]*string)
+	}
+	if value != nil {
+		copied := *value
+		value = &copied
+	}
+	inputs.Assignments[key] = value
+}
+
+// ReplaceManagedParameterInputs replaces the given logical fields with their entries
+// from replacement. Fields absent from replacement are cleared. Other inputs are preserved.
+func ReplaceManagedParameterInputs(inputs, replacement *parametersv1alpha1.ParameterInputs, fields map[string]bool) *parametersv1alpha1.ParameterInputs {
+	result := inputs.DeepCopy()
+	if len(fields) == 0 {
+		return result
+	}
+	if result == nil {
+		result = &parametersv1alpha1.ParameterInputs{}
+	}
+	maps.DeleteFunc(result.Assignments, func(key string, _ *string) bool {
+		return fields[parameterscore.GetValidFieldName(key)]
+	})
+	result.Updates = slices.DeleteFunc(result.Updates, func(update parametersv1alpha1.ParameterUpdate) bool {
+		return fields[parameterscore.GetValidFieldName(update.Key)]
+	})
+
+	selected := SelectManagedParameterInputs(replacement, fields)
+	if result.Assignments == nil {
+		result.Assignments = selected.Assignments
+	} else {
+		maps.Copy(result.Assignments, selected.Assignments)
+	}
+	result.Updates = append(result.Updates, selected.Updates...)
+	if len(result.Assignments) == 0 && len(result.Updates) == 0 &&
+		len(result.Templates) == 0 && len(result.UnmanagedUpdates) == 0 {
+		return nil
+	}
+	return result
 }
 
 func ClassifyParamsFromConfigTemplate(params parametersv1alpha1.ComponentParameters,

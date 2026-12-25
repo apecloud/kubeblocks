@@ -40,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
@@ -392,13 +393,18 @@ var _ = Describe("OpsRequest Controller", func() {
 			}
 			opsutil.SetOpsRequestToCluster(secondCluster, []opsv1alpha1.OpsRecorder{{Name: deletedOpsName, Type: opsv1alpha1.RestartType}})
 			relatedOps := testops.NewOpsRequestObj("related-ops", helperNamespace, helperClusterName, opsv1alpha1.RestartType)
-			reconciler := newOpsRequestReconciler(firstCluster, secondCluster, relatedOps)
+			invalid := &appsv1.Cluster{ObjectMeta: metav1.ObjectMeta{
+				Name: "invalid", Namespace: helperNamespace,
+				Annotations: map[string]string{constant.OpsRequestAnnotationKey: "invalid"},
+			}}
+			reconciler := newOpsRequestReconciler(firstCluster, invalid, secondCluster, relatedOps)
 
 			reqCtx := ctrlutil.RequestCtx{
 				Ctx: ctx,
 				Req: reconcile.Request{NamespacedName: types.NamespacedName{Namespace: helperNamespace, Name: deletedOpsName}},
 			}
-			Expect(reconciler.handleOpsReqDeletedDuringRunning(reqCtx)).Should(Succeed())
+			_, err := reconciler.Reconcile(ctx, reqCtx.Req)
+			Expect(err).NotTo(HaveOccurred())
 
 			fetchedCluster := &appsv1.Cluster{}
 			Expect(reconciler.Client.Get(ctx, client.ObjectKeyFromObject(firstCluster), fetchedCluster)).Should(Succeed())
@@ -1023,6 +1029,12 @@ var _ = Describe("OpsRequest Controller", func() {
 				request.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] = ops1.Name
 			})).Should(Succeed())
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops2))).Should(Equal(opsv1alpha1.OpsPendingPhase))
+			Eventually(testapps.CheckObj(&testCtx, clusterKey, func(g Gomega, cluster *appsv1.Cluster) {
+				queue, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(queue).To(HaveLen(2))
+				g.Expect(queue[1].Name).To(Equal(ops2.Name))
+			})).Should(Succeed())
 
 			By("create third restart ops")
 			ops3 := createRestartOps(clusterObj.Name, 3)
@@ -1039,23 +1051,23 @@ var _ = Describe("OpsRequest Controller", func() {
 			})).Should(Succeed())
 
 			By("mock ops1 phase to Succeed")
+			// Restart uses a second-resolution timestamp. Give ops2 a distinct restart target.
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ops1), ops1)).To(Succeed())
+			time.Sleep(time.Until(ops1.Status.StartTimestamp.Add(time.Second)))
 			mockCompRunning(replicas, true)
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops1))).Should(Equal(opsv1alpha1.OpsSucceedPhase))
-			Eventually(testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(ops2), func(g Gomega, opsRequest *opsv1alpha1.OpsRequest) {
-				g.Expect(opsRequest.Annotations[constant.ReconcileAnnotationKey]).ShouldNot(BeEmpty())
-			})).Should(Succeed())
 
-			By("expect for next ops is Running")
+			By("running ops2 after ops1 leaves the queue while ops3 keeps waiting")
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops2))).Should(Equal(opsv1alpha1.OpsRunningPhase))
 			Eventually(testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(clusterObj), func(g Gomega, cluster *appsv1.Cluster) {
-				// ops1 should be dequeue
-				opsSlice, _ := opsutil.GetOpsRequestSliceFromCluster(cluster)
-				g.Expect(len(opsSlice)).Should(Equal(2))
+				opsSlice, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(opsSlice).To(HaveLen(2))
+				g.Expect(opsSlice[0].Name).To(Equal(ops2.Name))
 				g.Expect(opsSlice[0].InQueue).Should(BeFalse())
+				g.Expect(opsSlice[1].Name).To(Equal(ops3.Name))
 				g.Expect(opsSlice[1].InQueue).Should(BeTrue())
 			})).Should(Succeed())
-
-			// TODO: test head opsRequest phase is Failed by mocking pod is Failed
 		})
 
 		XIt("test opsRequest force flag", func() {
@@ -1351,6 +1363,11 @@ func TestOpsRequestDeletionWithoutCluster(t *testing.T) {
 	if err := r.Get(ctx, client.ObjectKeyFromObject(ops), &opsv1alpha1.OpsRequest{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("request without its Cluster was not finalized: %v", err)
 	}
+	// A queued retry after deletion should stop.
+	result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)})
+	if err != nil || !result.IsZero() {
+		t.Fatalf("deleted request requeued: result=%v err=%v", result, err)
+	}
 }
 
 func TestOpsRequestSameOwnerStillExecutesStop(t *testing.T) {
@@ -1365,6 +1382,334 @@ func TestOpsRequestSameOwnerStillExecutesStop(t *testing.T) {
 	if !ptr.Deref(actual.Spec.ComponentSpecs[0].Stop, false) {
 		t.Fatal("Stop did not update its original Cluster")
 	}
+}
+
+func TestFailedQueueHeadOnlyCancelsExplicitDependents(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	cluster, independent := ownerTestObjects()
+	cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{
+		Name: "aux", ComponentDef: "database", Replicas: 1,
+	})
+	independent.Status.Phase = opsv1alpha1.OpsPendingPhase
+	head := independent.DeepCopy()
+	head.Name, head.UID = "restart-aux", "restart"
+	head.Spec.Type = opsv1alpha1.RestartType
+	head.Labels[constant.OpsRequestTypeLabelKey] = string(head.Spec.Type)
+	head.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "aux"}}
+	// Backup runs outside the Cluster queue. Waiting for it must not hide a failed Restart.
+	backup := independent.DeepCopy()
+	backup.Name, backup.UID = "backup-db", "backup"
+	backup.Spec.Type = opsv1alpha1.BackupType
+	backup.Labels[constant.OpsRequestTypeLabelKey] = string(backup.Spec.Type)
+	backup.Status.Phase = opsv1alpha1.OpsRunningPhase
+	dependent := independent.DeepCopy()
+	dependent.Name, dependent.UID = "stop-after-restart", "dependent"
+	dependent.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: backup.Name + "," + head.Name}
+	last := independent.DeepCopy()
+	last.Name, last.UID = "stop-after-stop", "last"
+	last.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: dependent.Name}
+	r := ownerTestReconciler(t, cluster, head, backup, dependent, last, independent)
+	// Cancellation must still work when neither prerequisite can accept another annotation.
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if op, ok := obj.(*opsv1alpha1.OpsRequest); ok && op.Annotations[constant.RelatedOpsAnnotationKey] != "" {
+				return fmt.Errorf("cannot register a waiter on %s", op.Name)
+			}
+			return cli.Update(ctx, obj, opts...)
+		},
+	})
+	step := func(op *opsv1alpha1.OpsRequest, phase opsv1alpha1.OpsPhase) {
+		t.Helper()
+		reconcileOwnerTest(t, r, op)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(op), op)).To(Succeed())
+		g.Expect(op.Status.Phase).To(Equal(phase), op.Name)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+	}
+	step(head, opsv1alpha1.OpsCreatingPhase)
+	for _, op := range []*opsv1alpha1.OpsRequest{dependent, last, independent} {
+		step(op, opsv1alpha1.OpsPendingPhase)
+	}
+
+	// Restart fails validation on its Creating retry after the target disappears.
+	cluster.Spec.ComponentSpecs = cluster.Spec.ComponentSpecs[:1]
+	g.Expect(r.Update(ctx, cluster)).To(Succeed())
+	step(head, opsv1alpha1.OpsFailedPhase)
+	for _, op := range []*opsv1alpha1.OpsRequest{independent, dependent, last} {
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(op), op)).To(Succeed())
+		g.Expect(op.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase), op.Name)
+	}
+
+	// The first Cluster update wakes the next waiter to acquire the queue lock.
+	// Its own queue update wakes it again to check dependencies.
+	advance := func(op *opsv1alpha1.OpsRequest, phase opsv1alpha1.OpsPhase) {
+		t.Helper()
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(op)}
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+		step(op, opsv1alpha1.OpsPendingPhase)
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+		step(op, phase)
+	}
+	checkCancelled := func(op, prerequisite *opsv1alpha1.OpsRequest) {
+		t.Helper()
+		advance(op, opsv1alpha1.OpsCancelledPhase)
+		condition := meta.FindStatusCondition(op.Status.Conditions, opsv1alpha1.ConditionTypeCancelled)
+		g.Expect(condition).NotTo(BeNil(), op.Name)
+		g.Expect(condition.Status).To(Equal(metav1.ConditionTrue))
+		g.Expect(condition.Reason).To(Equal(opsv1alpha1.ReasonOpsCancelByController))
+		g.Expect(condition.Message).To(ContainSubstring(prerequisite.Name))
+		g.Expect(condition.Message).To(ContainSubstring(string(prerequisite.Status.Phase)))
+	}
+	checkCancelled(dependent, head)
+	checkCancelled(last, dependent)
+	g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(BeNil())
+	advance(independent, opsv1alpha1.OpsCreatingPhase)
+	step(independent, opsv1alpha1.OpsRunningPhase)
+	g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(HaveValue(BeTrue()))
+}
+
+func TestOpsRequestWaitsOnlyForUnfinishedPrerequisites(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	cluster, stop := ownerTestObjects()
+	stop.Status.Phase = opsv1alpha1.OpsPendingPhase
+	running := stop.DeepCopy()
+	running.Name, running.UID = "backup-running", "running"
+	running.Spec.Type = opsv1alpha1.BackupType
+	running.Labels[constant.OpsRequestTypeLabelKey] = string(running.Spec.Type)
+	running.Status.Phase = opsv1alpha1.OpsRunningPhase
+	done := running.DeepCopy()
+	done.Name, done.UID = "backup-done", "done"
+	done.Status.Phase = opsv1alpha1.OpsSucceedPhase
+	stop.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: running.Name + "," + done.Name}
+	r := ownerTestReconciler(t, cluster, stop, running, done)
+	refresh := func(op *opsv1alpha1.OpsRequest) {
+		t.Helper()
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(op), op)).To(Succeed())
+	}
+
+	reconcileOwnerTest(t, r, stop)
+	reconcileOwnerTest(t, r, stop)
+	refresh(stop)
+	refresh(running)
+	refresh(done)
+	g.Expect(stop.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
+	g.Expect(running.Annotations[constant.RelatedOpsAnnotationKey]).To(Equal(stop.Name))
+	g.Expect(done.Annotations).NotTo(HaveKey(constant.RelatedOpsAnnotationKey))
+
+	running.Status.Phase = opsv1alpha1.OpsSucceedPhase
+	g.Expect(r.Status().Update(ctx, running)).To(Succeed())
+	reconcileOwnerTest(t, r, running)
+	refresh(stop)
+	g.Expect(stop.Annotations[constant.ReconcileAnnotationKey]).To(Equal(running.ResourceVersion))
+	reconcileOwnerTest(t, r, stop)
+	refresh(stop)
+	g.Expect(stop.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+}
+
+func TestOpsRequestNotificationsStopAfterDependencyChange(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	cluster, stop := ownerTestObjects()
+	stop.Status.Phase = opsv1alpha1.OpsPendingPhase
+	backup := stop.DeepCopy()
+	backup.Name, backup.UID = "backup", "backup"
+	backup.Spec.Type = opsv1alpha1.BackupType
+	backup.Labels[constant.OpsRequestTypeLabelKey] = string(backup.Spec.Type)
+	backup.Spec.Backup = &opsv1alpha1.Backup{BackupPolicyName: "policy", BackupMethod: "snapshot"}
+	running := backup.DeepCopy()
+	running.Name, running.UID = "running", "running"
+	running.Status.Phase = opsv1alpha1.OpsRunningPhase
+	const dependsOn = constant.OpsDependentOnSuccessfulOpsAnnoKey
+	backup.Annotations = map[string]string{dependsOn: running.Name}
+	stop.Annotations = map[string]string{dependsOn: running.Name + "," + backup.Name}
+	r := ownerTestReconciler(t, cluster, stop, backup, running)
+	refresh := func(op *opsv1alpha1.OpsRequest) {
+		t.Helper()
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(op), op)).To(Succeed())
+	}
+	step := func(op *opsv1alpha1.OpsRequest, phase opsv1alpha1.OpsPhase) {
+		t.Helper()
+		reconcileOwnerTest(t, r, op)
+		refresh(op)
+		g.Expect(op.Status.Phase).To(Equal(phase), op.Name)
+	}
+	step(backup, opsv1alpha1.OpsPendingPhase)
+	step(stop, opsv1alpha1.OpsPendingPhase)
+	refresh(backup)
+	g.Expect(backup.Annotations[constant.RelatedOpsAnnotationKey]).To(Equal(stop.Name))
+
+	// Reverse the dependency while both requests are waiting. Backup still remembers Stop.
+	stop.Annotations[dependsOn] = running.Name
+	g.Expect(r.Update(ctx, stop)).To(Succeed())
+	step(stop, opsv1alpha1.OpsPendingPhase)
+	backup.Annotations[dependsOn] = stop.Name
+	g.Expect(r.Update(ctx, backup)).To(Succeed())
+	step(backup, opsv1alpha1.OpsPendingPhase)
+	refresh(stop)
+	stop.Spec.Cancel = true
+	g.Expect(r.Update(ctx, stop)).To(Succeed())
+	step(stop, opsv1alpha1.OpsCancelledPhase)
+	step(stop, opsv1alpha1.OpsCancelledPhase)
+	refresh(backup)
+	g.Expect(backup.Annotations[constant.ReconcileAnnotationKey]).To(Equal(stop.ResourceVersion))
+	step(backup, opsv1alpha1.OpsCancelledPhase)
+
+	// Replaying either completion must not trigger another round of notifications.
+	stopVersion, backupVersion := stop.ResourceVersion, backup.ResourceVersion
+	step(backup, opsv1alpha1.OpsCancelledPhase)
+	step(stop, opsv1alpha1.OpsCancelledPhase)
+	refresh(backup)
+	g.Expect(stop.ResourceVersion).To(Equal(stopVersion))
+	g.Expect(backup.ResourceVersion).To(Equal(backupVersion))
+}
+
+func TestOpsRequestRetriesMissingDependency(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		cluster, ops := ownerTestObjects()
+		// OpsManager reads this ConfigMap before dispatch and again on completion.
+		ops.Annotations = map[string]string{constant.DisableHAAnnotationKey: "ha"}
+		ops.Spec.TimeoutSeconds = ptr.To(int32(10))
+		ops.Status.Phase = opsv1alpha1.OpsPendingPhase
+		r := ownerTestReconciler(t, cluster, ops)
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+		expectRetry := func(phase opsv1alpha1.OpsPhase) {
+			t.Helper()
+			result, err := r.Reconcile(ctx, req)
+			if !apierrors.IsNotFound(err) {
+				t.Errorf("%s lost dependency error: result=%v err=%v", phase, result, err)
+			}
+			g.Expect(r.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(phase))
+		}
+
+		reconcileOwnerTest(t, r, ops)
+		expectRetry(opsv1alpha1.OpsCreatingPhase)
+		config := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+			Name: "ha", Namespace: ops.Namespace, Annotations: map[string]string{"enable": "true"},
+		}}
+		g.Expect(r.Create(ctx, config)).To(Succeed())
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(HaveValue(BeTrue()))
+
+		// Stop has completed, but its dependency disappeared before the final reconcile.
+		cluster.Status.Phase = appsv1.StoppedClusterPhase
+		cluster.Status.Components["db"] = appsv1.ClusterComponentStatus{
+			Phase: appsv1.StoppedComponentPhase, ObservedGeneration: cluster.Generation, UpToDate: true,
+		}
+		g.Expect(r.Status().Update(ctx, cluster)).To(Succeed())
+		its := &workloads.InstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "demo-db", Namespace: cluster.Namespace}}
+		its.Spec.Stop = ptr.To(true)
+		its.Spec.Replicas = ptr.To(int32(1))
+		its.Status.InstanceStatus = []workloads.InstanceStatus{{
+			PodName: "demo-db-0", DesiredState: workloads.InstanceDesiredStateOffline, CurrentState: workloads.InstanceCurrentStateAbsent,
+		}}
+		g.Expect(r.Create(ctx, its)).To(Succeed())
+		g.Expect(r.Delete(ctx, config)).To(Succeed())
+		expectRetry(opsv1alpha1.OpsRunningPhase)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+
+		time.Sleep(10 * time.Second)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+	})
+}
+
+func TestOpsRequestTimeoutBeforeActionRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		cluster, ops := ownerTestObjects()
+		ops.Status.Phase = opsv1alpha1.OpsPendingPhase
+		ops.Spec.TimeoutSeconds = ptr.To(int32(10))
+		r := ownerTestReconciler(t, cluster, ops)
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+
+		// The first Stop attempt fails before the Cluster accepts the change.
+		base := r.Client.(client.WithWatch)
+		writeErr := errors.New("cluster write unavailable")
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
+			Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+				return writeErr
+			},
+		})
+		_, err := r.Reconcile(ctx, req)
+		g.Expect(err).To(MatchError(writeErr))
+		r.Client = base
+		time.Sleep(10 * time.Second)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+		g.Expect(ops.Status.CompletionTimestamp.IsZero()).To(BeFalse())
+		g.Expect(meta.IsStatusConditionTrue(ops.Status.Conditions, opsv1alpha1.ConditionTypeAborted)).To(BeTrue())
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(BeNil())
+		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+	})
+}
+
+func TestOpsRequestTimeoutRejectsStaleCreatingAndRetriesDequeue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		cluster, ops := ownerTestObjects()
+		ops.Status.Phase = opsv1alpha1.OpsPendingPhase
+		ops.Spec.TimeoutSeconds = ptr.To(int32(10))
+		r := ownerTestReconciler(t, cluster, ops)
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+		reconcileOwnerTest(t, r, ops)
+		creating := &opsv1alpha1.OpsRequest{}
+		g.Expect(r.Get(ctx, req.NamespacedName, creating)).To(Succeed())
+		g.Expect(creating.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+
+		// A stale Creating timeout must not leak through the controller's error flush.
+		time.Sleep(10 * time.Second)
+		base := r.Client.(client.WithWatch)
+		recorder := record.NewFakeRecorder(10)
+		r.Recorder = recorder
+		r.Client = withCachedOpsRequest(base, creating)
+		_, err := r.Reconcile(ctx, req)
+		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "stale timeout returned %v", err)
+		current := &opsv1alpha1.OpsRequest{}
+		g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
+		g.Expect(current.Status).To(Equal(ops.Status))
+		g.Expect(recorder.Events).NotTo(Receive())
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+
+		// The current request can expire even if releasing the queue needs a retry.
+		dequeueErr := errors.New("cluster update unavailable")
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
+			Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+				return dequeueErr
+			},
+		})
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(err).To(MatchError(dequeueErr))
+		g.Expect(base.Get(ctx, req.NamespacedName, current)).To(Succeed())
+		g.Expect(current.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ContainElement(req))
+		r.Client = base
+		reconcileOwnerTest(t, r, current)
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+	})
 }
 
 func TestOpsRequestRunningDeletionStillWaitsForCompletion(t *testing.T) {
@@ -1391,6 +1736,617 @@ func TestOpsRequestRunningDeletionStillWaitsForCompletion(t *testing.T) {
 	if after.Annotations[constant.OpsRequestAnnotationKey] != cluster.Annotations[constant.OpsRequestAnnotationKey] {
 		t.Fatal("Running deletion removed its queue entry")
 	}
+}
+
+func TestReconfigureSubmission(t *testing.T) {
+	parameter := func(name string, generation int64) *parametersv1alpha1.ComponentParameter {
+		return &parametersv1alpha1.ComponentParameter{
+			ObjectMeta: metav1.ObjectMeta{Name: "demo-" + name, Namespace: "default", Generation: generation},
+			Spec:       parametersv1alpha1.ComponentParameterSpec{ClusterName: "demo", ComponentName: name},
+			Status:     parametersv1alpha1.ComponentParameterStatus{Phase: parametersv1alpha1.CFinishedPhase, ObservedGeneration: 1},
+		}
+	}
+	pending := func(t *testing.T, parameters ...*parametersv1alpha1.ComponentParameter) (*OpsRequestReconciler, *appsv1.Cluster, *opsv1alpha1.OpsRequest) {
+		t.Helper()
+		g := NewWithT(t)
+		cluster, ops := ownerTestObjects()
+		ops.Name = "reconfigure-demo"
+		ops.Spec.Type = opsv1alpha1.ReconfiguringType
+		ops.Labels[constant.OpsRequestTypeLabelKey] = string(ops.Spec.Type)
+		ops.Status.Phase = opsv1alpha1.OpsPendingPhase
+		cluster.Spec.ComponentSpecs = nil
+		r := ownerTestReconciler(t)
+		g.Expect(parametersv1alpha1.AddToScheme(r.Scheme)).To(Succeed())
+		builder := fake.NewClientBuilder().WithScheme(r.Scheme).WithStatusSubresource(cluster, ops, &parametersv1alpha1.ComponentParameter{})
+		for i, cp := range parameters {
+			builder.WithObjects(cp)
+			name := cp.Spec.ComponentName
+			cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: name, ComponentDef: "database", Replicas: 1})
+			pair := opsv1alpha1.ParameterPair{Key: "max_connections", Value: ptr.To("0")}
+			if i > 0 {
+				pair = opsv1alpha1.ParameterPair{Key: "general_log", Value: ptr.To("1")}
+			}
+			ops.Spec.Reconfigures = append(ops.Spec.Reconfigures, opsv1alpha1.Reconfigure{
+				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: name},
+				Parameters:   []opsv1alpha1.ParameterPair{pair},
+			})
+		}
+		r.Client = builder.WithObjects(cluster, ops).Build()
+		return r, cluster, ops
+	}
+	start := func(t *testing.T, parameters ...*parametersv1alpha1.ComponentParameter) (*OpsRequestReconciler, *appsv1.Cluster, *opsv1alpha1.OpsRequest) {
+		t.Helper()
+		g := NewWithT(t)
+		r, cluster, ops := pending(t, parameters...)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+		g.Expect(ops.Status.StartTimestamp.IsZero()).To(BeFalse())
+		g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Annotations).To(HaveKey(constant.OpsRequestAnnotationKey))
+		return r, cluster, ops
+	}
+	rejectMaxConnections := func(t *testing.T, cli client.Client, cp *parametersv1alpha1.ComponentParameter) {
+		t.Helper()
+		cp.Status.ObservedGeneration = cp.Generation
+		cp.Status.Phase = parametersv1alpha1.CMergeFailedPhase
+		cp.Status.Message = "max_connections must be positive"
+		cp.Status.Validation = &parametersv1alpha1.ParameterValidationStatus{
+			ObservedGeneration: cp.Generation,
+			Errors: []parametersv1alpha1.ParameterValidationError{{
+				Parameter: "max_connections",
+				Reason:    parametersv1alpha1.ParameterValidationReasonInvalidValue,
+				Message:   "invalid max_connections",
+			}},
+		}
+		NewWithT(t).Expect(cli.Status().Update(t.Context(), cp)).To(Succeed())
+	}
+	t.Run("a stale Creating request cannot submit a rejected change after an unrelated repair", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db := parameter("db", 1)
+		db.Spec.Desired = &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{"bad_key": ptr.To("1")}}
+		db.Status.Phase = parametersv1alpha1.CMergeFailedPhase
+		db.Status.Message = "unknown parameter bad_key"
+		r, _, ops := start(t, db)
+		base := r.Client.(client.WithWatch)
+		cached := ops.DeepCopy()
+		key := client.ObjectKeyFromObject(ops)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureBlocked"))
+
+		// The repair is visible before the OpsRequest cache observes Running.
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		db.Spec.Desired = nil
+		db.Generation++
+		g.Expect(base.Update(ctx, db)).To(Succeed())
+		db.Status = parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: db.Generation, Phase: parametersv1alpha1.CFinishedPhase}
+		g.Expect(base.Status().Update(ctx, db)).To(Succeed())
+		r.Client = withCachedOpsRequest(base, cached)
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired).To(BeNil())
+		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+		r.Client = base
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureBlocked"))
+		g.Expect(ops.Status.Components["db"].Message).To(Equal("Changes were not submitted because the current configuration has errors: unknown parameter bad_key"))
+	})
+
+	t.Run("publishes both submissions when entering Running", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db, peer := parameter("db", 1), parameter("peer", 2)
+		r, _, ops := start(t, db, peer)
+		base := r.Client.(client.WithWatch)
+		var patches []opsv1alpha1.OpsPhase
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, cli client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if request, ok := obj.(*opsv1alpha1.OpsRequest); ok {
+					patches = append(patches, request.Status.Phase)
+					if request.Status.Phase == opsv1alpha1.OpsCreatingPhase {
+						g.Expect(request.Status.Components).To(BeEmpty())
+					}
+				}
+				return cli.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+			},
+		})
+		result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)})
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+		g.Expect(patches).To(BeEmpty())
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
+		peer.Status.ObservedGeneration = peer.Generation
+		g.Expect(base.Status().Update(ctx, peer)).To(Succeed())
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(patches).To(Equal([]opsv1alpha1.OpsPhase{opsv1alpha1.OpsCreatingPhase, opsv1alpha1.OpsRunningPhase}))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
+			g.Expect(ops.Status.Components[cp.Spec.ComponentName].Reason).To(Equal("ReconfigureSubmitted"))
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+			g.Expect(cp.Spec.Desired).NotTo(BeNil())
+		}
+	})
+
+	t.Run("only submitted changes can succeed after a configuration repair", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db, peer := parameter("db", 1), parameter("peer", 1)
+		blocked := parameter("blocked", 1)
+		blocked.Spec.Desired = &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{"max_connections": ptr.To("0")}}
+		blocked.Status.Phase = parametersv1alpha1.CMergeFailedPhase
+		blocked.Status.Message = "invalid max_connections"
+		r, _, ops := start(t, db, peer, blocked)
+		reconcileOwnerTest(t, r, ops)
+		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+			cp.Generation++
+			if cp == peer {
+				cp.Spec.Desired.Assignments["max_connections"] = ptr.To("0")
+			}
+			g.Expect(r.Update(ctx, cp)).To(Succeed())
+		}
+		rejectMaxConnections(t, r.Client, peer)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		g.Expect(ops.Status.Components["blocked"].Reason).To(Equal("ReconfigureBlocked"))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(blocked), blocked)).To(Succeed())
+		g.Expect(blocked.Spec.Desired.Assignments).NotTo(HaveKey("general_log"))
+		g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureFailed"))
+		g.Expect(ops.Status.Components["peer"].Message).To(Equal("Submitted changes could not be applied because other parameters are invalid: " + peer.Status.Message))
+
+		// Both targets now have the requested value, but only peer received it from this request.
+		blocked.Spec.Desired.Assignments["general_log"] = ptr.To("1")
+		for _, cp := range []*parametersv1alpha1.ComponentParameter{blocked, peer} {
+			delete(cp.Spec.Desired.Assignments, "max_connections")
+			cp.Generation++
+			g.Expect(r.Update(ctx, cp)).To(Succeed())
+			cp.Status = parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: cp.Generation, Phase: parametersv1alpha1.CFinishedPhase}
+			g.Expect(r.Status().Update(ctx, cp)).To(Succeed())
+		}
+		db.Status = parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: db.Generation, Phase: parametersv1alpha1.CFailedAndPausePhase, Message: "reload failed"}
+		g.Expect(r.Status().Update(ctx, db)).To(Succeed())
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+		g.Expect(ops.Status.Components["blocked"].Reason).To(Equal("ReconfigureBlocked"))
+		g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureSucceeded"))
+		g.Expect(ops.Status.Components["peer"].Message).To(BeEmpty())
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureFailed"))
+		g.Expect(ops.Status.Components["db"].Message).To(Equal("reload failed"))
+	})
+
+	t.Run("an apply failure leaves the submitted value intact", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db := parameter("db", 1)
+		r, _, ops := pending(t, db)
+		ops.Spec.Reconfigures[0].Parameters[0].Value = ptr.To("500")
+		g.Expect(r.Update(ctx, ops)).To(Succeed())
+		reconcileOwnerTest(t, r, ops)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("500")))
+		db.Generation++
+		g.Expect(r.Update(ctx, db)).To(Succeed())
+		db.Status = parametersv1alpha1.ComponentParameterStatus{
+			ObservedGeneration: db.Generation,
+			Phase:              parametersv1alpha1.CFailedAndPausePhase,
+			ConfigurationItemStatus: []parametersv1alpha1.ConfigTemplateItemDetailStatus{{
+				Name:            "mysql-config",
+				Phase:           parametersv1alpha1.CFailedAndPausePhase,
+				UpdateRevision:  "2",
+				ReconcileDetail: &parametersv1alpha1.ReconcileDetail{CurrentRevision: "2", ErrMessage: "reload failed"},
+			}},
+		}
+		g.Expect(r.Status().Update(ctx, db)).To(Succeed())
+
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureFailed"))
+		g.Expect(ops.Status.Components["db"].Message).To(Equal("Failed to apply configuration changes"))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("500")))
+	})
+
+	t.Run("rollback waits for the rejection to be saved", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db := parameter("db", 1)
+		r, _, ops := start(t, db)
+		base := r.Client.(client.WithWatch)
+		key := client.ObjectKeyFromObject(ops)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		db.Generation++
+		g.Expect(base.Update(ctx, db)).To(Succeed())
+		rejectMaxConnections(t, base, db)
+
+		// Change the request after validation, just before the result is persisted.
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, cli client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				op, ok := obj.(*opsv1alpha1.OpsRequest)
+				if ok && op.Status.Phase == opsv1alpha1.OpsRunningPhase && op.Status.Components["db"].Reason == "ReconfigureRejected" {
+					g.Expect(cli.Get(ctx, key, ops)).To(Succeed())
+					ops.Labels["test"] = "updated"
+					g.Expect(cli.Update(ctx, ops)).To(Succeed())
+				}
+				return cli.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+			},
+		})
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureSubmitted"))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
+
+		r.Client = base
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureRejected"))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired).To(BeNil())
+	})
+
+	t.Run("a stale Running event cannot replace a recorded rejection after rollback", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db, peer := parameter("db", 1), parameter("peer", 1)
+		r, _, ops := start(t, db, peer)
+		base := r.Client.(client.WithWatch)
+		key := client.ObjectKeyFromObject(ops)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+		cached := ops.DeepCopy()
+		g.Expect(cached.Status.Components["db"].Reason).To(Equal("ReconfigureSubmitted"))
+		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+			cp.Generation++
+			g.Expect(base.Update(ctx, cp)).To(Succeed())
+		}
+		rejectMaxConnections(t, base, db)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureRejected"))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired).To(BeNil())
+		db.Generation++
+		g.Expect(base.Update(ctx, db)).To(Succeed())
+		db.Status = parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: db.Generation, Phase: parametersv1alpha1.CFinishedPhase}
+		g.Expect(base.Status().Update(ctx, db)).To(Succeed())
+
+		r.Client = withCachedOpsRequest(base, cached)
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		g.Expect(err == nil || apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureRejected"))
+		g.Expect(ops.Status.Components["db"].Message).To(ContainSubstring("invalid max_connections"))
+
+		r.Client = base
+		peer.Status.ObservedGeneration = peer.Generation
+		g.Expect(base.Status().Update(ctx, peer)).To(Succeed())
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+		g.Expect(ops.Status.Components["db"].Message).To(ContainSubstring("invalid max_connections"))
+		g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureSucceeded"))
+		g.Expect(meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)).To(HaveField("Message", opsv1alpha1.NewFailedCondition(ops, nil).Message))
+	})
+
+	t.Run("a later edit is preserved after rollback while another target is pending", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db, peer := parameter("db", 1), parameter("peer", 1)
+		r, _, ops := start(t, db, peer)
+		reconcileOwnerTest(t, r, ops)
+		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+			cp.Generation++
+			g.Expect(r.Update(ctx, cp)).To(Succeed())
+		}
+		rejectMaxConnections(t, r.Client, db)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureRejected"))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired).To(BeNil())
+
+		db.Spec.Desired = &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{"max_connections": ptr.To("500")}}
+		db.Generation++
+		g.Expect(r.Update(ctx, db)).To(Succeed())
+		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
+			cp.Status = parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: cp.Generation, Phase: parametersv1alpha1.CFinishedPhase}
+			g.Expect(r.Status().Update(ctx, cp)).To(Succeed())
+		}
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureAborted"))
+		g.Expect(ops.Status.Components["db"].Message).To(Equal("Submitted parameter values were overwritten"))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("500")))
+	})
+
+	t.Run("a missing ComponentParameter fails preparation without saving partial values", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db, peer := parameter("db", 1), parameter("peer", 1)
+		r, cluster, ops := pending(t, db, peer)
+		g.Expect(r.Delete(ctx, peer)).To(Succeed())
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+		g.Expect(ops.Status.LastConfiguration.Components).To(BeEmpty())
+		g.Expect(ops.Status.Conditions).To(ContainElement(HaveField("Reason", opsv1alpha1.ReasonValidateFailed)))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired).To(BeNil())
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+	})
+
+	t.Run("a target lost after preparation prevents the first write", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		// A pending validation on the first target must not hide the loss of the second.
+		db, peer := parameter("db", 2), parameter("peer", 1)
+		r, _, ops := start(t, db, peer)
+		g.Expect(r.Delete(ctx, peer)).To(Succeed())
+		reconcileOwnerTest(t, r, ops)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired).To(BeNil())
+	})
+
+	t.Run("losing a target after a partial submission still restores the rejected change", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db, peer, rest := parameter("db", 1), parameter("peer", 1), parameter("rest", 1)
+		previous := &parametersv1alpha1.ParameterInputs{
+			Assignments: map[string]*string{"max_connections": ptr.To("500"), "other": ptr.To("unchanged")},
+			Updates: []parametersv1alpha1.ParameterUpdate{
+				{Type: parametersv1alpha1.ParameterUpdateRemove, Key: "max_connections"},
+				{Type: parametersv1alpha1.ParameterUpdateSet, Key: "max_connections", Value: ptr.To("600")},
+			},
+		}
+		db.Spec.Desired = previous.DeepCopy()
+		r, _, ops := start(t, db, peer, rest)
+		saved := ops.Status.LastConfiguration.DeepCopy()
+		g.Expect(saved.Components["db"].Parameters).To(Equal(&opsv1alpha1.LastParameters{
+			Assignments: map[string]*string{"max_connections": ptr.To("500")},
+			Updates:     previous.Updates,
+		}))
+		g.Expect(saved.Components["peer"].Parameters).To(Equal(&opsv1alpha1.LastParameters{}))
+		g.Expect(saved.Components["rest"].Parameters).To(Equal(&opsv1alpha1.LastParameters{}))
+		base := r.Client.(client.WithWatch)
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
+			Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if obj.GetName() == peer.Name {
+					return apierrors.NewConflict(schema.GroupResource{}, peer.Name, errors.New("concurrent update"))
+				}
+				return cli.Patch(ctx, obj, patch, opts...)
+			},
+		})
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)})
+		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+		r.Client = base
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired.Assignments["max_connections"]).To(HaveValue(Equal("0")))
+		g.Expect(db.Spec.Desired.Updates).To(BeEmpty())
+		db.Generation++
+		g.Expect(r.Update(ctx, db)).To(Succeed())
+		rejectMaxConnections(t, base, db)
+		g.Expect(r.Delete(ctx, peer)).To(Succeed())
+		reconcileOwnerTest(t, r, ops)
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+		g.Expect(ops.Status.LastConfiguration).To(Equal(*saved))
+		g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureAborted"))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired).To(Equal(previous))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(rest), rest)).To(Succeed())
+		g.Expect(rest.Spec.Desired).To(BeNil())
+	})
+
+	for _, shrink := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stop survives a lost status response, scale-in=%t", shrink), func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			db, peer, rest := parameter("db", 1), parameter("peer", 1), parameter("rest", 1)
+			r, cluster, ops := pending(t, db, peer, rest)
+			base := r.Client.(client.WithWatch)
+			removed := "rest"
+			var shard *appsv1.Component
+			if shrink {
+				removed = "group-1"
+				cluster.Spec.Shardings = []appsv1.ClusterSharding{{Name: "group", Shards: 2}}
+				g.Expect(r.Update(ctx, cluster)).To(Succeed())
+				ops.Spec.Reconfigures = append(ops.Spec.Reconfigures, opsv1alpha1.Reconfigure{
+					ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "group"},
+					Parameters:   []opsv1alpha1.ParameterPair{{Key: "general_log", Value: ptr.To("1")}},
+				})
+				g.Expect(r.Update(ctx, ops)).To(Succeed())
+				for _, name := range []string{"group-0", "group-1"} {
+					shard = &appsv1.Component{ObjectMeta: metav1.ObjectMeta{
+						Name: constant.GenerateClusterComponentName(cluster.Name, name), Namespace: cluster.Namespace,
+						Labels:     constant.GetClusterLabels(cluster.Name, map[string]string{constant.KBAppShardingNameLabelKey: "group"}),
+						Finalizers: []string{constant.DBComponentFinalizerName},
+					}}
+					g.Expect(r.Create(ctx, shard)).To(Succeed())
+					cp := parameter(name, 1)
+					g.Expect(r.Create(ctx, cp)).To(Succeed())
+					cp.Status = db.Status
+					g.Expect(r.Status().Update(ctx, cp)).To(Succeed())
+				}
+			}
+			reconcileOwnerTest(t, r, ops)
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+			interrupted := errors.New("interrupted submission")
+			lost := errors.New("lost response after publishing the stop decision")
+			r.Client = interceptor.NewClient(base, interceptor.Funcs{
+				Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if obj.GetName() == peer.Name {
+						return interrupted
+					}
+					return cli.Patch(ctx, obj, patch, opts...)
+				},
+				SubResourcePatch: func(ctx context.Context, cli client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if err := cli.SubResource(subresource).Patch(ctx, obj, patch, opts...); err != nil {
+						return err
+					}
+					if request, ok := obj.(*opsv1alpha1.OpsRequest); ok && request.Status.Components[removed].Reason == "ReconfigureAborted" {
+						return lost
+					}
+					return nil
+				},
+			})
+			_, err := r.Reconcile(ctx, req)
+			g.Expect(err).To(MatchError(interrupted))
+			g.Expect(base.Get(ctx, req.NamespacedName, ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureSubmitted"))
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			cluster.Generation++
+			if shrink {
+				g.Expect(ops.Status.Components[removed].Reason).To(Equal("ReconfigureSubmitted"))
+				cluster.Spec.Shardings[0].Shards--
+				g.Expect(base.Delete(ctx, shard)).To(Succeed())
+				g.Expect(base.Get(ctx, client.ObjectKeyFromObject(shard), shard)).To(Succeed())
+				g.Expect(shard.DeletionTimestamp.IsZero()).To(BeFalse())
+			} else {
+				cluster.Spec.ComponentSpecs = cluster.Spec.ComponentSpecs[:2]
+			}
+			g.Expect(base.Update(ctx, cluster)).To(Succeed())
+			_, err = r.Reconcile(ctx, req)
+			g.Expect(err).To(MatchError(lost))
+			stored := &opsv1alpha1.OpsRequest{}
+			g.Expect(base.Get(ctx, req.NamespacedName, stored)).To(Succeed())
+			g.Expect(stored.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			g.Expect(stored.Status.ClusterGeneration).To(Equal(cluster.Generation))
+			g.Expect(stored.Status.Components[removed].Reason).To(Equal("ReconfigureAborted"))
+			g.Expect(stored.Status.Components["peer"].Reason).To(Equal("ReconfigureAborted"))
+			g.Expect(stored.Status.Components["peer"].Message).To(ContainSubstring(removed))
+			if !shrink {
+				cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: removed})
+				cluster.Generation++
+				g.Expect(base.Update(ctx, cluster)).To(Succeed())
+				r.Client = withCachedOpsRequest(base, ops)
+				_, err = r.Reconcile(ctx, req)
+				g.Expect(base.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
+				g.Expect(peer.Spec.Desired).To(BeNil())
+				g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+			}
+			r.Client = base
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+			g.Expect(db.Spec.Desired.Assignments["max_connections"]).To(HaveValue(Equal("0")))
+			rejectMaxConnections(t, base, db)
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(base.Get(ctx, req.NamespacedName, stored)).To(Succeed())
+			g.Expect(stored.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+			for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer, rest} {
+				g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+				g.Expect(cp.Spec.Desired).To(BeNil(), "component %s", cp.Name)
+			}
+		})
+	}
+
+	for _, next := range []string{"wait", "external reset", "delete"} {
+		t.Run("partial submission then "+next, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			db, peer := parameter("db", 1), parameter("peer", 1)
+			r, cluster, ops := start(t, db, peer)
+			base := r.Client.(client.WithWatch)
+			key := client.ObjectKeyFromObject(ops)
+			writes := map[string]int{}
+			r.Client = interceptor.NewClient(base, interceptor.Funcs{Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+				writes[obj.GetName()]++
+				if obj.GetName() == peer.Name && writes[peer.Name] == 1 {
+					return apierrors.NewConflict(schema.GroupResource{}, peer.Name, errors.New("peer conflict"))
+				}
+				return cli.Patch(ctx, obj, p, opts...)
+			}})
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+			g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureSubmitted"))
+			g.Expect(ops.Status.Components).NotTo(HaveKey("peer"))
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+			g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
+			if next == "delete" {
+				g.Expect(base.Delete(ctx, ops)).To(Succeed())
+				reconcileOwnerTest(t, r, ops)
+				g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+				g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
+				g.Expect(base.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
+				g.Expect(peer.Spec.Desired).To(BeNil())
+				g.Expect(base.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+				g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+				return
+			}
+			db.Generation++
+			if next == "external reset" {
+				// Another writer restored the original settings before the batch was retried.
+				db.Spec.Desired = nil
+				db.Generation++
+			}
+			g.Expect(base.Update(ctx, db)).To(Succeed())
+			if next == "external reset" {
+				db.Status.ObservedGeneration = db.Generation
+				g.Expect(base.Status().Update(ctx, db)).To(Succeed())
+			} else {
+				// The batch resumes when Parameters observes the peer's current settings.
+				g.Expect(base.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
+				peer.Generation++
+				g.Expect(base.Update(ctx, peer)).To(Succeed())
+				rejectMaxConnections(t, base, db)
+				result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+				g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+				g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+				g.Expect(writes[peer.Name]).To(Equal(1))
+				peer.Status.ObservedGeneration = peer.Generation
+				g.Expect(base.Status().Update(ctx, peer)).To(Succeed())
+			}
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+			g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureSubmitted"))
+			g.Expect(writes[peer.Name]).To(Equal(2))
+			g.Expect(writes[db.Name]).To(Equal(1))
+			r.Client = base
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+			if next == "external reset" {
+				g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+				g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureAborted"))
+				g.Expect(ops.Status.Components["db"].Message).To(Equal("Submitted parameter values were overwritten"))
+			} else {
+				g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+				g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureRejected"))
+			}
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+			g.Expect(db.Spec.Desired).To(BeNil())
+			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
+			g.Expect(peer.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", ptr.To("1")))
+		})
+	}
+
 }
 
 func withCachedOpsRequest(base client.WithWatch, cached *opsv1alpha1.OpsRequest) client.Client {
@@ -1559,11 +2515,16 @@ func TestHorizontalScalingPreparesConfigurationBeforeCreating(t *testing.T) {
 }
 
 func TestVolumeExpansionControllerWakesAndRetriesCurrentProgress(t *testing.T) {
+	synctest.Test(t, testVolumeExpansionControllerWakesAndRetriesCurrentProgress)
+}
+
+func testVolumeExpansionControllerWakesAndRetriesCurrentProgress(t *testing.T) {
 	ctx := context.Background()
 	cluster, ops := ownerTestObjects()
 	cluster.Spec.ComponentSpecs[0].VolumeClaimTemplates = []appsv1.PersistentVolumeClaimTemplate{{Name: "data", Spec: corev1.PersistentVolumeClaimSpec{Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("5Gi")}}}}}
 	cluster.Status.Components["db"] = appsv1.ClusterComponentStatus{ObservedGeneration: cluster.Generation, UpToDate: true, Phase: appsv1.FailedComponentPhase}
 	ops.Spec.Type = opsv1alpha1.VolumeExpansionType
+	ops.Spec.TimeoutSeconds = ptr.To(int32(60))
 	ops.Labels[constant.OpsRequestTypeLabelKey] = string(ops.Spec.Type)
 	ops.Spec.VolumeExpansionList = []opsv1alpha1.VolumeExpansion{{ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "db"}, VolumeClaimTemplates: []opsv1alpha1.OpsRequestVolumeClaimTemplate{{Name: "data", Storage: resource.MustParse("5Gi")}}}}
 	ops.Status.Phase = opsv1alpha1.OpsRunningPhase
@@ -1614,6 +2575,7 @@ func TestVolumeExpansionControllerWakesAndRetriesCurrentProgress(t *testing.T) {
 	if ops.Status.Phase != opsv1alpha1.OpsRunningPhase || ops.Status.Progress != "0/1" {
 		t.Fatalf("premature result: %#v", ops.Status)
 	}
+	waiting := ops.DeepCopy()
 	its.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse("5Gi")
 	if err := r.Update(ctx, its); err != nil {
 		t.Fatal(err)
@@ -1653,6 +2615,16 @@ func TestVolumeExpansionControllerWakesAndRetriesCurrentProgress(t *testing.T) {
 	g.Expect(base.Get(ctx, wantRequest[0].NamespacedName, current)).To(Succeed())
 	g.Expect(current.Status).To(Equal(ops.Status))
 	g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "stale progress returned %v", err)
+
+	// The original deadline can fire before the cache sees the successful expansion.
+	its.Status.InstanceStatus[0].UpToDate = true
+	g.Expect(base.Status().Update(ctx, its)).To(Succeed())
+	time.Sleep(result.RequeueAfter)
+	r.Client = withCachedOpsRequest(base, waiting)
+	_, err = r.Reconcile(ctx, wantRequest[0])
+	g.Expect(base.Get(ctx, wantRequest[0].NamespacedName, current)).To(Succeed())
+	g.Expect(current.Status).To(Equal(ops.Status))
+	g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "stale timeout returned %v", err)
 	r.Client = base
 	reconcileOwnerTest(t, r, ops)
 	g.Expect(base.Get(ctx, wantRequest[0].NamespacedName, current)).To(Succeed())

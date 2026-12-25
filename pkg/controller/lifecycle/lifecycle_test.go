@@ -174,7 +174,7 @@ var _ = Describe("lifecycle", func() {
 		Expect(ActionMessage(newActionAggregateError([]error{result, ErrActionTimedOut}))).To(BeEmpty())
 	})
 
-	DescribeTable("keeps terminal action messages separate from lifecycle context", func(spec *appsv1.Action, kind string, want error, message string) {
+	DescribeTable("keeps agent messages separate from lifecycle context", func(spec *appsv1.Action, kind string, want error) {
 		pods[0].Name = "demo-0"
 		lfa, err := New(namespace, clusterName, compName, lifecycleActions, nil, nil, pods)
 		Expect(err).NotTo(HaveOccurred())
@@ -185,16 +185,16 @@ var _ = Describe("lifecycle", func() {
 		})
 		err = lfa.UserDefined(ctx, nil, &Options{TargetPodName: pods[0].Name}, "backup", spec, nil)
 		Expect(errors.Is(err, want)).To(BeTrue())
-		Expect(ActionMessage(err)).To(Equal(message))
+		Expect(ActionMessage(err)).To(Equal("agent message"))
 		Expect(err.Error()).To(ContainSubstring("demo-0"))
 	},
-		Entry("Exec", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "failed", ErrActionFailed, "agent message"),
-		Entry("HTTP", &appsv1.Action{HTTP: &appsv1.HTTPAction{}}, "unknown", proto.ErrUnknown, "agent message"),
-		Entry("gRPC", &appsv1.Action{GRPC: &appsv1.GRPCAction{}}, "timedOut", ErrActionTimedOut, "agent message"),
-		Entry("internal", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "internalError", ErrActionInternalError, ""),
-		Entry("unrecognized", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "unexpected", proto.ErrUnknown, ""),
-		Entry("in progress", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "inProgress", ErrActionInProgress, ""),
-		Entry("precondition", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "preconditionFailed", ErrPreconditionFailed, ""),
+		Entry("Exec", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "failed", ErrActionFailed),
+		Entry("HTTP", &appsv1.Action{HTTP: &appsv1.HTTPAction{}}, "unknown", proto.ErrUnknown),
+		Entry("gRPC", &appsv1.Action{GRPC: &appsv1.GRPCAction{}}, "timedOut", ErrActionTimedOut),
+		Entry("internal", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "internalError", ErrActionInternalError),
+		Entry("unrecognized", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "unexpected", proto.ErrUnknown),
+		Entry("in progress", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "inProgress", ErrActionInProgress),
+		Entry("precondition", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "preconditionFailed", ErrPreconditionFailed),
 	)
 
 	It("ignores a response when the client reports a transport error", func() {

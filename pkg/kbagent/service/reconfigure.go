@@ -33,28 +33,35 @@ import (
 )
 
 const (
+	reconfigureActionName = "reconfigure"
+	udfReconfigurePrefix  = "udf-" + reconfigureActionName
+	cmpdReconfigurePrefix = udfReconfigurePrefix + "-cmpd-"
+	userReconfigurePrefix = udfReconfigurePrefix + "-user-"
+
 	configFilesCreated = "KB_CONFIG_FILES_CREATED"
 	configFilesRemoved = "KB_CONFIG_FILES_REMOVED"
 	configFilesUpdated = "KB_CONFIG_FILES_UPDATED"
 )
 
 func isReconfigureExec(action *proto.Action) bool {
-	return action.Exec != nil && (action.Name == "reconfigure" ||
-		strings.HasPrefix(action.Name, "udf-reconfigure-cmpd-") ||
-		strings.HasPrefix(action.Name, "udf-reconfigure-user-"))
+	return action.Exec != nil && (action.Name == reconfigureActionName ||
+		strings.HasPrefix(action.Name, cmpdReconfigurePrefix) ||
+		strings.HasPrefix(action.Name, userReconfigurePrefix))
 }
 
 func checkReconfigureAction(ctx context.Context, action *proto.Action, req *proto.ActionRequest) error {
 	err := checkReconfigure(ctx, req)
 	// Filesystem errors can contain private paths.
-	if err != nil && isReconfigureExec(action) && proto.Error2Type(err) == "unknown" {
+	var pathErr *os.PathError
+	if isReconfigureExec(action) && errors.As(err, &pathErr) {
 		return reconfigureExecFailure(err, "")
 	}
 	return err
 }
 
-func executeReconfigure(ctx context.Context, run func() *asyncResult) ([]byte, error) {
-	result := run()
+func executeReconfigure(ctx context.Context, action *proto.Action, parameters map[string]string,
+	arguments []string, timeout *int32, retryPolicy *proto.RetryPolicy, capTimeout bool) ([]byte, error) {
+	result := retryAction(ctx, action, parameters, arguments, timeout, retryPolicy, capTimeout)
 	if result.err == nil {
 		return result.stdout.Bytes(), nil
 	}
@@ -107,7 +114,7 @@ func reconfigureExecFailure(err error, stderr string) error {
 }
 
 func checkReconfigure(_ context.Context, req *proto.ActionRequest) error {
-	if req.Action != "reconfigure" && !strings.HasPrefix(req.Action, "udf-reconfigure") {
+	if req.Action != reconfigureActionName && !strings.HasPrefix(req.Action, udfReconfigurePrefix) {
 		return nil
 	}
 

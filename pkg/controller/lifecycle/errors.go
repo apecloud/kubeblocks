@@ -49,7 +49,7 @@ type actionError struct {
 
 func (e *actionError) Unwrap() error { return e.error }
 
-// ActionMessage returns the agent's message for a single terminal action error.
+// ActionMessage returns the agent's message for a single action error.
 // The action defines its contents. Callers must decide whether to display it.
 func ActionMessage(err error) string {
 	var result *actionError

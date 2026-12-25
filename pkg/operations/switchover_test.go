@@ -22,6 +22,7 @@ package operations
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/golang/mock/gomock"
 	. "github.com/onsi/ginkgo/v2"
@@ -29,6 +30,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
@@ -496,6 +499,7 @@ var _ = Describe("", func() {
 			By("create switchover opsRequest with a roleless source instance")
 			ops := testops.NewOpsRequestObj("ops-switchover-"+testCtx.GetRandomStr(), testCtx.DefaultNamespace,
 				clusterObj.Name, opsv1alpha1.SwitchoverType)
+			ops.Spec.TimeoutSeconds = ptr.To(int32(10))
 			instanceName := fmt.Sprintf("%s-%s-%d", clusterObj.Name, defaultCompName, 1)
 			candidateName := fmt.Sprintf("%s-%s-%d", clusterObj.Name, defaultCompName, 0)
 			sourcePod := &corev1.Pod{}
@@ -524,6 +528,13 @@ var _ = Describe("", func() {
 			Expect(result).ShouldNot(BeNil())
 			Expect(result.RequeueAfter).Should(BeNumerically(">", 0))
 			Consistently(testops.GetOpsRequestPhase(&testCtx, key)).Should(Equal(opsv1alpha1.OpsCreatingPhase))
+
+			By("aborting at the deadline while the source still has no role")
+			opsRes.OpsRequest.Status.StartTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
+			Expect(k8sClient.Status().Update(ctx, opsRes.OpsRequest)).To(Succeed())
+			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
+			Expect(err).ShouldNot(HaveOccurred())
+			Eventually(testops.GetOpsRequestPhase(&testCtx, key)).Should(Equal(opsv1alpha1.OpsAbortedPhase))
 		})
 
 		startProcessingSwitchoverWithCandidate := func() (client.ObjectKey, string) {

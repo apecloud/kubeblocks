@@ -40,8 +40,8 @@ type OpsHandler interface {
 	// The opsRequest controller will patch it to the k8s apiServer.
 	Action(reqCtx intctrlutil.RequestCtx, cli client.Client, opsResource *OpsResource) error
 
-	// ReconcileAction loops till the operation is completed.
-	// return OpsRequest.status.phase and requeueAfter time.
+	// ReconcileAction returns the operation phase and the delay before the next reconcile.
+	// For Failed and Aborted, a non-nil error describes the terminal outcome and does not trigger a retry.
 	ReconcileAction(reqCtx intctrlutil.RequestCtx, cli client.Client, opsResource *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error)
 
 	// ActionStartedCondition appends to OpsRequest.status.conditions when start performing Action function

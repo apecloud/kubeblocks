@@ -148,15 +148,21 @@ func checkReconfigureAppliedHash(t *testing.T, child bool, policy kbappsv1.PodUp
 	response.Message = ""
 	reconcile(3)
 	checkFailure(workloads.ReconfigureUnknown, "ActionTimedOut", "The reconfigure action timed out.")
+	response.Message = "discarded response"
 	transportErr = fmt.Errorf("private connection details")
 	reconcile(3)
 	checkFailure(workloads.ReconfigureUnknown, "ActionResultUnknown", "Could not confirm the reconfigure action result.")
 	transportErr = nil
+	for _, kind := range []error{proto.ErrInternalError, proto.ErrBadRequest, proto.ErrBusy, proto.ErrInProgress, proto.ErrResultNotFound} {
+		response = proto.ActionResponse{Error: proto.Error2Type(kind), Message: "private agent details"}
+		reconcile(3)
+		checkFailure(workloads.ReconfigureUnknown, "ActionResultUnknown", "Could not confirm the reconfigure action result.")
+	}
 	response = proto.ActionResponse{Error: proto.Error2Type(proto.ErrUnknown), Message: "time_zone: connection failed"}
 	reconcile(3)
 	checkFailure(workloads.ReconfigureUnknown, "ActionResultUnknown", response.Message)
 	setReloadTarget(t, cli, "A")
-	response = proto.ActionResponse{Error: proto.Error2Type(proto.ErrPreconditionFailed)}
+	response = proto.ActionResponse{Error: proto.Error2Type(proto.ErrPreconditionFailed), Message: "private file path"}
 	reconcile(1)
 	status = readSetStop(t, cli).FindInstanceStatus("demo-0")
 	for _, config := range status.Configs {

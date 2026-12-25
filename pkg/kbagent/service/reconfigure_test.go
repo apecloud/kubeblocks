@@ -252,10 +252,13 @@ var _ = Describe("reconfigure", func() {
 			Expect(rsp.Message).To(Equal("exit code: 1: failed"))
 		})
 
-		It("interprets exit codes only when dispatched to Reconfigure", func() {
+		It("runs Reconfigure through the ordinary action path before interpreting the response", func() {
 			const script = "printf disconnected >&2; exit 1"
 			action.Exec.Args = []string{script, "--"}
-			_, err := blockingCallAction(ctx, &action, nil, req.Arguments[0], nil)
+			req.Action = action.Name
+			svc, err := newActionService(logr.Discard(), []proto.Action{action})
+			Expect(err).NotTo(HaveOccurred())
+			_, err = svc.handleRequest(ctx, &req)
 			Expect(errors.Is(err, proto.ErrFailed)).To(BeTrue())
 			Expect(err.Error()).To(ContainSubstring("exit code: 1"))
 

@@ -103,35 +103,46 @@ type asyncResult struct {
 	stderr *bytes.Buffer
 }
 
+// Keep the process result available to the caller without changing the
+// default Action error or requiring callers to parse its text.
+type execError struct {
+	error
+	exitCode int
+	stderr   string
+}
+
+func (e *execError) Unwrap() error { return e.error }
+
 func blockingCallAction(ctx context.Context, action *kbaproto.Action, parameters map[string]string, arguments []string, timeout *int32) ([]byte, error) {
-	return blockingCallActionWithTimeoutCap(ctx, action, parameters, arguments, timeout, true).response()
+	return blockingCallActionWithTimeoutCap(ctx, action, parameters, arguments, timeout, true)
 }
 
 func blockingCallActionWithTimeoutCap(ctx context.Context, action *kbaproto.Action, parameters map[string]string,
-	arguments []string, timeout *int32, capTimeout bool) *asyncResult {
+	arguments []string, timeout *int32, capTimeout bool) ([]byte, error) {
 	resultChan, err := nonBlockingCallActionWithTimeoutCap(ctx, action, parameters, arguments, timeout, capTimeout)
 	if err != nil {
-		return &asyncResult{err: err}
-	}
-	return <-resultChan
-}
-
-func (result *asyncResult) response() ([]byte, error) {
-	err := result.err
-	if err != nil && result.stderr == nil {
 		return nil, err
 	}
+	result := <-resultChan
+	err = result.err
 	if err != nil {
+		stderr := result.stderr.String()
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			errMsg := fmt.Sprintf("exit code: %d", exitErr.ExitCode())
-			if stderrMsg := result.stderr.String(); len(stderrMsg) > 0 {
-				errMsg += fmt.Sprintf(", stderr: %s", stderrMsg)
+			if len(stderr) > 0 {
+				errMsg += fmt.Sprintf(", stderr: %s", stderr)
 			}
-			return nil, errors.Wrapf(kbaproto.ErrFailed, "%s", errMsg)
+			err = errors.Wrapf(kbaproto.ErrFailed, "%s", errMsg)
+		} else if len(stderr) > 0 {
+			err = errors.Wrapf(err, "%s", stderr)
 		}
-		if errMsg := result.stderr.String(); len(errMsg) > 0 {
-			return nil, errors.Wrapf(err, "%s", errMsg)
+		if action.Exec != nil {
+			failure := &execError{error: err, stderr: stderr}
+			if exitErr != nil {
+				failure.exitCode = exitErr.ExitCode()
+			}
+			return nil, failure
 		}
 		return nil, err
 	}

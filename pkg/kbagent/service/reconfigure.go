@@ -24,7 +24,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 
 	"github.com/pkg/errors"
@@ -43,37 +42,30 @@ const (
 	configFilesUpdated = "KB_CONFIG_FILES_UPDATED"
 )
 
-func isReconfigureExec(action *proto.Action) bool {
-	return action.Exec != nil && (action.Name == reconfigureActionName ||
-		strings.HasPrefix(action.Name, cmpdReconfigurePrefix) ||
-		strings.HasPrefix(action.Name, userReconfigurePrefix))
+func (s *actionService) registerReconfigure() {
+	for name, action := range s.actions {
+		if action.Exec != nil && (name == reconfigureActionName ||
+			strings.HasPrefix(name, cmpdReconfigurePrefix) ||
+			strings.HasPrefix(name, userReconfigurePrefix)) {
+			s.errorHandlers[name] = reconfigureError
+		}
+	}
 }
 
-func checkReconfigureAction(ctx context.Context, action *proto.Action, req *proto.ActionRequest) error {
-	err := checkReconfigure(ctx, req)
-	// Filesystem errors can contain private paths.
+func reconfigureError(err error) error {
+	var failure *execError
 	var pathErr *os.PathError
-	if isReconfigureExec(action) && errors.As(err, &pathErr) {
-		return reconfigureExecFailure(err, "")
+	switch {
+	case errors.As(err, &failure):
+		return reconfigureExecFailure(err, failure.exitCode, failure.stderr)
+	case errors.As(err, &pathErr), errors.Is(err, proto.ErrTimedOut),
+		errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		// Filesystem errors can contain private paths. A canceled retry
+		// interval has no current attempt's stderr.
+		return reconfigureExecFailure(err, 0, "")
+	default:
+		return err
 	}
-	return err
-}
-
-func executeReconfigure(ctx context.Context, action *proto.Action, parameters map[string]string,
-	arguments []string, timeout *int32, retryPolicy *proto.RetryPolicy, capTimeout bool) ([]byte, error) {
-	result := retryAction(ctx, action, parameters, arguments, timeout, retryPolicy, capTimeout)
-	if result.err == nil {
-		return result.stdout.Bytes(), nil
-	}
-	err := result.err
-	if ctx.Err() != nil {
-		err = ctx.Err()
-	}
-	var stderr string
-	if result.stderr != nil {
-		stderr = result.stderr.String()
-	}
-	return nil, reconfigureExecFailure(err, stderr)
 }
 
 type reconfigureExecError struct {
@@ -86,15 +78,14 @@ func (e *reconfigureExecError) Unwrap() error { return e.cause }
 
 // Only a normal exit in the reserved range confirms rejection. In particular,
 // an ExitError after a signal has exit code -1, and a start error has no code.
-func reconfigureExecFailure(err error, stderr string) error {
+func reconfigureExecFailure(err error, exitCode int, stderr string) error {
 	cause := proto.ErrUnknown
 	fallback := "Action outcome is unknown"
-	var exit *exec.ExitError
 	switch {
 	case errors.Is(err, proto.ErrTimedOut), errors.Is(err, context.DeadlineExceeded):
 		cause = proto.ErrTimedOut
 		fallback = "Action timed out"
-	case errors.As(err, &exit) && exit.ExitCode() >= 112 && exit.ExitCode() <= 119:
+	case exitCode >= 112 && exitCode <= 119:
 		cause = proto.ErrFailed
 		fallback = "Action rejected"
 	}

@@ -470,8 +470,8 @@ func (r *OpsRequestReconciler) dependentRequests(ctx context.Context, obj client
 			}
 		}
 	}
-	// A dependency edit can change Stop/VolumeExpansion priority without
-	// writing the queue. The newly eligible waiter need not depend on root.
+	// An edit can change who needs a slot without writing the queue.
+	// Wake both waiters and holders that may now have to yield.
 	for name := range clusters {
 		cluster := &appsv1.Cluster{}
 		if err := r.Get(ctx, client.ObjectKey{Namespace: root.Namespace, Name: name}, cluster); err != nil {
@@ -499,9 +499,7 @@ func queuedRequests(_ context.Context, obj client.Object) []reconcile.Request {
 	}
 	var requests []reconcile.Request
 	for _, record := range queue {
-		if record.InQueue {
-			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: record.Name}})
-		}
+		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: record.Name}})
 	}
 	return requests
 }

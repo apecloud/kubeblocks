@@ -541,6 +541,9 @@ func (r *RestoreReconciler) handleBackupActionSet(reqCtx intctrlutil.RequestCtx,
 	if err != nil {
 		return false, err
 	}
+	// jobs may only contain the actions that were still processing, so the failures recorded earlier count as well.
+	_, existRecordedFailure := restoreMgr.AnalysisRestoreActionsWithBackup(stage, backupSet.Backup.Name, actionName)
+	existFailedAction = existFailedAction || existRecordedFailure
 	return checkIsCompleted(allActionsFinished, existFailedAction)
 }
 

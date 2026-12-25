@@ -184,13 +184,12 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 			return requeueAfter, err
 		}
 	}
-	if opsRequestPhase, requeueAfter, err = opsBehaviour.OpsHandler.ReconcileAction(reqCtx, cli, opsRes); err != nil &&
-		!isOpsRequestFailedPhase(opsRequestPhase) {
+	opsRequestPhase, requeueAfter, err = opsBehaviour.OpsHandler.ReconcileAction(reqCtx, cli, opsRes)
+	if err != nil && opsRequestPhase != opsv1alpha1.OpsFailedPhase && opsRequestPhase != opsv1alpha1.OpsAbortedPhase {
 		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal) {
 			return requeueAfter, opsMgr.handleOpsCompleted(reqCtx, cli, opsRes, opsv1alpha1.OpsFailedPhase,
 				opsv1alpha1.NewCancelFailedCondition(opsRequest, err), opsv1alpha1.NewFailedCondition(opsRequest, err))
 		}
-		// if the opsRequest phase is not failed, skipped
 		return requeueAfter, err
 	}
 	switch opsRequestPhase {
@@ -204,8 +203,11 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 		if err := updateHAConfigIfNecessary(reqCtx, cli, opsRes.OpsRequest, "true"); err != nil {
 			return 0, err
 		}
-		return 0, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsRequestPhase,
-			opsv1alpha1.NewAbortedCondition("Aborted because the Cluster spec fields managed by this OpsRequest were overwritten"))
+		message := "Aborted because the Cluster spec fields managed by this OpsRequest were overwritten"
+		if err != nil {
+			message = err.Error()
+		}
+		return 0, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsRequestPhase, opsv1alpha1.NewAbortedCondition(message))
 	default:
 		return opsMgr.checkAndHandleOpsTimeout(reqCtx, cli, opsRes, requeueAfter)
 	}

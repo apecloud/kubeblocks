@@ -6582,6 +6582,41 @@ spec:
                           items:
                             type: string
                           type: array
+                        parameters:
+                          description: |-
+                            Parameters records the previous assignments and updates for the parameters targeted by the request.
+                            An empty object means none of the targeted parameters had an assignment or update.
+                          properties:
+                            assignments:
+                              additionalProperties:
+                                type: string
+                              description: Assignments contains the explicitly assigned
+                                values.
+                              type: object
+                            updates:
+                              description: Updates records Set and Remove entries
+                                in their original order.
+                              items:
+                                description: ParameterUpdate is an explicit parameter
+                                  update.
+                                properties:
+                                  key:
+                                    description: Key is the logical parameter key
+                                      defined in ParametersDefinition.
+                                    type: string
+                                  type:
+                                    description: Type defines the update type.
+                                    type: string
+                                  value:
+                                    description: Value is used by set/update style
+                                      operations.
+                                    type: string
+                                required:
+                                - key
+                                - type
+                                type: object
+                              type: array
+                          type: object
                         replicas:
                           description: Records the `replicas` of the Component prior
                             to any changes.

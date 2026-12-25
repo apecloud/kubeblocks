@@ -647,7 +647,7 @@ func TestReconfigureSubmissionPreconditions(t *testing.T) {
 	if got := ops.Status.Components["db"].Reason; got != reconfigureSubmitted {
 		t.Fatalf("db submission after waiting: got %q, want %q", got, reconfigureSubmitted)
 	}
-	if result := ops.Status.Components["mysql"]; result.Reason != reconfigureAborted || !strings.Contains(result.Message, cp.Status.Message) {
+	if result := ops.Status.Components["mysql"]; result.Reason != reconfigureBlocked || !strings.Contains(result.Message, cp.Status.Message) {
 		t.Fatalf("unexpected submission result: %+v", result)
 	}
 	if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
@@ -695,7 +695,7 @@ func TestReconfigureSubmissionPreconditions(t *testing.T) {
 				}
 				return
 			}
-			if result := request.Status.Components["mysql"]; result.Reason != reconfigureAborted || !strings.Contains(result.Message, cp.Status.Message) {
+			if result := request.Status.Components["mysql"]; result.Reason != reconfigureBlocked || !strings.Contains(result.Message, cp.Status.Message) {
 				t.Fatalf("unexpected submission result: %+v", result)
 			}
 			if !reflect.DeepEqual(cp.Spec.Desired, before) {

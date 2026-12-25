@@ -1814,7 +1814,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureAborted"))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureBlocked"))
 
 		// The repair is visible before the OpsRequest cache observes Running.
 		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
@@ -1831,9 +1831,9 @@ func TestReconfigureSubmission(t *testing.T) {
 		r.Client = base
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
-		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
-		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureAborted"))
-		g.Expect(ops.Status.Components["db"].Message).To(Equal("Cannot submit changes while parameter configuration is in MergeFailed: unknown parameter bad_key"))
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureBlocked"))
+		g.Expect(ops.Status.Components["db"].Message).To(Equal("Changes were not submitted because the current configuration has errors: unknown parameter bad_key"))
 	})
 
 	t.Run("publishes both submissions when entering Running", func(t *testing.T) {
@@ -1872,11 +1872,15 @@ func TestReconfigureSubmission(t *testing.T) {
 		}
 	})
 
-	t.Run("a blocked target can recover while another target is waiting", func(t *testing.T) {
+	t.Run("only submitted changes can succeed after a configuration repair", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
 		db, peer := parameter("db", 1), parameter("peer", 1)
-		r, _, ops := start(t, db, peer)
+		blocked := parameter("blocked", 1)
+		blocked.Spec.Desired = &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{"max_connections": ptr.To("0")}}
+		blocked.Status.Phase = parametersv1alpha1.CMergeFailedPhase
+		blocked.Status.Message = "invalid max_connections"
+		r, _, ops := start(t, db, peer, blocked)
 		reconcileOwnerTest(t, r, ops)
 		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
 			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
@@ -1890,19 +1894,27 @@ func TestReconfigureSubmission(t *testing.T) {
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-		g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureBlocked"))
+		g.Expect(ops.Status.Components["blocked"].Reason).To(Equal("ReconfigureBlocked"))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(blocked), blocked)).To(Succeed())
+		g.Expect(blocked.Spec.Desired.Assignments).NotTo(HaveKey("general_log"))
+		g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureFailed"))
 		g.Expect(ops.Status.Components["peer"].Message).To(ContainSubstring("invalid max_connections"))
 
-		delete(peer.Spec.Desired.Assignments, "max_connections")
-		peer.Generation++
-		g.Expect(r.Update(ctx, peer)).To(Succeed())
-		peer.Status = parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: peer.Generation, Phase: parametersv1alpha1.CFinishedPhase}
-		g.Expect(r.Status().Update(ctx, peer)).To(Succeed())
+		// Both targets now have the requested value, but only peer received it from this request.
+		blocked.Spec.Desired.Assignments["general_log"] = ptr.To("1")
+		for _, cp := range []*parametersv1alpha1.ComponentParameter{blocked, peer} {
+			delete(cp.Spec.Desired.Assignments, "max_connections")
+			cp.Generation++
+			g.Expect(r.Update(ctx, cp)).To(Succeed())
+			cp.Status = parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: cp.Generation, Phase: parametersv1alpha1.CFinishedPhase}
+			g.Expect(r.Status().Update(ctx, cp)).To(Succeed())
+		}
 		db.Status = parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: db.Generation, Phase: parametersv1alpha1.CFailedAndPausePhase, Message: "reload failed"}
 		g.Expect(r.Status().Update(ctx, db)).To(Succeed())
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+		g.Expect(ops.Status.Components["blocked"].Reason).To(Equal("ReconfigureBlocked"))
 		g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureSucceeded"))
 		g.Expect(ops.Status.Components["peer"].Message).To(BeEmpty())
 		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureFailed"))

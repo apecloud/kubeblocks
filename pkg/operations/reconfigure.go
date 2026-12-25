@@ -177,9 +177,9 @@ func evaluateReconfigureTargets(status *opsv1alpha1.OpsRequestStatus, names []st
 			if previous.Reason == reconfigureRejected {
 				continue
 			}
-		case reconfigureRejected, opsv1alpha1.ReasonReconfigureFailed:
+		case reconfigureRejected, reconfigureBlocked, opsv1alpha1.ReasonReconfigureFailed:
 			failed = true
-		case reconfigureAborted, reconfigureBlocked:
+		case reconfigureAborted:
 			aborted = true
 		}
 		setParameterResult(status, name, reason, message)
@@ -253,7 +253,7 @@ func checkSubmissionPreconditions(ops *opsv1alpha1.OpsRequest, names []string, t
 
 func submissionRecorded(ops *opsv1alpha1.OpsRequest, name string) bool {
 	reason := ops.Status.Components[name].Reason
-	return reason == reconfigureSubmitted || reason == reconfigureAborted
+	return reason == reconfigureSubmitted || reason == reconfigureBlocked || reason == reconfigureAborted
 }
 
 // prepareSubmissions recovers completed writes and identifies the targets still needing a write.
@@ -300,11 +300,11 @@ func prepareSubmissions(ops *opsv1alpha1.OpsRequest, names []string, targets map
 func (t reconfigureTarget) submit(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest, name string) error {
 	cp := t.parameter
 	if cp.Status.Phase == parametersv1alpha1.CMergeFailedPhase && !t.canReset(cp.Status.Validation) {
-		message := fmt.Sprintf("Cannot submit changes while parameter configuration is in %s", cp.Status.Phase)
+		message := "Changes were not submitted because the current configuration has errors"
 		if cp.Status.Message != "" {
 			message += ": " + cp.Status.Message
 		}
-		setParameterResult(&ops.Status, name, reconfigureAborted, message)
+		setParameterResult(&ops.Status, name, reconfigureBlocked, message)
 		return nil
 	}
 	if err := patchReconfigureDesired(ctx, cli, cp, t.applyTo(cp.Spec.Desired)); err != nil {
@@ -322,8 +322,8 @@ func (t reconfigureTarget) canReset(validation *parametersv1alpha1.ParameterVali
 // result reports the component outcome and any submitted changes that still need to be restored.
 func (t reconfigureTarget) result(snapshot *opsv1alpha1.LastParameters,
 	previous opsv1alpha1.OpsRequestComponentStatus) (reason, message string, rollbackKeys map[string]bool) {
-	if previous.Reason == reconfigureAborted {
-		return reconfigureAborted, previous.Message, nil
+	if previous.Reason == reconfigureBlocked || previous.Reason == reconfigureAborted {
+		return previous.Reason, previous.Message, nil
 	}
 	if snapshot == nil {
 		return opsv1alpha1.ReasonReconfigureFailed, "missing previous parameter settings", nil
@@ -378,7 +378,7 @@ func (t reconfigureTarget) parameterResult(status *parametersv1alpha1.ComponentP
 		if len(t.assignments) == 0 && changed {
 			return opsv1alpha1.ReasonReconfigureFailed, message
 		}
-		return reconfigureBlocked, "Blocked by unrelated parameter errors: " + message
+		return opsv1alpha1.ReasonReconfigureFailed, "Submitted changes could not be applied because other parameters are invalid: " + message
 	}
 	switch status.Phase {
 	case parametersv1alpha1.CFinishedPhase:

@@ -848,7 +848,8 @@ var _ = Describe("ComponentParameter Controller", func() {
 
 				By("rejecting an unrelated update before it writes new overrides")
 				blocked := newRequest("blocked-by-existing-error", set(defaultCompName, "general_log", "0"))
-				blockedResult := advance(blocked, opsv1alpha1.OpsAbortedPhase).Status.Components[defaultCompName]
+				blockedResult := advance(blocked, opsv1alpha1.OpsFailedPhase).Status.Components[defaultCompName]
+				Expect(blockedResult.Reason).To(Equal("ReconfigureBlocked"))
 				Expect(blockedResult.Message).To(ContainSubstring("max_connectionz"))
 				Expect(k8sClient.Get(ctx, parameterKey(defaultCompName), cp)).To(Succeed())
 				Expect(cp.Spec.Desired.Assignments).To(And(
@@ -897,7 +898,7 @@ var _ = Describe("ComponentParameter Controller", func() {
 				multiResult := advance(multi, opsv1alpha1.OpsFailedPhase)
 				Expect(multiResult.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureRejected"))
 				Expect(multiResult.Status.Components[defaultCompName].Message).To(ContainSubstring("max_connections"))
-				Expect(multiResult.Status.Components[blockedShard].Reason).To(Equal("ReconfigureBlocked"))
+				Expect(multiResult.Status.Components[blockedShard].Reason).To(Equal("ReconfigureFailed"))
 				Expect(multiResult.Status.Components[blockedShard].Message).To(ContainSubstring("max_connections"))
 				Expect(multiResult.Status.Components[readyShard].Reason).To(Equal("ReconfigureSucceeded"))
 				Expect(multiResult.Status.Components[readyShard].Message).To(BeEmpty())
@@ -972,12 +973,12 @@ var _ = Describe("ComponentParameter Controller", func() {
 					))
 				}).Should(Succeed())
 
-				aborted := advance(head, opsv1alpha1.OpsAbortedPhase)
-				Expect(aborted.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureBlocked"))
-				Expect(aborted.Status.Components[defaultCompName].Message).To(ContainSubstring("max_connections"))
-				Expect(aborted.Status.Conditions).To(ContainElement(And(
-					HaveField("Type", opsv1alpha1.ConditionTypeAborted),
-					HaveField("Message", "reconfiguration aborted, see status.components for details"),
+				failed := advance(head, opsv1alpha1.OpsFailedPhase)
+				Expect(failed.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureFailed"))
+				Expect(failed.Status.Components[defaultCompName].Message).To(And(ContainSubstring("Submitted changes"), ContainSubstring("max_connections")))
+				Expect(failed.Status.Conditions).To(ContainElement(And(
+					HaveField("Type", opsv1alpha1.ConditionTypeFailed),
+					HaveField("Message", opsv1alpha1.NewFailedCondition(failed, nil).Message),
 				)))
 				Expect(k8sClient.Get(ctx, cpKey, cp)).To(Succeed())
 				Expect(cp.Spec.Desired.Assignments).To(And(

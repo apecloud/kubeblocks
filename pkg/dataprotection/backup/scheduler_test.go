@@ -44,6 +44,7 @@ import (
 	opsv1alpha1 "github.com/apecloud/kubeblocks/apis/operations/v1alpha1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	ctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
+	dperrors "github.com/apecloud/kubeblocks/pkg/dataprotection/errors"
 	dptypes "github.com/apecloud/kubeblocks/pkg/dataprotection/types"
 	"github.com/apecloud/kubeblocks/pkg/generics"
 	testapps "github.com/apecloud/kubeblocks/pkg/testutil/apps"
@@ -199,30 +200,37 @@ func TestSchedulerReconfigureEarlyReturns(t *testing.T) {
 }
 
 func TestSchedulerReconcileReconfigureOpsStates(t *testing.T) {
-	failedOps := &opsv1alpha1.OpsRequest{
-		ObjectMeta: v1.ObjectMeta{
-			Name: "failed", Namespace: "ns",
-			CreationTimestamp: v1.Now(),
-			Labels:            map[string]string{dptypes.BackupScheduleLabelKey: "schedule"},
-		},
-		Status: opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsFailedPhase},
+	for _, tc := range []struct {
+		phase   opsv1alpha1.OpsPhase
+		wantErr ctrlutil.ErrorType
+	}{
+		{opsv1alpha1.OpsRunningPhase, ctrlutil.ErrorTypeRequeue},
+		{opsv1alpha1.OpsSucceedPhase, ""},
+		{opsv1alpha1.OpsFailedPhase, dperrors.ErrorTypeReconfigureFailed},
+		{opsv1alpha1.OpsAbortedPhase, dperrors.ErrorTypeReconfigureFailed},
+		{opsv1alpha1.OpsCancelledPhase, dperrors.ErrorTypeReconfigureFailed},
+	} {
+		t.Run(string(tc.phase), func(t *testing.T) {
+			ops := &opsv1alpha1.OpsRequest{
+				ObjectMeta: v1.ObjectMeta{
+					Name: "schedule-enable-1", Namespace: "ns",
+					Labels: map[string]string{dptypes.BackupScheduleLabelKey: "schedule"},
+				},
+				Status: opsv1alpha1.OpsRequestStatus{Phase: tc.phase},
+			}
+			s := newSchedulerForTest(t, ops)
+			err := s.reconcileReconfigure(s.BackupSchedule)
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.True(t, ctrlutil.IsTargetError(err, tc.wantErr), "got %v, want %s", err, tc.wantErr)
+			if tc.wantErr == dperrors.ErrorTypeReconfigureFailed {
+				assert.ErrorContains(t, err, ops.Name)
+				assert.ErrorContains(t, err, string(tc.phase))
+			}
+		})
 	}
-	s := newSchedulerForTest(t, failedOps)
-	err := s.reconcileReconfigure(s.BackupSchedule)
-	assert.Error(t, err)
-
-	runningOps := failedOps.DeepCopy()
-	runningOps.Name = "running"
-	runningOps.Status.Phase = opsv1alpha1.OpsRunningPhase
-	s = newSchedulerForTest(t, runningOps)
-	err = s.reconcileReconfigure(s.BackupSchedule)
-	assert.Error(t, err)
-
-	succeedOps := failedOps.DeepCopy()
-	succeedOps.Name = "succeed"
-	succeedOps.Status.Phase = opsv1alpha1.OpsSucceedPhase
-	s = newSchedulerForTest(t, succeedOps)
-	assert.NoError(t, s.reconcileReconfigure(s.BackupSchedule))
 }
 
 var _ = Describe("Scheduler Test", func() {

@@ -100,6 +100,37 @@ func (r switchoverOpsHandler) SaveLastConfiguration(reqCtx intctrlutil.RequestCt
 	return nil
 }
 
+func checkSwitchoverTargets(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (string, error) {
+	items := opsRes.OpsRequest.Spec.SwitchoverList
+	var targets []opsv1alpha1.ComponentOps
+	var lookupErr error
+	var firstMissing int
+	for i, sw := range items {
+		name, err := getSwitchoverClusterComponentName(reqCtx.Ctx, cli, opsRes.Cluster, sw)
+		if err != nil {
+			if lookupErr == nil {
+				firstMissing, lookupErr = i, err
+			}
+			continue
+		}
+		targets = append(targets, opsv1alpha1.ComponentOps{ComponentName: name})
+	}
+	if name := stoppedTarget(opsRes.Cluster, targets); name != "" {
+		return name, nil
+	}
+	// Retry unresolved objects in Creating, where timeoutSeconds applies. Preserve
+	// earlier precheck failures without disabling HA or retrying the lookup in this pass.
+	if lookupErr != nil && opsRes.OpsRequest.Status.Phase == opsv1alpha1.OpsCreatingPhase {
+		if firstMissing > 0 {
+			if err := switchoverPreCheck(reqCtx, cli, opsRes, items[:firstMissing]); err != nil {
+				return "", err
+			}
+		}
+		return "", lookupErr
+	}
+	return "", nil
+}
+
 // switchoverPreCheck checks whether the component need switchover.
 func switchoverPreCheck(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource, switchoverList []opsv1alpha1.Switchover) error {
 	opsRequest := opsRes.OpsRequest

@@ -562,9 +562,9 @@ func (t reconfigureTarget) applyTo(desired *parametersv1alpha1.ParameterInputs) 
 
 // matchingParameterChanges returns changes still present and whether any have been restored.
 func matchingParameterChanges(current, submitted, previous *opsv1alpha1.LastParameters, keys map[string]bool) (map[string]bool, bool) {
-	actual := parametersByKey(current)
-	expected := parametersByKey(submitted)
-	before := parametersByKey(previous)
+	actual := parameters.GroupManagedParameterInputs(parameterInputs(current))
+	expected := parameters.GroupManagedParameterInputs(parameterInputs(submitted))
+	before := parameters.GroupManagedParameterInputs(parameterInputs(previous))
 	matching := make(map[string]bool)
 	restored := false
 	for key := range keys {
@@ -580,84 +580,21 @@ func matchingParameterChanges(current, submitted, previous *opsv1alpha1.LastPara
 	return matching, restored
 }
 
-func parametersByKey(inputs *opsv1alpha1.LastParameters) map[string]opsv1alpha1.LastParameters {
-	grouped := make(map[string]opsv1alpha1.LastParameters)
-	for key, value := range inputs.Assignments {
-		field := parameterscore.GetValidFieldName(key)
-		entry := grouped[field]
-		if entry.Assignments == nil {
-			entry.Assignments = make(map[string]*string)
-		}
-		entry.Assignments[key] = value
-		grouped[field] = entry
-	}
-	for _, update := range inputs.Updates {
-		field := parameterscore.GetValidFieldName(update.Key)
-		entry := grouped[field]
-		entry.Updates = append(entry.Updates, update)
-		grouped[field] = entry
-	}
-	return grouped
+func parameterInputs(values *opsv1alpha1.LastParameters) *parametersv1alpha1.ParameterInputs {
+	return &parametersv1alpha1.ParameterInputs{Assignments: values.Assignments, Updates: values.Updates}
 }
 
 func (t reconfigureTarget) submittedValues() *opsv1alpha1.LastParameters {
-	inputs := t.applyTo(nil)
-	if inputs == nil {
-		return &opsv1alpha1.LastParameters{}
-	}
-	return &opsv1alpha1.LastParameters{Assignments: inputs.Assignments, Updates: inputs.Updates}
+	return t.values(t.applyTo(nil))
 }
 
 func (t reconfigureTarget) values(inputs *parametersv1alpha1.ParameterInputs) *opsv1alpha1.LastParameters {
-	if inputs == nil {
-		return &opsv1alpha1.LastParameters{}
-	}
-	return selectParameters(inputs.Assignments, inputs.Updates, t.keys)
-}
-
-// Keep the original spelling of assignments and the order of updates.
-func selectParameters(assignments map[string]*string, updates []parametersv1alpha1.ParameterUpdate, keys map[string]bool) *opsv1alpha1.LastParameters {
-	selected := &opsv1alpha1.LastParameters{}
-	for key, value := range assignments {
-		if !keys[parameterscore.GetValidFieldName(key)] {
-			continue
-		}
-		if selected.Assignments == nil {
-			selected.Assignments = make(map[string]*string)
-		}
-		selected.Assignments[key] = value
-	}
-	for _, update := range updates {
-		if keys[parameterscore.GetValidFieldName(update.Key)] {
-			selected.Updates = append(selected.Updates, update)
-		}
-	}
-	return selected
+	selected := parameters.SelectManagedParameterInputs(inputs, t.keys)
+	return &opsv1alpha1.LastParameters{Assignments: selected.Assignments, Updates: selected.Updates}
 }
 
 func restoreParameterValues(ctx context.Context, cli client.Client, cp *parametersv1alpha1.ComponentParameter,
 	previous *opsv1alpha1.LastParameters, keys map[string]bool) error {
-	restored := cp.Spec.Desired.DeepCopy()
-	if restored == nil {
-		restored = &parametersv1alpha1.ParameterInputs{}
-	}
-	// The rollback keys are already normalized. Only normalize the stored names.
-	maps.DeleteFunc(restored.Assignments, func(key string, _ *string) bool {
-		return keys[parameterscore.GetValidFieldName(key)]
-	})
-	restored.Updates = slices.DeleteFunc(restored.Updates, func(update parametersv1alpha1.ParameterUpdate) bool {
-		return keys[parameterscore.GetValidFieldName(update.Key)]
-	})
-
-	saved := selectParameters(previous.Assignments, previous.Updates, keys)
-	if len(saved.Assignments) > 0 && restored.Assignments == nil {
-		restored.Assignments = make(map[string]*string)
-	}
-	maps.Copy(restored.Assignments, saved.Assignments)
-	restored.Updates = append(restored.Updates, saved.Updates...)
-	if len(restored.Assignments) == 0 && len(restored.Updates) == 0 &&
-		len(restored.Templates) == 0 && len(restored.UnmanagedUpdates) == 0 {
-		restored = nil
-	}
+	restored := parameters.ReplaceManagedParameterInputs(cp.Spec.Desired, parameterInputs(previous), keys)
 	return patchReconfigureDesired(ctx, cli, cp, restored)
 }

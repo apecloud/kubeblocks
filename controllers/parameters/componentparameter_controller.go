@@ -291,6 +291,14 @@ func (r *ComponentParameterReconciler) updateCompParamStatus(status *parametersv
 	status.ObservedGeneration = generation
 	status.Phase = aggregatePhase(status.ConfigurationItemStatus)
 	status.Message = ""
+	if status.Phase == parametersv1alpha1.CFailedAndPausePhase {
+		for _, item := range status.ConfigurationItemStatus {
+			if item.Phase == status.Phase && item.ReconcileDetail != nil {
+				status.Message = item.ReconcileDetail.ErrMessage
+				break
+			}
+		}
+	}
 	if len(errs) > 0 {
 		status.Message = utilerrors.NewAggregate(errs).Error()
 	}

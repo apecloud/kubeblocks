@@ -25,7 +25,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -112,6 +114,16 @@ var _ = ginkgo.Describe("syncPolicy test", func() {
 					},
 				},
 			}
+		})
+
+		ginkgo.It("distinguishes a removal from setting an empty string in a synchronous template Exec", func() {
+			rctx.ConfigTemplate.Reconfigure = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}}
+			rctx.ParametersDef.DynamicParameters = []string{"a", "b"}
+			rctx.Patch.UpdateConfig[cfgName] = []byte(`{"a":null,"b":""}`)
+			status, err := syncPolicy(rctx)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(status.Status).To(Equal(StatusRetry))
+			Expect(rctx.ClusterComponent.Configs[0].ReconfigureArgs).To(Equal([][]string{{"a"}, {"b", ""}}))
 		})
 
 		ginkgo.It("update cluster spec", func() {
@@ -280,6 +292,8 @@ var _ = ginkgo.Describe("syncPolicy test", func() {
 		})
 
 		ginkgo.It("set reconfigure when sync reload with shell trigger", func() {
+			rctx.ParametersDef.DynamicParameters = []string{"a", "b"}
+			rctx.Patch.UpdateConfig[cfgName] = []byte(`{"a":"c b e f","b":null}`)
 			_, err := syncPolicy(rctx)
 			Expect(err).Should(Succeed())
 			config := rctx.ClusterComponent.Configs[0]
@@ -296,6 +310,7 @@ var _ = ginkgo.Describe("syncPolicy test", func() {
 			params := map[string]string{}
 			Expect(json.Unmarshal([]byte(config.ReconfigureAction.GRPC.Request["params"]), &params)).Should(Succeed())
 			Expect(params).Should(HaveKeyWithValue("a", "c b e f"))
+			Expect(params).ShouldNot(HaveKey("b"))
 			Expect(config.ReconfigureAction.GRPC.Response.Status).Should(Equal("errMessage"))
 			Expect(config.Restart).ShouldNot(BeNil())
 			Expect(*config.Restart).Should(BeFalse())
@@ -405,6 +420,70 @@ var _ = ginkgo.Describe("syncPolicy test", func() {
 	})
 })
 
+func TestObserveTargetDiagnostics(t *testing.T) {
+	g := NewWithT(t)
+	action := &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}}
+	target := &appsv1.ClusterComponentConfig{ConfigHash: ptr.To("current"), Reconfigure: ptr.To(true),
+		ReconfigureArgs: [][]string{{"option", "private-value"}}}
+	ctx := Context{
+		ConfigTemplate:   appsv1.ComponentFileTemplate{Name: "config", Reconfigure: action},
+		ClusterComponent: &appsv1.ClusterComponentSpec{Replicas: 3},
+		ITS:              &workloads.InstanceSet{},
+	}
+	ctx.ITS.Spec.Configs = []workloads.ConfigTemplate{{Name: "config", ConfigHash: target.ConfigHash,
+		Reconfigure: action, ReconfigureArgs: target.ReconfigureArgs}}
+	instance := func(pod, hash string, result workloads.ReconfigureResult, message string) workloads.InstanceStatus {
+		return workloads.InstanceStatus{PodName: pod, Configs: []workloads.InstanceConfigStatus{{
+			Name: "config", Reconfigure: &workloads.ReconfigureStatus{
+				ConfigHash: hash, Result: result, Reason: "internal-reason", Message: message,
+			},
+		}}}
+	}
+	ctx.ITS.Status.InstanceStatus = []workloads.InstanceStatus{
+		instance("db-2", "old", workloads.ReconfigureUnknown, "obsolete diagnostic"),
+		instance("db-1", "current", workloads.ReconfigureFailed, " \n"),
+		instance("db-0", "current", workloads.ReconfigureFailed, "option: unknown parameter"),
+	}
+	failed := ObserveTarget(ctx, target)
+	g.Expect(failed.Status).To(Equal(parametersv1alpha1.ExecResultActionFailed))
+	g.Expect(failed.Reason).To(Equal("reload failed on db-0: option: unknown parameter; db-1"))
+
+	ctx.ITS.Status.InstanceStatus[2] = instance("db-0", "current", workloads.ReconfigureUnknown, "option: "+strings.Repeat("\u65ad\u5f00", 1000))
+	mixed := ObserveTarget(ctx, target)
+	g.Expect(mixed.Status).To(Equal(parametersv1alpha1.ExecResultOutcomeUnknown))
+	g.Expect(mixed.Reason).To(ContainSubstring("db-0: option: \u65ad\u5f00"))
+	g.Expect(mixed.Reason).To(HaveSuffix("..., failed on db-1"))
+	g.Expect(len(mixed.Reason)).To(BeNumerically("<=", 4096))
+	g.Expect(utf8.ValidString(mixed.Reason)).To(BeTrue())
+
+	// Two long addon diagnostics must not crowd out a third affected Pod.
+	long := "option: " + strings.Repeat("\u62d2\u7edd", 168)
+	ctx.ITS.Status.InstanceStatus = []workloads.InstanceStatus{
+		instance("db-2", "current", workloads.ReconfigureFailed, "another: denied"),
+		instance("db-1", "current", workloads.ReconfigureFailed, long),
+		instance("db-0", "current", workloads.ReconfigureFailed, long),
+	}
+	group := ObserveTarget(ctx, target)
+	g.Expect(group.Reason).To(ContainSubstring("db-0: option: \u62d2\u7edd"))
+	g.Expect(group.Reason).To(ContainSubstring("db-1: option: \u62d2\u7edd"))
+	g.Expect(group.Reason).To(ContainSubstring("db-2: another: denied"))
+	g.Expect(utf8.ValidString(group.Reason)).To(BeTrue())
+
+	ctx.ITS.Status.InstanceStatus = nil
+	ctx.ClusterComponent.Replicas = 20
+	for i := range 10 {
+		ctx.ITS.Status.InstanceStatus = append(ctx.ITS.Status.InstanceStatus,
+			instance(fmt.Sprintf("db-%d", i), "current", workloads.ReconfigureFailed, long),
+			instance(fmt.Sprintf("db-%d", i+10), "current", workloads.ReconfigureUnknown, long))
+	}
+	large := ObserveTarget(ctx, target)
+	g.Expect(large.Status).To(Equal(parametersv1alpha1.ExecResultOutcomeUnknown))
+	g.Expect(large.Reason).To(ContainSubstring("db-10: option: \u62d2\u7edd"))
+	g.Expect(large.Reason).To(ContainSubstring("db-0: option: \u62d2\u7edd"))
+	g.Expect(len(large.Reason)).To(BeNumerically("<=", 4096))
+	g.Expect(utf8.ValidString(large.Reason)).To(BeTrue())
+}
+
 func TestShouldBuildLegacyReconfigureAction(t *testing.T) {
 	newContext := func() Context {
 		return Context{
@@ -424,7 +503,7 @@ func TestShouldBuildLegacyReconfigureAction(t *testing.T) {
 	tests := []struct {
 		name    string
 		ctx     Context
-		params  map[string]string
+		params  parametersv1alpha1.ComponentParameters
 		restart bool
 		want    bool
 	}{
@@ -437,7 +516,7 @@ func TestShouldBuildLegacyReconfigureAction(t *testing.T) {
 				ctx.ParametersDef.ReloadAction.ShellTrigger = nil
 				return ctx
 			}(),
-			params: map[string]string{"a": "b"},
+			params: parametersv1alpha1.ComponentParameters{"a": ptr.To("b")},
 			want:   false,
 		},
 		{
@@ -447,14 +526,14 @@ func TestShouldBuildLegacyReconfigureAction(t *testing.T) {
 				ctx.ParametersDef.ReloadAction.ShellTrigger = nil
 				return ctx
 			}(),
-			params: map[string]string{"a": "b"},
+			params: parametersv1alpha1.ComponentParameters{"a": ptr.To("b")},
 			want:   false,
 		},
 		{
 			name: "sync shell trigger builds grpc action",
 			ctx:  newContext(),
-			params: map[string]string{
-				"a": "b",
+			params: parametersv1alpha1.ComponentParameters{
+				"a": ptr.To("b"),
 			},
 			want: true,
 		},
@@ -465,15 +544,15 @@ func TestShouldBuildLegacyReconfigureAction(t *testing.T) {
 				ctx.ParametersDef.MergeReloadAndRestart = ptr.To(true)
 				return ctx
 			}(),
-			params:  map[string]string{"a": "b"},
+			params:  parametersv1alpha1.ComponentParameters{"a": ptr.To("b")},
 			restart: true,
 			want:    false,
 		},
 		{
 			name: "reload before restart keeps grpc action",
 			ctx:  newContext(),
-			params: map[string]string{
-				"a": "b",
+			params: parametersv1alpha1.ComponentParameters{
+				"a": ptr.To("b"),
 			},
 			restart: true,
 			want:    true,
@@ -529,7 +608,7 @@ func TestApplyChangesToClusterLegacyReconfigure(t *testing.T) {
 			}},
 		}}
 		config := &appsv1.ClusterComponentConfig{Name: ptr.To("my.cnf")}
-		applyChanges(ctx, config, map[string]string{"a": "b"}, false)
+		applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"a": ptr.To("b")}, false)
 		if config.Reconfigure == nil || !*config.Reconfigure {
 			t.Fatalf("expected reconfigure intent to be true")
 		}
@@ -552,7 +631,7 @@ func TestApplyChangesToClusterLegacyReconfigure(t *testing.T) {
 		ctx := newContext()
 		ctx.ParametersDef.MergeReloadAndRestart = ptr.To(true)
 		config := &appsv1.ClusterComponentConfig{Name: ptr.To("my.cnf")}
-		applyChanges(ctx, config, map[string]string{"a": "b"}, true)
+		applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"a": ptr.To("b")}, true)
 		if config.Reconfigure == nil || *config.Reconfigure {
 			t.Fatalf("expected reconfigure intent to be false")
 		}
@@ -659,7 +738,7 @@ func TestApplyChangesToClusterClearsHistoricalRestartFlag(t *testing.T) {
 		Restart: ptr.To(true),
 	}
 
-	applyChanges(ctx, config, map[string]string{"binlog_expire_logs_seconds": "259200"}, false)
+	applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"binlog_expire_logs_seconds": ptr.To("259200")}, false)
 
 	if config.Restart == nil || *config.Restart {
 		t.Fatalf("expected restart to be cleared to false, got %v", config.Restart)
@@ -715,9 +794,9 @@ func TestApplyChangesToClusterTemplateReconfigureArgs(t *testing.T) {
 		},
 	}
 
-	applyChanges(ctx, config, map[string]string{
-		"timeout":   "30",
-		"maxmemory": "1gb",
+	applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{
+		"timeout":   ptr.To("30"),
+		"maxmemory": ptr.To("1gb"),
 	}, false)
 
 	if config.Reconfigure == nil || !*config.Reconfigure {
@@ -788,7 +867,7 @@ func TestApplyChangesToClusterTemplateReconfigureWithRestartSemantics(t *testing
 		}
 		config := &ctx.ClusterComponent.Configs[0]
 
-		applyChanges(ctx, config, map[string]string{"performance_schema": "ON"}, true)
+		applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"performance_schema": ptr.To("ON")}, true)
 
 		if config.Reconfigure == nil || !*config.Reconfigure {
 			t.Fatalf("expected reconfigure intent to be true for reload-before-restart")
@@ -812,7 +891,7 @@ func TestApplyChangesToClusterTemplateReconfigureWithRestartSemantics(t *testing
 		}
 		config := &ctx.ClusterComponent.Configs[0]
 
-		applyChanges(ctx, config, map[string]string{"binlog_expire_logs_seconds": "432000"}, true)
+		applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"binlog_expire_logs_seconds": ptr.To("432000")}, true)
 
 		if config.Reconfigure == nil || !*config.Reconfigure {
 			t.Fatalf("expected reconfigure intent to be true for split mixed update")
@@ -836,7 +915,7 @@ func TestApplyChangesToClusterTemplateReconfigureWithRestartSemantics(t *testing
 		}
 		config := &ctx.ClusterComponent.Configs[0]
 
-		applyChanges(ctx, config, map[string]string{"binlog_expire_logs_seconds": "432000"}, true)
+		applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"binlog_expire_logs_seconds": ptr.To("432000")}, true)
 
 		if config.Reconfigure == nil || *config.Reconfigure {
 			t.Fatalf("expected reconfigure intent to be false when restart absorbs mixed update")
@@ -875,7 +954,7 @@ func TestApplyChangesToClusterTemplateReconfigureWithNonExecAction(t *testing.T)
 			ConfigHash: ptr.To(originalHash),
 		}
 
-		status := applyChanges(ctx, config, map[string]string{"maxmemory": "1gb"}, false)
+		status := applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"maxmemory": ptr.To("1gb")}, false)
 
 		if status.Status != StatusFailed {
 			t.Fatalf("expected status %q, got %q", StatusFailed, status.Status)
@@ -902,7 +981,7 @@ func TestApplyChangesToClusterTemplateReconfigureWithNonExecAction(t *testing.T)
 		ctx.ParametersDef.ReloadStaticParamsBeforeRestart = ptr.To(true)
 		config := &appsv1.ClusterComponentConfig{Name: ptr.To("my.cnf")}
 
-		status := applyChanges(ctx, config, map[string]string{"maxmemory": "1gb"}, true)
+		status := applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"maxmemory": ptr.To("1gb")}, true)
 
 		if status.Status != StatusFailed {
 			t.Fatalf("expected status %q, got %q", StatusFailed, status.Status)
@@ -920,7 +999,7 @@ func TestApplyChangesToClusterTemplateReconfigureWithNonExecAction(t *testing.T)
 		ctx.ParametersDef.MergeReloadAndRestart = ptr.To(true)
 		config := &appsv1.ClusterComponentConfig{Name: ptr.To("my.cnf")}
 
-		status := applyChanges(ctx, config, map[string]string{"maxmemory": "1gb"}, true)
+		status := applyChanges(ctx, config, parametersv1alpha1.ComponentParameters{"maxmemory": ptr.To("1gb")}, true)
 
 		if status.Status != StatusRetry {
 			t.Fatalf("expected status %q, got %q", StatusRetry, status.Status)

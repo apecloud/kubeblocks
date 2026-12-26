@@ -1292,15 +1292,23 @@ spec:
                         of the configuration change. This field is optional.
                       properties:
                         currentRevision:
-                          description: Represents the current revision of the configuration
-                            item.
+                          description: |-
+                            CurrentRevision identifies the template revision that produced this result.
+                            Compare it with the configuration item's `updateRevision` before using the result.
                           type: string
                         errMessage:
                           description: Represents the error message generated when
                             the execution of configuration changes fails.
                           type: string
                         execResult:
-                          description: Represents the outcome of the most recent execution.
+                          description: |-
+                            ExecResult reports the execution outcome for this revision. For synchronous
+                            reloads, `ActionFailed` indicates an explicit failure and `OutcomeUnknown`
+                            indicates an unconfirmed outcome, even if another instance reported failure.
+                            Attribute either result to the current ComponentParameter generation only
+                            when `status.observedGeneration` matches `metadata.generation`, both the
+                            ComponentParameter and the configuration item are in `FailedAndPause`, and
+                            both `updateRevision` and `currentRevision` match that generation in decimal.
                           type: string
                         expectedCount:
                           default: -1
@@ -1320,8 +1328,10 @@ spec:
                           type: integer
                       type: object
                     updateRevision:
-                      description: Represents the updated revision of the configuration
-                        item. This field is optional.
+                      description: |-
+                        UpdateRevision records the ComponentParameter generation as a decimal string
+                        when the controller publishes this template. Templates that the controller
+                        does not republish can retain an earlier revision.
                       type: string
                   required:
                   - name
@@ -1445,16 +1455,23 @@ spec:
                               of the configuration change. This field is optional.
                             properties:
                               currentRevision:
-                                description: Represents the current revision of the
-                                  configuration item.
+                                description: |-
+                                  CurrentRevision identifies the template revision that produced this result.
+                                  Compare it with the configuration item's `updateRevision` before using the result.
                                 type: string
                               errMessage:
                                 description: Represents the error message generated
                                   when the execution of configuration changes fails.
                                 type: string
                               execResult:
-                                description: Represents the outcome of the most recent
-                                  execution.
+                                description: |-
+                                  ExecResult reports the execution outcome for this revision. For synchronous
+                                  reloads, `ActionFailed` indicates an explicit failure and `OutcomeUnknown`
+                                  indicates an unconfirmed outcome, even if another instance reported failure.
+                                  Attribute either result to the current ComponentParameter generation only
+                                  when `status.observedGeneration` matches `metadata.generation`, both the
+                                  ComponentParameter and the configuration item are in `FailedAndPause`, and
+                                  both `updateRevision` and `currentRevision` match that generation in decimal.
                                 type: string
                               expectedCount:
                                 default: -1
@@ -1474,8 +1491,10 @@ spec:
                                 type: integer
                             type: object
                           updateRevision:
-                            description: Represents the updated revision of the configuration
-                              item. This field is optional.
+                            description: |-
+                              UpdateRevision records the ComponentParameter generation as a decimal string
+                              when the controller publishes this template. Templates that the controller
+                              does not republish can retain an earlier revision.
                             type: string
                         required:
                         - name

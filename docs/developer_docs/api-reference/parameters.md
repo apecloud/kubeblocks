@@ -811,6 +811,9 @@ listed in <code>staticParameters</code> will trigger a dynamic reload.
 The &ldquo;all&rdquo; option is for certain engines that require static parameters to be set
 via SQL statements before they can take effect on restart.</li>
 </ul>
+<p>When true, a synchronous template reconfigure ExecAction also processes changed
+static parameters before restart. The per-key arguments, results and diagnostics
+described under <code>dynamicParameters</code> apply even when the only change is a removal.</p>
 </td>
 </tr>
 <tr>
@@ -836,11 +839,28 @@ Modifications to any of these parameters require a restart of the process to tak
 <td>
 <em>(Optional)</em>
 <p>List dynamic parameters.
-Modifications to these parameters trigger a configuration reload without requiring a process restart.
-When parameter updates are applied through a ComponentDefinition config template reconfigure ExecAction,
-the controller invokes the action once for each updated
-parameter and appends the parameter name and value as the last arguments.
-If the config volume mount path can be resolved from the workload pod template,
+These parameters can be reloaded without requiring a process restart.
+For parameter updates via a ComponentDefinition config template, synchronous
+reconfigure Exec receives one argument group per selected key. This includes
+static keys when <code>reloadStaticParamsBeforeRestart</code> is enabled.</p>
+<p><code>[key, value]</code> sets the rendered value, including a value restored from the template
+after clearing an override. <code>[key, &quot;&quot;]</code> sets an empty string.
+<code>[key]</code> requests removal of an explicit setting absent from the rendered file.
+The addon decides the runtime effect and may accept the current value.
+An empty argument list does not request removal.</p>
+<p>For normal reconfigure Exec exits, 0 means success, 112 through 119 mean explicit
+failure (<code>ActionFailed</code>, prefer 112), and all other nonzero codes mean an unknown
+outcome (<code>OutcomeUnknown</code>, prefer 1). The addon must map client errors accordingly.
+An unconfirmed result after a timeout, lost response or signal termination is unknown.
+Each key is attempted once unless <code>retryPolicy</code> enables retries for both outcomes.
+Success advances to the next key. Exhausting retries stops the batch and reports
+the last attempt&rsquo;s result and diagnostic. Earlier changes may have taken effect.</p>
+<p>Diagnostics are user-visible text and do not determine the outcome. The addon must
+sanitize all Exec stderr, including on unexpected exits. Exclude parameter values,
+credentials, raw client output and internal errors. The action may include the
+parameter name in its sanitized diagnostic. KBAgent limits the message length
+and does not infer parameter names from arguments.</p>
+<p>If the config volume mount path can be resolved from the workload pod template,
 KubeBlocks also guards the action with the target rendered file checksum.
 When the mount path cannot be resolved, the action is invoked without the checksum guard.
 HTTP and gRPC reconfigure actions are not currently supported for parameter updates.</p>
@@ -1589,7 +1609,9 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Represents the updated revision of the configuration item. This field is optional.</p>
+<p>UpdateRevision records the ComponentParameter generation as a decimal string
+when the controller publishes this template. Templates that the controller
+does not republish can retain an earlier revision.</p>
 </td>
 </tr>
 <tr>
@@ -3342,6 +3364,9 @@ listed in <code>staticParameters</code> will trigger a dynamic reload.
 The &ldquo;all&rdquo; option is for certain engines that require static parameters to be set
 via SQL statements before they can take effect on restart.</li>
 </ul>
+<p>When true, a synchronous template reconfigure ExecAction also processes changed
+static parameters before restart. The per-key arguments, results and diagnostics
+described under <code>dynamicParameters</code> apply even when the only change is a removal.</p>
 </td>
 </tr>
 <tr>
@@ -3367,11 +3392,28 @@ Modifications to any of these parameters require a restart of the process to tak
 <td>
 <em>(Optional)</em>
 <p>List dynamic parameters.
-Modifications to these parameters trigger a configuration reload without requiring a process restart.
-When parameter updates are applied through a ComponentDefinition config template reconfigure ExecAction,
-the controller invokes the action once for each updated
-parameter and appends the parameter name and value as the last arguments.
-If the config volume mount path can be resolved from the workload pod template,
+These parameters can be reloaded without requiring a process restart.
+For parameter updates via a ComponentDefinition config template, synchronous
+reconfigure Exec receives one argument group per selected key. This includes
+static keys when <code>reloadStaticParamsBeforeRestart</code> is enabled.</p>
+<p><code>[key, value]</code> sets the rendered value, including a value restored from the template
+after clearing an override. <code>[key, &quot;&quot;]</code> sets an empty string.
+<code>[key]</code> requests removal of an explicit setting absent from the rendered file.
+The addon decides the runtime effect and may accept the current value.
+An empty argument list does not request removal.</p>
+<p>For normal reconfigure Exec exits, 0 means success, 112 through 119 mean explicit
+failure (<code>ActionFailed</code>, prefer 112), and all other nonzero codes mean an unknown
+outcome (<code>OutcomeUnknown</code>, prefer 1). The addon must map client errors accordingly.
+An unconfirmed result after a timeout, lost response or signal termination is unknown.
+Each key is attempted once unless <code>retryPolicy</code> enables retries for both outcomes.
+Success advances to the next key. Exhausting retries stops the batch and reports
+the last attempt&rsquo;s result and diagnostic. Earlier changes may have taken effect.</p>
+<p>Diagnostics are user-visible text and do not determine the outcome. The addon must
+sanitize all Exec stderr, including on unexpected exits. Exclude parameter values,
+credentials, raw client output and internal errors. The action may include the
+parameter name in its sanitized diagnostic. KBAgent limits the message length
+and does not infer parameter names from arguments.</p>
+<p>If the config volume mount path can be resolved from the workload pod template,
 KubeBlocks also guards the action with the target rendered file checksum.
 When the mount path cannot be resolved, the action is invoked without the checksum guard.
 HTTP and gRPC reconfigure actions are not currently supported for parameter updates.</p>
@@ -3645,7 +3687,13 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Represents the outcome of the most recent execution.</p>
+<p>ExecResult reports the execution outcome for this revision. For synchronous
+reloads, <code>ActionFailed</code> indicates an explicit failure and <code>OutcomeUnknown</code>
+indicates an unconfirmed outcome, even if another instance reported failure.
+Attribute either result to the current ComponentParameter generation only
+when <code>status.observedGeneration</code> matches <code>metadata.generation</code>, both the
+ComponentParameter and the configuration item are in <code>FailedAndPause</code>, and
+both <code>updateRevision</code> and <code>currentRevision</code> match that generation in decimal.</p>
 </td>
 </tr>
 <tr>
@@ -3657,7 +3705,8 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Represents the current revision of the configuration item.</p>
+<p>CurrentRevision identifies the template revision that produced this result.
+Compare it with the configuration item&rsquo;s <code>updateRevision</code> before using the result.</p>
 </td>
 </tr>
 <tr>

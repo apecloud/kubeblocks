@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
@@ -79,18 +80,22 @@ func (t *componentStatusTransformer) Transform(ctx graph.TransformContext, dag *
 	}
 
 	comp := transCtx.Component
-	if transCtx.RunningWorkload == nil {
-		transCtx.Logger.Info(fmt.Sprintf("skip reconcile status because underlying workload not found, generation: %d", comp.Generation))
-		return nil
-	}
-
 	t.init(transCtx, dag)
 
 	workloadGeneration, err := t.workloadGeneration()
 	if err != nil {
 		return err
 	}
-	if workloadGeneration == nil || *workloadGeneration >= comp.Status.ObservedGeneration {
+	if t.runningITS == nil {
+		// A replacement workload cannot inherit the previous workload's reload error.
+		cond := meta.FindStatusCondition(comp.Status.Conditions, appsv1.ComponentConditionProgressing)
+		if cond == nil || (cond.Reason != appsv1.ReasonReloadFailed && cond.Reason != appsv1.ReasonReloadResultUnknown) {
+			return nil
+		}
+		if err = t.reconcileProgressingCondition(transCtx); err != nil {
+			return err
+		}
+	} else if workloadGeneration == nil || *workloadGeneration >= comp.Status.ObservedGeneration {
 		if err = t.reconcileStatus(transCtx); err != nil {
 			return err
 		}
@@ -203,7 +208,7 @@ func (t *componentStatusTransformer) workloadGeneration() (*int64, error) {
 	return &val, nil
 }
 
-func (t *componentStatusTransformer) isWorkloadUpdated() bool {
+func (t *componentStatusTransformer) isWorkloadObserved() bool {
 	if t.comp == nil || t.runningITS == nil {
 		return false
 	}
@@ -213,10 +218,14 @@ func (t *componentStatusTransformer) isWorkloadUpdated() bool {
 		return false
 	}
 
-	// check whether the underlying workload is updated
-	if its.Status.ObservedGeneration != its.Generation {
+	return its.Status.ObservedGeneration == its.Generation
+}
+
+func (t *componentStatusTransformer) isWorkloadUpdated() bool {
+	if !t.isWorkloadObserved() {
 		return false
 	}
+	its := t.runningITS
 	if its.Spec.Replicas == nil {
 		return false
 	}
@@ -504,12 +513,43 @@ func (t *componentStatusTransformer) checkNSetCondition(
 	return nil
 }
 
+// Workloads publishes errors only for the current effective configuration.
+// Wait for both generations before attributing them to this Component.
+func (t *componentStatusTransformer) reloadDiagnostic() (string, string) {
+	its := t.runningITS
+	if !t.isWorkloadObserved() || !its.DeletionTimestamp.IsZero() || !metav1.IsControlledBy(its, t.comp) ||
+		ptr.Deref(its.Spec.Stop, false) || isCompStopped(t.synthesizeComp) {
+		return "", ""
+	}
+	var unknown string
+	for _, inst := range its.ActivePresentInstanceStatuses() {
+		for _, cfg := range inst.Configs {
+			if cfg.Reconfigure == nil {
+				continue
+			}
+			switch cfg.Reconfigure.Result {
+			case workloads.ReconfigureFailed:
+				return appsv1.ReasonReloadFailed, fmt.Sprintf("Failed to reload configuration %s.", cfg.Name)
+			case workloads.ReconfigureUnknown:
+				unknown = cfg.Name
+			}
+		}
+	}
+	if unknown != "" {
+		return appsv1.ReasonReloadResultUnknown, fmt.Sprintf("Could not confirm reload of configuration %s.", unknown)
+	}
+	return "", ""
+}
+
 func (t *componentStatusTransformer) reconcileProgressingCondition(transCtx *componentTransformContext) error {
 	return t.checkNSetCondition(
 		transCtx.EventRecorder,
 		appsv1.ComponentConditionProgressing,
 		func() (status metav1.ConditionStatus, reason string, message string, err error) {
 			if !t.isWorkloadUpdated() {
+				if reason, message := t.reloadDiagnostic(); reason != "" {
+					return metav1.ConditionTrue, reason, message, nil
+				}
 				return metav1.ConditionTrue, "WorkloadNotUpdated", "observed workload's generation not matching component's", nil
 			}
 

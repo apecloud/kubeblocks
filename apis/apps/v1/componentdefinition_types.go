@@ -1112,7 +1112,7 @@ type ComponentFileTemplate struct {
 	// +optional
 	RestartOnFileChange *bool `json:"restartOnFileChange,omitempty"`
 
-	// Defines the procedure that reloads the file when it's content changes.
+	// Reloads this file when its content changes.
 	//
 	// If specified, this action overrides the global reconfigure action defined in lifecycle actions
 	// for this specific file template.
@@ -1126,6 +1126,29 @@ type ComponentFileTemplate struct {
 	//
 	// Before invoking the action, KubeBlocks verifies these file changes.
 	// For updated files, the local mounted file content must match the target checksum.
+	//
+	// For parameter updates via a configuration template, Exec receives one argument group per key.
+	// `[key, value]` sets the effective value, including `[key, ""]` for an empty string.
+	// Only `[key]` requests removal of an explicit setting. The addon decides how removal affects
+	// the running service and may accept the current runtime value.
+	//
+	// Classify the final reconfigure result only. For normal Exec exits, 0 means success,
+	// 112 through 119 mean explicit failure (`ActionFailed`, prefer 112), and all other nonzero
+	// codes mean an unknown outcome (`OutcomeUnknown`, prefer 1). The addon must map client
+	// errors to these codes.
+	// HTTP and gRPC retain their own status rules. A timeout, lost response or signal termination
+	// leaves the outcome unknown if the result cannot be confirmed.
+	//
+	// Without retries, each key is attempted once. The configured retryPolicy applies to both
+	// explicit failures and unknown outcomes.
+	// For each key, success advances to the next key. Exhausting retries stops the batch and
+	// reports the last attempt's result and diagnostic. Earlier changes may have taken effect.
+	//
+	// Diagnostics are user-visible text and do not determine the outcome. The addon must sanitize
+	// all Exec stderr, including on unexpected exits. Exclude parameter values, credentials,
+	// raw client output and internal errors. The action may include the parameter name in its
+	// sanitized diagnostic. KBAgent limits the message length and does not infer parameter names
+	// from arguments.
 	//
 	// Note: This field is immutable once it has been set.
 	//
@@ -1756,7 +1779,24 @@ type ComponentLifecycleActions struct {
 	// +optional
 	DataLoad *Action `json:"dataLoad,omitempty"`
 
-	// Defines the procedure that update a replica with new configuration.
+	// Reloads a replica's configuration by default. A configuration template's reconfigure
+	// action overrides this action for that template.
+	//
+	// Classify the final reconfigure result only. For normal Exec exits, 0 means success,
+	// 112 through 119 mean explicit failure (`ActionFailed`, prefer 112), and all other nonzero
+	// codes mean an unknown outcome (`OutcomeUnknown`, prefer 1). The addon must map client
+	// errors to these codes.
+	// HTTP and gRPC retain their own status rules. A timeout, lost response or signal termination
+	// leaves the outcome unknown if the result cannot be confirmed.
+	//
+	// The configured retryPolicy applies to both explicit failures and unknown outcomes.
+	// When retries are exhausted, the last attempt determines both the result and diagnostic.
+	//
+	// Diagnostics are user-visible text and do not determine the outcome. The addon must sanitize
+	// all Exec stderr, including on unexpected exits. Exclude parameter values, credentials,
+	// raw client output and internal errors. The action may include the parameter name in its
+	// sanitized diagnostic. KBAgent limits the message length and does not infer parameter names
+	// from arguments.
 	//
 	// Note: This field is immutable once it has been set.
 	//

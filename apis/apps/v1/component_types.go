@@ -468,6 +468,12 @@ const (
 	// ComponentConditionProgressing indicates component controller is applying updates, or workload resource is being updated.
 	ComponentConditionProgressing = "Progressing"
 
+	// ReasonReloadFailed indicates a synchronous reload failed for the current configuration.
+	ReasonReloadFailed = "ReloadFailed"
+
+	// ReasonReloadResultUnknown indicates a synchronous reload could not be confirmed.
+	ReasonReloadResultUnknown = "ReloadResultUnknown"
+
 	// ComponentConditionHealthy indicates its workload resource is running and ready.
 	ComponentConditionHealthy = "Healthy"
 

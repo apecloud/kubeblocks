@@ -2768,14 +2768,16 @@ var _ = Describe("Component Controller", func() {
 				)))
 			}
 			checkRegistration(Default, initial)
+			mockCompRunning(defaultCompName, compObj)
 
-			updateConfig := func(hash string, execute bool, expectedAction *kbappsv1.Action, expectedName string) {
+			updateConfig := func(hash string, execute bool, expectedAction *kbappsv1.Action, expectedName string, args ...[]string) {
 				By("publishing configuration target " + hash)
 				Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
 					config := &comp.Spec.Configs[0]
 					config.ConfigHash = ptr.To(hash)
 					config.Reconfigure = ptr.To(execute)
 					config.Restart = ptr.To(false)
+					config.ReconfigureArgs = args
 				})()).Should(Succeed())
 				Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
 					g.Expect(its.Spec.Configs).To(HaveLen(1))
@@ -2783,14 +2785,42 @@ var _ = Describe("Component Controller", func() {
 					g.Expect(config.ConfigHash).To(HaveValue(Equal(hash)))
 					g.Expect(config.Reconfigure).To(Equal(expectedAction))
 					g.Expect(config.ReconfigureActionName).To(Equal(expectedName))
+					g.Expect(config.ReconfigureArgs).To(Equal(args))
 					checkRegistration(g, its)
 					g.Expect(its.Spec.Template).To(Equal(initial.Spec.Template))
 				})).Should(Succeed())
 			}
 
-			updateConfig("first-reload", true, action, actionName)
+			updateConfig("first-reload", true, action, actionName, []string{"removed"})
+			By("reporting a reload failure through the owned InstanceSet")
+			Eventually(testapps.GetAndChangeObjStatus(&testCtx, compKey, func(its *workloads.InstanceSet) {
+				its.Status.ObservedGeneration = its.Generation
+				its.Status.UpdatedReplicas = 0
+				its.Status.InstanceStatus = []workloads.InstanceStatus{{
+					PodName: its.Name + "-0",
+					Configs: []workloads.InstanceConfigStatus{{
+						Name: fileTemplate, Reconfigure: &workloads.ReconfigureStatus{
+							ConfigHash: "first-reload", Result: workloads.ReconfigureFailed,
+						},
+					}},
+				}}
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, comp *kbappsv1.Component) {
+				progress := meta.FindStatusCondition(comp.Status.Conditions, kbappsv1.ComponentConditionProgressing)
+				g.Expect(progress).NotTo(BeNil())
+				g.Expect(progress.Reason).To(Equal(kbappsv1.ReasonReloadFailed))
+				g.Expect(progress.Message).To(ContainSubstring(fileTemplate))
+			})).Should(Succeed())
+
 			updateConfig("skip-reload", false, nil, "")
-			updateConfig("next-reload", true, action, actionName)
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, comp *kbappsv1.Component) {
+				progress := meta.FindStatusCondition(comp.Status.Conditions, kbappsv1.ComponentConditionProgressing)
+				g.Expect(progress).NotTo(BeNil())
+				g.Expect(progress.ObservedGeneration).To(Equal(comp.Generation))
+				g.Expect(progress.Reason).To(Equal("WorkloadNotUpdated"))
+				g.Expect(progress.Message).NotTo(ContainSubstring(fileTemplate))
+			})).Should(Succeed())
+			updateConfig("next-reload", true, action, actionName, []string{"removed"}, []string{"empty", ""}, []string{"level", "debug"})
 		})
 
 		DescribeTable("inherits instance template reconfigure runtime without ComponentVersion", func(enableInstanceAPI bool) {
@@ -2886,14 +2916,18 @@ var _ = Describe("Component Controller", func() {
 				g.Expect(owner.UID).To(Equal(compObj.UID))
 			})).Should(Succeed())
 
+			args := [][]string{{"removed"}, {"empty", ""}, {"level", "debug"}}
 			Expect(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
 				comp.Spec.Configs[0].ConfigHash = ptr.To("shared-v2")
+				comp.Spec.Configs[0].ReconfigureArgs = args
 			})()).Should(Succeed())
 			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
 				g.Expect(its.Spec.Configs).To(HaveLen(1))
 				g.Expect(its.Spec.Configs[0].ConfigHash).To(HaveValue(Equal("shared-v2")))
+				g.Expect(its.Spec.Configs[0].ReconfigureArgs).To(Equal(args))
 				g.Expect(its.Spec.Instances[0].Configs).To(HaveLen(1))
 				config := its.Spec.Instances[0].Configs[0]
+				g.Expect(config.ReconfigureArgs).To(Equal(args))
 				g.Expect(config.ConfigHash).To(HaveValue(Equal(firstHash)))
 			})).Should(Succeed())
 

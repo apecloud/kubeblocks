@@ -6191,7 +6191,7 @@ Action
 </td>
 <td>
 <em>(Optional)</em>
-<p>Defines the procedure that reloads the file when it&rsquo;s content changes.</p>
+<p>Reloads this file when its content changes.</p>
 <p>If specified, this action overrides the global reconfigure action defined in lifecycle actions
 for this specific file template.
 External-managed systems may define different behavior for this action entry.</p>
@@ -6203,6 +6203,25 @@ External-managed systems may define different behavior for this action entry.</p
 </ul>
 <p>Before invoking the action, KubeBlocks verifies these file changes.
 For updated files, the local mounted file content must match the target checksum.</p>
+<p>For parameter updates via a configuration template, Exec receives one argument group per key.
+<code>[key, value]</code> sets the effective value, including <code>[key, &quot;&quot;]</code> for an empty string.
+Only <code>[key]</code> requests removal of an explicit setting. The addon decides how removal affects
+the running service and may accept the current runtime value.</p>
+<p>Classify the final reconfigure result only. For normal Exec exits, 0 means success,
+112 through 119 mean explicit failure (<code>ActionFailed</code>, prefer 112), and all other nonzero
+codes mean an unknown outcome (<code>OutcomeUnknown</code>, prefer 1). The addon must map client
+errors to these codes.
+HTTP and gRPC retain their own status rules. A timeout, lost response or signal termination
+leaves the outcome unknown if the result cannot be confirmed.</p>
+<p>Without retries, each key is attempted once. The configured retryPolicy applies to both
+explicit failures and unknown outcomes.
+For each key, success advances to the next key. Exhausting retries stops the batch and
+reports the last attempt&rsquo;s result and diagnostic. Earlier changes may have taken effect.</p>
+<p>Diagnostics are user-visible text and do not determine the outcome. The addon must sanitize
+all Exec stderr, including on unexpected exits. Exclude parameter values, credentials,
+raw client output and internal errors. The action may include the parameter name in its
+sanitized diagnostic. KBAgent limits the message length and does not infer parameter names
+from arguments.</p>
 <p>Note: This field is immutable once it has been set.</p>
 </td>
 </tr>
@@ -6561,7 +6580,21 @@ Action
 </td>
 <td>
 <em>(Optional)</em>
-<p>Defines the procedure that update a replica with new configuration.</p>
+<p>Reloads a replica&rsquo;s configuration by default. A configuration template&rsquo;s reconfigure
+action overrides this action for that template.</p>
+<p>Classify the final reconfigure result only. For normal Exec exits, 0 means success,
+112 through 119 mean explicit failure (<code>ActionFailed</code>, prefer 112), and all other nonzero
+codes mean an unknown outcome (<code>OutcomeUnknown</code>, prefer 1). The addon must map client
+errors to these codes.
+HTTP and gRPC retain their own status rules. A timeout, lost response or signal termination
+leaves the outcome unknown if the result cannot be confirmed.</p>
+<p>The configured retryPolicy applies to both explicit failures and unknown outcomes.
+When retries are exhausted, the last attempt determines both the result and diagnostic.</p>
+<p>Diagnostics are user-visible text and do not determine the outcome. The addon must sanitize
+all Exec stderr, including on unexpected exits. Exclude parameter values, credentials,
+raw client output and internal errors. The action may include the parameter name in its
+sanitized diagnostic. KBAgent limits the message length and does not infer parameter names
+from arguments.</p>
 <p>Note: This field is immutable once it has been set.</p>
 </td>
 </tr>

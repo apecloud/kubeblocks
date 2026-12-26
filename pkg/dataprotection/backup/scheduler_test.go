@@ -214,12 +214,15 @@ func TestSchedulerReconcileReconfigureOpsStates(t *testing.T) {
 			ops := &opsv1alpha1.OpsRequest{
 				ObjectMeta: v1.ObjectMeta{
 					Name: "schedule-enable-1", Namespace: "ns",
-					Labels: map[string]string{dptypes.BackupScheduleLabelKey: "schedule"},
+					Labels: map[string]string{
+						dptypes.BackupScheduleLabelKey: "schedule",
+						dptypes.BackupMethodLabelKey:   "full",
+					},
 				},
 				Status: opsv1alpha1.OpsRequestStatus{Phase: tc.phase},
 			}
 			s := newSchedulerForTest(t, ops)
-			err := s.reconcileReconfigure(s.BackupSchedule)
+			err := s.reconcileReconfigure(s.BackupSchedule, reconfigureFilter{method: "full"})
 			if tc.wantErr == "" {
 				assert.NoError(t, err)
 				return
@@ -231,6 +234,31 @@ func TestSchedulerReconcileReconfigureOpsStates(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSchedulerReconcileReconfigureMatchesUnlabeledOpsByParameters(t *testing.T) {
+	value := "v"
+	params := []opsv1alpha1.ParameterPair{{Key: "p", Value: &value}}
+	other := []opsv1alpha1.ParameterPair{{Key: "p", Value: pointer.String("other")}}
+	ops := &opsv1alpha1.OpsRequest{
+		ObjectMeta: v1.ObjectMeta{
+			Name: "schedule-enable-1", Namespace: "ns",
+			Labels: map[string]string{dptypes.BackupScheduleLabelKey: "schedule"},
+		},
+		Spec: opsv1alpha1.OpsRequestSpec{
+			SpecificOpsRequest: opsv1alpha1.SpecificOpsRequest{
+				Reconfigures: []opsv1alpha1.Reconfigure{{Parameters: params}},
+			},
+		},
+		Status: opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsFailedPhase},
+	}
+	s := newSchedulerForTest(t, ops)
+	err := s.reconcileReconfigure(s.BackupSchedule, reconfigureFilter{method: "full", parameters: params})
+	assert.True(t, ctrlutil.IsTargetError(err, dperrors.ErrorTypeReconfigureFailed))
+	assert.ErrorContains(t, err, ops.Name)
+
+	err = s.reconcileReconfigure(s.BackupSchedule, reconfigureFilter{method: "full", parameters: other})
+	assert.NoError(t, err)
 }
 
 var _ = Describe("Scheduler Test", func() {

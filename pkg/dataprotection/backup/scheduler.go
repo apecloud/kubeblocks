@@ -573,15 +573,14 @@ type reconfigureFilter struct {
 }
 
 func (s *Scheduler) reconcileReconfigure(backupSchedule *dpv1alpha1.BackupSchedule,
-	filters ...reconfigureFilter) error {
+	filter reconfigureFilter) error {
 	opsList := opsv1alpha1.OpsRequestList{}
 	if err := s.Client.List(s.Ctx, &opsList,
 		client.InNamespace(backupSchedule.Namespace),
 		client.MatchingLabels{dptypes.BackupScheduleLabelKey: backupSchedule.Name}); err != nil {
 		return err
 	}
-	if len(filters) > 0 && (filters[0].method != "" || len(filters[0].parameters) > 0) {
-		filter := filters[0]
+	if filter.method != "" || len(filter.parameters) > 0 {
 		filtered := opsList.Items[:0]
 		for i := range opsList.Items {
 			if opsRequestMatchesReconfigure(&opsList.Items[i], filter) {
@@ -611,6 +610,7 @@ func opsRequestMatchesReconfigure(ops *opsv1alpha1.OpsRequest, filter reconfigur
 			return method == filter.method
 		}
 	}
+	// shortcut: pre-upgrade OpsRequests have no backup-method label and are matched only by parameters, which is ambiguous when two methods reconfigure with identical parameters; remove the fallback once pre-upgrade OpsRequests are no longer reconciled.
 	for i := range ops.Spec.Reconfigures {
 		if reflect.DeepEqual(ops.Spec.Reconfigures[i].Parameters, filter.parameters) {
 			return true

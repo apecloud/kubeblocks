@@ -316,6 +316,33 @@ func TestBackupScheduleRequeueDoesNotHideOtherFailures(t *testing.T) {
 	g.Expect(validateContinuousBackup(backupB, reqCtx, env.cli)).ShouldNot(Succeed())
 }
 
+func TestBackupScheduleMissingPolicyClearsPerScheduleStatus(t *testing.T) {
+	actionSet, _, cluster, schedule := scheduleFailureTestObjects(continuousMethodA, continuousMethodB)
+	g := NewWithT(t)
+	schedule.Status = dpv1alpha1.BackupScheduleStatus{
+		Phase: dpv1alpha1.BackupSchedulePhaseAvailable,
+		Schedules: map[string]dpv1alpha1.ScheduleStatus{
+			continuousMethodA: {Phase: dpv1alpha1.ScheduleRunning},
+			continuousMethodB: {Phase: dpv1alpha1.ScheduleRunning},
+		},
+	}
+	backupA := continuousBackupForSchedule(schedule, continuousMethodA)
+	backupB := continuousBackupForSchedule(schedule, continuousMethodB)
+
+	env := newScheduleFailureTestEnv(t, actionSet, cluster, schedule, backupA, backupB)
+	_, err := env.reconciler.Reconcile(env.ctx, env.req)
+	g.Expect(err).Should(HaveOccurred())
+
+	storedSchedule := &dpv1alpha1.BackupSchedule{}
+	g.Expect(env.cli.Get(env.ctx, client.ObjectKeyFromObject(schedule), storedSchedule)).To(Succeed())
+	g.Expect(storedSchedule.Status.Phase).To(Equal(dpv1alpha1.BackupSchedulePhaseFailed))
+	g.Expect(storedSchedule.Status.Schedules).To(BeEmpty())
+
+	reqCtx := intctrlutil.RequestCtx{Ctx: env.ctx}
+	g.Expect(validateContinuousBackup(backupA, reqCtx, env.cli)).ShouldNot(Succeed())
+	g.Expect(validateContinuousBackup(backupB, reqCtx, env.cli)).ShouldNot(Succeed())
+}
+
 func TestBackupScheduleValidationFailureIsolated(t *testing.T) {
 	actionSet, policy, cluster, schedule := scheduleFailureTestObjects(continuousMethodA)
 	g := NewWithT(t)

@@ -595,12 +595,15 @@ func replaceCompInstanceTemplate(comp appsv1alpha1.RolloutComponent, newTplName 
 			TopologySpreadConstraints: policy.TopologySpreadConstraints,
 		}
 	}
-	if comp.InstanceMeta != nil && comp.InstanceMeta.Canary != nil {
-		maps.Copy(newTpl.Labels, comp.InstanceMeta.Canary.Labels)
-		maps.Copy(newTpl.Annotations, comp.InstanceMeta.Canary.Annotations)
-	}
 	if newTpl.Annotations == nil {
 		newTpl.Annotations = map[string]string{}
+	}
+	if comp.InstanceMeta != nil && comp.InstanceMeta.Canary != nil {
+		if newTpl.Labels == nil {
+			newTpl.Labels = map[string]string{}
+		}
+		maps.Copy(newTpl.Labels, comp.InstanceMeta.Canary.Labels)
+		maps.Copy(newTpl.Annotations, comp.InstanceMeta.Canary.Annotations)
 	}
 	newTpl.Annotations[instanceTemplateCreatedByAnnotationKey] = "yes"
 	return newTpl
@@ -666,12 +669,15 @@ func replaceShardingInstanceTemplate(sharding appsv1alpha1.RolloutSharding, newT
 			TopologySpreadConstraints: policy.TopologySpreadConstraints,
 		}
 	}
-	if sharding.InstanceMeta != nil && sharding.InstanceMeta.Canary != nil {
-		maps.Copy(newTpl.Labels, sharding.InstanceMeta.Canary.Labels)
-		maps.Copy(newTpl.Annotations, sharding.InstanceMeta.Canary.Annotations)
-	}
 	if newTpl.Annotations == nil {
 		newTpl.Annotations = map[string]string{}
+	}
+	if sharding.InstanceMeta != nil && sharding.InstanceMeta.Canary != nil {
+		if newTpl.Labels == nil {
+			newTpl.Labels = map[string]string{}
+		}
+		maps.Copy(newTpl.Labels, sharding.InstanceMeta.Canary.Labels)
+		maps.Copy(newTpl.Annotations, sharding.InstanceMeta.Canary.Annotations)
 	}
 	newTpl.Annotations[instanceTemplateCreatedByAnnotationKey] = "yes"
 	return newTpl

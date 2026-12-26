@@ -58,16 +58,41 @@ type Scheduler struct {
 }
 
 func (s *Scheduler) Schedule() error {
+	s.BackupSchedule.Status.Schedules = nil
 	if err := s.validate(); err != nil {
 		return err
 	}
 
+	scheduleStatuses := make(map[string]dpv1alpha1.ScheduleStatus, len(s.BackupSchedule.Spec.Schedules))
+	var scheduleErr, requeueErr error
 	for i := range s.BackupSchedule.Spec.Schedules {
-		if err := s.handleSchedulePolicy(i); err != nil {
-			return err
+		schedulePolicy := &s.BackupSchedule.Spec.Schedules[i]
+		name := schedulePolicy.GetScheduleName()
+		err := s.handleSchedulePolicy(i)
+		if err == nil {
+			scheduleStatuses[name] = dpv1alpha1.ScheduleStatus{Phase: dpv1alpha1.ScheduleRunning}
+			continue
+		}
+		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeRequeue) {
+			scheduleStatuses[name] = dpv1alpha1.ScheduleStatus{Phase: dpv1alpha1.ScheduleRunning}
+			if requeueErr == nil {
+				requeueErr = err
+			}
+			continue
+		}
+		scheduleStatuses[name] = dpv1alpha1.ScheduleStatus{
+			Phase:         dpv1alpha1.ScheduleFailed,
+			FailureReason: err.Error(),
+		}
+		if scheduleErr == nil {
+			scheduleErr = err
 		}
 	}
-	return nil
+	s.BackupSchedule.Status.Schedules = scheduleStatuses
+	if scheduleErr != nil {
+		return scheduleErr
+	}
+	return requeueErr
 }
 
 // validate validates the backup schedule.

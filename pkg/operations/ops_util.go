@@ -241,7 +241,9 @@ func abortEarlierOpsRequestWithSameKind(reqCtx intctrlutil.RequestCtx,
 	if err != nil {
 		return err
 	}
-	// get the running opsRequest before this opsRequest to running.
+	// Keep the handler's original scan boundary. Start and Stop target other
+	// kinds, so they also consider matching requests after their own record.
+	current, _ := GetOpsRecorderFromSlice(opsRequestSlice, opsRes.OpsRequest.Name)
 	var earlierRunningOpsSlice []opsv1alpha1.OpsRecorder
 	for i := range opsRequestSlice {
 		if !slices.Contains(sameKinds, opsRequestSlice[i].Type) {
@@ -250,11 +252,17 @@ func abortEarlierOpsRequestWithSameKind(reqCtx intctrlutil.RequestCtx,
 		if opsRequestSlice[i].Name == opsRes.OpsRequest.Name {
 			break
 		}
+		// Passing a waiter to satisfy a dependency does not authorize an
+		// ordinary prerequisite to abort that waiter.
+		if i < current && opsRequestSlice[i].InQueue && !bypassesQueue(opsRes.OpsRequest) {
+			continue
+		}
 		earlierRunningOpsSlice = append(earlierRunningOpsSlice, opsRequestSlice[i])
 	}
 	if len(earlierRunningOpsSlice) == 0 {
 		return nil
 	}
+	var deps map[string]*queueDependencies
 	for _, v := range earlierRunningOpsSlice {
 		earlierOps := &opsv1alpha1.OpsRequest{}
 		err = cli.Get(reqCtx.Ctx, client.ObjectKey{Name: v.Name, Namespace: opsRes.OpsRequest.Namespace}, earlierOps)
@@ -267,6 +275,19 @@ func abortEarlierOpsRequestWithSameKind(reqCtx intctrlutil.RequestCtx,
 		if slices.Contains([]opsv1alpha1.OpsPhase{opsv1alpha1.OpsSucceedPhase, opsv1alpha1.OpsFailedPhase,
 			opsv1alpha1.OpsCancelledPhase}, earlierOps.Status.Phase) {
 			continue
+		}
+		if earlierOps.Status.Phase == opsv1alpha1.OpsPendingPhase && len(SuccessfulOpsDependencies(earlierOps)) > 0 {
+			// An earlier queue entry can be a successor of this Action.
+			// Leave it and isolated cycles to evaluate their own dependencies.
+			if deps == nil {
+				deps, err = forPreemption.pendingDependencies(reqCtx.Ctx, cli, opsRes, opsRequestSlice)
+				if err != nil {
+					return err
+				}
+			}
+			if node := deps[earlierOps.Name]; node.blocked || node.before.Has(opsRes.OpsRequest.Name) {
+				continue
+			}
 		}
 		needAborted, err := matchAbortCondition(earlierOps)
 		if err != nil {

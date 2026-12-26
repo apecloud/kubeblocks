@@ -56,6 +56,22 @@ func (stop StopOpsHandler) ActionStartedCondition(reqCtx intctrlutil.RequestCtx,
 	return opsv1alpha1.NewStopCondition(opsRes.OpsRequest), nil
 }
 
+// Admission and Stop.Action must agree on which operations Stop can supersede.
+func stopCanAbort(targets componentOpsHelper, other *opsv1alpha1.OpsRequest) bool {
+	all := len(targets.componentOpsSet) == 0
+	switch other.Spec.Type {
+	case opsv1alpha1.RestartType:
+		return all || hasIntersectionCompOpsList(targets.componentOpsSet, other.Spec.RestartList)
+	case opsv1alpha1.VerticalScalingType:
+		return all || hasIntersectionCompOpsList(targets.componentOpsSet, other.Spec.VerticalScalingList)
+	case opsv1alpha1.HorizontalScalingType:
+		return all || hasIntersectionCompOpsList(targets.componentOpsSet, other.Spec.HorizontalScalingList)
+	case opsv1alpha1.StartType:
+		return all || len(other.Spec.StartList) == 0 || hasIntersectionCompOpsList(targets.componentOpsSet, other.Spec.StartList)
+	}
+	return false
+}
+
 // Action sets stop on the requested component specs and sharding templates.
 func (stop StopOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
 	var (
@@ -73,21 +89,7 @@ func (stop StopOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Clie
 	if err := abortEarlierOpsRequestWithSameKind(reqCtx, cli, opsRes, []opsv1alpha1.OpsType{opsv1alpha1.HorizontalScalingType,
 		opsv1alpha1.StartType, opsv1alpha1.RestartType, opsv1alpha1.VerticalScalingType},
 		func(earlierOps *opsv1alpha1.OpsRequest) (bool, error) {
-			if len(stopList) == 0 {
-				// stop all components
-				return true, nil
-			}
-			switch earlierOps.Spec.Type {
-			case opsv1alpha1.RestartType:
-				return hasIntersectionCompOpsList(compOpsHelper.componentOpsSet, earlierOps.Spec.RestartList), nil
-			case opsv1alpha1.VerticalScalingType:
-				return hasIntersectionCompOpsList(compOpsHelper.componentOpsSet, earlierOps.Spec.VerticalScalingList), nil
-			case opsv1alpha1.HorizontalScalingType:
-				return hasIntersectionCompOpsList(compOpsHelper.componentOpsSet, earlierOps.Spec.HorizontalScalingList), nil
-			case opsv1alpha1.StartType:
-				return len(earlierOps.Spec.StartList) == 0 || hasIntersectionCompOpsList(compOpsHelper.componentOpsSet, earlierOps.Spec.StartList), nil
-			}
-			return false, nil
+			return stopCanAbort(compOpsHelper, earlierOps), nil
 		}); err != nil {
 		return err
 	}

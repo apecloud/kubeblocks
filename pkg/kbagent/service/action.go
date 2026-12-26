@@ -36,26 +36,47 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
 )
 
+type actionErrorHandler struct {
+	matches func(*proto.Action) bool
+	handle  func(error) error
+}
+
+// Registered during package initialization and read-only while serving requests.
+var actionErrorHandlers []actionErrorHandler
+
+func registerActionErrorHandler(matches func(*proto.Action) bool, handle func(error) error) {
+	actionErrorHandlers = append(actionErrorHandlers, actionErrorHandler{matches: matches, handle: handle})
+}
+
+func handleActionError(action *proto.Action, err error) error {
+	if action == nil {
+		return err
+	}
+	for _, handler := range actionErrorHandlers {
+		if handler.matches(action) {
+			return handler.handle(err)
+		}
+	}
+	return err
+}
+
 func newActionService(logger logr.Logger, actions []proto.Action) (*actionService, error) {
 	sa := &actionService{
-		logger:        logger,
-		actions:       make(map[string]*proto.Action),
-		errorHandlers: make(map[string]func(error) error),
-		mutex:         sync.Mutex{},
-		calls:         map[string]*actionCall{},
+		logger:  logger,
+		actions: make(map[string]*proto.Action),
+		mutex:   sync.Mutex{},
+		calls:   map[string]*actionCall{},
 	}
 	for i, action := range actions {
 		sa.actions[action.Name] = &actions[i]
 	}
-	sa.registerReconfigure()
 	logger.Info(fmt.Sprintf("create service %s", sa.Kind()), "actions", strings.Join(maps.Keys(sa.actions), ","))
 	return sa, nil
 }
 
 type actionService struct {
-	logger        logr.Logger
-	actions       map[string]*proto.Action
-	errorHandlers map[string]func(error) error
+	logger  logr.Logger
+	actions map[string]*proto.Action
 
 	mutex sync.Mutex
 	// TODO: preserve non-blocking call tracking across service restarts without
@@ -89,9 +110,7 @@ func (s *actionService) HandleRequest(ctx context.Context, payload []byte) ([]by
 	resp, err := s.handleRequest(ctx, req)
 	result := string(resp)
 	if err != nil {
-		if handle := s.errorHandlers[req.Action]; handle != nil {
-			err = handle(err)
-		}
+		err = handleActionError(s.actions[req.Action], err)
 		result = err.Error()
 	}
 	s.logger.Info("Action Executed", "action", req.Action, "result", result)

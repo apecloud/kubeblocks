@@ -37,19 +37,22 @@ const (
 	cmpdReconfigurePrefix = udfReconfigurePrefix + "-cmpd-"
 	userReconfigurePrefix = udfReconfigurePrefix + "-user-"
 
+	reconfigureRejectedExitCodeMin = 112
+	reconfigureRejectedExitCodeMax = 119
+
 	configFilesCreated = "KB_CONFIG_FILES_CREATED"
 	configFilesRemoved = "KB_CONFIG_FILES_REMOVED"
 	configFilesUpdated = "KB_CONFIG_FILES_UPDATED"
 )
 
-func (s *actionService) registerReconfigure() {
-	for name, action := range s.actions {
-		if action.Exec != nil && (name == reconfigureActionName ||
-			strings.HasPrefix(name, cmpdReconfigurePrefix) ||
-			strings.HasPrefix(name, userReconfigurePrefix)) {
-			s.errorHandlers[name] = reconfigureError
-		}
-	}
+func init() {
+	registerActionErrorHandler(isReconfigureExec, reconfigureError)
+}
+
+func isReconfigureExec(action *proto.Action) bool {
+	return action.Exec != nil && (action.Name == reconfigureActionName ||
+		strings.HasPrefix(action.Name, cmpdReconfigurePrefix) ||
+		strings.HasPrefix(action.Name, userReconfigurePrefix))
 }
 
 func reconfigureError(err error) error {
@@ -85,7 +88,7 @@ func reconfigureExecFailure(err error, exitCode int, stderr string) error {
 	case errors.Is(err, proto.ErrTimedOut), errors.Is(err, context.DeadlineExceeded):
 		cause = proto.ErrTimedOut
 		fallback = "Action timed out"
-	case exitCode >= 112 && exitCode <= 119:
+	case exitCode >= reconfigureRejectedExitCodeMin && exitCode <= reconfigureRejectedExitCodeMax:
 		cause = proto.ErrFailed
 		fallback = "Action rejected"
 	}

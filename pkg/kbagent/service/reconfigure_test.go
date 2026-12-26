@@ -252,19 +252,14 @@ var _ = Describe("reconfigure", func() {
 			Expect(rsp.Message).To(Equal("exit code: 1: failed"))
 		})
 
-		It("runs Reconfigure through the ordinary action path before interpreting the response", func() {
-			const script = "printf disconnected >&2; exit 1"
-			action.Exec.Args = []string{script, "--"}
-			req.Action = action.Name
-			svc, err := newActionService(logr.Discard(), []proto.Action{action})
-			Expect(err).NotTo(HaveOccurred())
-			_, err = svc.handleRequest(ctx, &req)
-			Expect(errors.Is(err, proto.ErrFailed)).To(BeTrue())
-			Expect(err.Error()).To(ContainSubstring("exit code: 1"))
-
-			rsp := run(script)
-			Expect(rsp.Error).To(Equal("unknown"))
-			Expect(rsp.Message).To(Equal("disconnected"))
+		It("returns the terminal diagnostic even if a file precondition changes before the query", func() {
+			action.NonBlocking = true
+			marker := filepath.Join(GinkgoT().TempDir(), "marker")
+			req.Parameters = map[string]string{configFilesRemoved: marker}
+			rsp := run(`touch "$KB_CONFIG_FILES_REMOVED" && echo rejected >&2; exit 112`)
+			Expect(marker).To(BeAnExistingFile())
+			Expect(rsp.Error).To(Equal("failed"))
+			Expect(rsp.Message).To(Equal("rejected"))
 		})
 
 		It("keeps the ordinary non-blocking timeout message", func() {

@@ -59,6 +59,7 @@ import (
 
 var cfg *rest.Config
 var k8sClient client.Client
+var cachedClient client.Client // the client used by the controllers
 var testEnv *envtest.Environment
 var ctx context.Context
 var cancel context.CancelFunc
@@ -146,6 +147,7 @@ var _ = BeforeSuite(func() {
 		},
 	})
 	Expect(err).ToNot(HaveOccurred())
+	cachedClient = k8sManager.GetClient()
 
 	viper.SetDefault("CERT_DIR", "/tmp/k8s-webhook-server/serving-certs")
 	viper.SetDefault(constant.KBToolsImage, "docker.io/apecloud/kubeblocks-tools:latest")

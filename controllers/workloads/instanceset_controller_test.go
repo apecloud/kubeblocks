@@ -1208,6 +1208,10 @@ var _ = Describe("InstanceSet Controller", func() {
 
 			By("check instance 1 offline")
 			Eventually(testapps.CheckObjExists(&testCtx, offlinePodKey, &corev1.Pod{}, false)).Should(Succeed())
+			// the status is updated after the pod is deleted, wait for it before changing the spec again
+			Eventually(testapps.CheckObj(&testCtx, itsKey, func(g Gomega, its *workloads.InstanceSet) {
+				g.Expect(its.Status.AssignedOrdinals[instancetemplate.DefaultTemplateName].Discrete).Should(HaveExactElements(int32(0), int32(2)))
+			})).Should(Succeed())
 
 			By("cleanup offline instances & stop the its")
 			Expect(testapps.GetAndChangeObj(&testCtx, itsKey, func(its *workloads.InstanceSet) {

@@ -32,13 +32,83 @@ import (
 )
 
 const (
+	reconfigureActionName = "reconfigure"
+	udfReconfigurePrefix  = "udf-" + reconfigureActionName
+
+	reconfigureRejectedExitCodeMin = 112
+	reconfigureRejectedExitCodeMax = 119
+
 	configFilesCreated = "KB_CONFIG_FILES_CREATED"
 	configFilesRemoved = "KB_CONFIG_FILES_REMOVED"
 	configFilesUpdated = "KB_CONFIG_FILES_UPDATED"
 )
 
+func init() {
+	registerActionErrorHandler(isReconfigureExec, handleReconfigureExecError)
+}
+
+func isReconfigureAction(name string) bool {
+	return name == reconfigureActionName || strings.HasPrefix(name, udfReconfigurePrefix)
+}
+
+func isReconfigureExec(action *proto.Action) bool {
+	return action.Exec != nil && isReconfigureAction(action.Name)
+}
+
+func handleReconfigureExecError(err error) error {
+	var failure *execError
+	var pathErr *os.PathError
+	switch {
+	case errors.As(err, &failure):
+		return handleReconfigureExecFailure(err, failure.exitCode, failure.stderr)
+	case errors.As(err, &pathErr), errors.Is(err, proto.ErrTimedOut),
+		errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		// Filesystem errors can contain private paths. A canceled retry
+		// interval has no current attempt's stderr.
+		return handleReconfigureExecFailure(err, 0, "")
+	default:
+		return err
+	}
+}
+
+type reconfigureExecError struct {
+	cause   error
+	message string
+}
+
+func (e *reconfigureExecError) Error() string { return e.message }
+func (e *reconfigureExecError) Unwrap() error { return e.cause }
+
+// Only a normal exit in the reserved range confirms rejection. In particular,
+// an ExitError after a signal has exit code -1, and a start error has no code.
+func handleReconfigureExecFailure(err error, exitCode int, stderr string) error {
+	cause := proto.ErrUnknown
+	fallback := "Action outcome is unknown"
+	switch {
+	case errors.Is(err, proto.ErrTimedOut), errors.Is(err, context.DeadlineExceeded):
+		cause = proto.ErrTimedOut
+		fallback = "Action timed out"
+	case exitCode >= reconfigureRejectedExitCodeMin && exitCode <= reconfigureRejectedExitCodeMax:
+		cause = proto.ErrFailed
+		fallback = "Action rejected"
+	}
+
+	// Only the action knows which arguments are safe to name in stderr.
+	// Even template actions can receive arbitrary runtime arguments.
+	message := strings.TrimSpace(stderr)
+	if message == "" {
+		message = fallback
+	}
+	const limit = 1024
+	message = strings.ToValidUTF8(message, "\uFFFD")
+	if len(message) > limit {
+		message = strings.ToValidUTF8(message[:limit-3], "") + "..."
+	}
+	return &reconfigureExecError{cause: cause, message: message}
+}
+
 func checkReconfigure(_ context.Context, req *proto.ActionRequest) error {
-	if req.Action != "reconfigure" && !strings.HasPrefix(req.Action, "udf-reconfigure") {
+	if !isReconfigureAction(req.Action) {
 		return nil
 	}
 

@@ -58,7 +58,6 @@ type Scheduler struct {
 }
 
 func (s *Scheduler) Schedule() error {
-	previousStatuses := s.BackupSchedule.Status.Schedules
 	s.BackupSchedule.Status.Schedules = nil
 	if err := s.validate(); err != nil {
 		return err
@@ -87,16 +86,10 @@ func (s *Scheduler) Schedule() error {
 		}
 		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeRequeue) {
 			scheduleStatuses[name] = dpv1alpha1.ScheduleStatus{Phase: dpv1alpha1.ScheduleRunning}
-			requeueErr = err
-			for j := i + 1; j < len(schedules); j++ {
-				remaining := schedules[j].GetScheduleName()
-				if status, ok := previousStatuses[remaining]; ok {
-					scheduleStatuses[remaining] = status
-				} else {
-					scheduleStatuses[remaining] = dpv1alpha1.ScheduleStatus{Phase: dpv1alpha1.ScheduleRunning}
-				}
+			if requeueErr == nil {
+				requeueErr = err
 			}
-			break
+			continue
 		}
 		scheduleStatuses[name] = dpv1alpha1.ScheduleStatus{
 			Phase:         dpv1alpha1.ScheduleFailed,

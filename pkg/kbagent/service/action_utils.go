@@ -693,9 +693,9 @@ func mergeEnvWith(parameters map[string]string) map[string]any {
 		result[k] = v
 	}
 	for _, e := range os.Environ() {
-		kv := strings.Split(e, "=")
-		if _, ok := result[kv[0]]; !ok {
-			result[kv[0]] = kv[1]
+		k, v, _ := strings.Cut(e, "=")
+		if _, ok := result[k]; !ok {
+			result[k] = v
 		}
 	}
 	return result

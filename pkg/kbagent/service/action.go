@@ -37,15 +37,15 @@ import (
 )
 
 type actionErrorHandler struct {
-	matches func(*proto.Action) bool
-	handle  func(error) error
+	match  func(*proto.Action) bool
+	handle func(error) error
 }
 
 // Registered during package initialization and read-only while serving requests.
 var actionErrorHandlers []actionErrorHandler
 
-func registerActionErrorHandler(matches func(*proto.Action) bool, handle func(error) error) {
-	actionErrorHandlers = append(actionErrorHandlers, actionErrorHandler{matches: matches, handle: handle})
+func registerActionErrorHandler(match func(*proto.Action) bool, handle func(error) error) {
+	actionErrorHandlers = append(actionErrorHandlers, actionErrorHandler{match: match, handle: handle})
 }
 
 func handleActionError(action *proto.Action, err error) error {
@@ -53,7 +53,7 @@ func handleActionError(action *proto.Action, err error) error {
 		return err
 	}
 	for _, handler := range actionErrorHandlers {
-		if handler.matches(action) {
+		if handler.match(action) {
 			return handler.handle(err)
 		}
 	}

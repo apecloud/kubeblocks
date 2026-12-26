@@ -246,6 +246,26 @@ var _ = Describe("Component Workload Operations Test", func() {
 	})
 
 	Context("start and stop operations", func() {
+		It("acknowledges a new generation while stopped without replacing the replica snapshot", func() {
+			const snapshot = `{"":2}`
+			running := testapps.NewInstanceSetFactory(testCtx.DefaultNamespace, "test-its", clusterName, compName).
+				SetReplicas(0).
+				AddAnnotations(stopReplicasSnapshotKey, snapshot).
+				AddAnnotations(constant.KubeBlocksGenerationKey, "3").
+				GetObject()
+			synthesizeComp.Generation = "4"
+			desired := running.DeepCopy()
+			Expect((&componentWorkloadTransformer{}).stopWorkload(synthesizeComp, running, desired)).To(Succeed())
+
+			updated, err := copyAndMergeITS(running, desired)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(updated).NotTo(BeNil())
+			Expect(updated.Annotations[constant.KubeBlocksGenerationKey]).To(Equal("4"))
+			Expect(updated.Annotations[stopReplicasSnapshotKey]).To(Equal(snapshot))
+			Expect(*updated.Spec.Replicas).To(BeZero())
+			Expect(running.Annotations[constant.KubeBlocksGenerationKey]).To(Equal("3"))
+		})
+
 		It("removes the stop snapshot when starting a zero-replica workload", func() {
 			const snapshot = `{"":0}`
 			runningITS := testapps.NewInstanceSetFactory(testCtx.DefaultNamespace,

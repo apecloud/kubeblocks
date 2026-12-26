@@ -784,11 +784,48 @@ type InstanceConfigStatus struct {
 	// +kubebuilder:validation:Required
 	Name string `json:"name"`
 
-	// Represents a checksum or hash of the config content.
+	// ConfigHash identifies the applied configuration. It is omitted while the applied
+	// configuration cannot be confirmed.
 	//
 	// +optional
 	ConfigHash *string `json:"configHash,omitempty"`
+
+	// Reconfigure reports a failure or an unknown outcome of the synchronous reconfigure action
+	// for the current target. It is cleared when the action succeeds or the target changes.
+	// Its absence alone does not indicate that the configuration has been applied.
+	//
+	// +optional
+	Reconfigure *ReconfigureStatus `json:"reconfigure,omitempty"`
 }
+
+// ReconfigureStatus describes a failure or an unknown outcome of a reconfigure action for one instance configuration.
+type ReconfigureStatus struct {
+	// ConfigHash identifies the target configuration for the reconfigure action.
+	ConfigHash string `json:"configHash"`
+
+	// Result distinguishes an explicit failure from an unknown outcome.
+	//
+	// +kubebuilder:validation:Enum=Failed;Unknown
+	Result ReconfigureResult `json:"result"`
+
+	// Reason is a machine-readable cause of the error.
+	//
+	// +optional
+	Reason string `json:"reason,omitempty"`
+
+	// Message describes the error.
+	//
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
+// ReconfigureResult distinguishes a confirmed reconfigure action failure from an unknown outcome.
+type ReconfigureResult string
+
+const (
+	ReconfigureFailed  ReconfigureResult = "Failed"
+	ReconfigureUnknown ReconfigureResult = "Unknown"
+)
 
 // InstanceTemplateStatus aggregates the status of replicas for each InstanceTemplate
 type InstanceTemplateStatus struct {

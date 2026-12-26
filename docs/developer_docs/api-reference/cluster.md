@@ -19679,7 +19679,24 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Represents a checksum or hash of the config content.</p>
+<p>ConfigHash identifies the applied configuration. It is omitted while the applied
+configuration cannot be confirmed.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>reconfigure</code><br/>
+<em>
+<a href="#workloads.kubeblocks.io/v1.ReconfigureStatus">
+ReconfigureStatus
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Reconfigure reports a failure or an unknown outcome of the synchronous reconfigure action
+for the current target. It is cleared when the action succeeds or the target changes.
+Its absence alone does not indicate that the configuration has been applied.</p>
 </td>
 </tr>
 </tbody>
@@ -21484,6 +21501,93 @@ Members with different priorities may update together.</p>
 <td><p>SerialUpdateStrategy updates one member at a time.</p>
 </td>
 </tr></tbody>
+</table>
+<h3 id="workloads.kubeblocks.io/v1.ReconfigureResult">ReconfigureResult
+(<code>string</code> alias)</h3>
+<p>
+(<em>Appears on:</em><a href="#workloads.kubeblocks.io/v1.ReconfigureStatus">ReconfigureStatus</a>)
+</p>
+<div>
+<p>ReconfigureResult distinguishes a confirmed reconfigure action failure from an unknown outcome.</p>
+</div>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;Failed&#34;</p></td>
+<td></td>
+</tr><tr><td><p>&#34;Unknown&#34;</p></td>
+<td></td>
+</tr></tbody>
+</table>
+<h3 id="workloads.kubeblocks.io/v1.ReconfigureStatus">ReconfigureStatus
+</h3>
+<p>
+(<em>Appears on:</em><a href="#workloads.kubeblocks.io/v1.InstanceConfigStatus">InstanceConfigStatus</a>)
+</p>
+<div>
+<p>ReconfigureStatus describes a failure or an unknown outcome of a reconfigure action for one instance configuration.</p>
+</div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>configHash</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>ConfigHash identifies the target configuration for the reconfigure action.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>result</code><br/>
+<em>
+<a href="#workloads.kubeblocks.io/v1.ReconfigureResult">
+ReconfigureResult
+</a>
+</em>
+</td>
+<td>
+<p>Result distinguishes an explicit failure from an unknown outcome.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>reason</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Reason is a machine-readable cause of the error.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>message</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Message describes the error.</p>
+</td>
+</tr>
+</tbody>
 </table>
 <hr/>
 <p><em>

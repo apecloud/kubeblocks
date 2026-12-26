@@ -21,7 +21,7 @@ package instance
 
 import (
 	"context"
-	"errors"
+
 	"reflect"
 	"testing"
 
@@ -36,26 +36,31 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/builder"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
+	"github.com/apecloud/kubeblocks/pkg/kbagent"
 )
 
 func TestInstanceConfigUpdateRouting(t *testing.T) {
 	for _, tc := range []struct {
 		name                                        string
 		changeSource, addMount, restart, injectedCM bool
+		selector                                    kbappsv1.TargetPodSelector
 		reloadErr                                   error
 	}{
 		{name: "source switch", changeSource: true},
 		{name: "added mount", addMount: true},
 		{name: "same mount reload"},
 		{name: "same mount reload before restart", restart: true},
-		{name: "failed reload retains hash", reloadErr: errors.New("reload failed")},
+		{name: "failed reload leaves hash absent", reloadErr: lifecycle.ErrActionFailed},
+		{name: "failed Any reload targets this instance", selector: kbappsv1.AnyReplica, reloadErr: lifecycle.ErrActionFailed},
 		{name: "injected old-only ConfigMap", injectedCM: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inst, pod, tree, spy := newInstanceConfigUpdateFixture(t)
 			inst.Spec.Configs[0].ConfigHash = ptr.To("desired-hash")
 			inst.Spec.Configs[0].Restart = ptr.To(tc.restart)
+			inst.Spec.Configs[0].Reconfigure.Exec.TargetPodSelector = tc.selector
 			spy.reloadErr = tc.reloadErr
 			if tc.changeSource {
 				inst.Spec.Template.Spec.Volumes[0].ConfigMap.Name = "desired-config"
@@ -72,9 +77,16 @@ func TestInstanceConfigUpdateRouting(t *testing.T) {
 			origSupportResize := intctrlutil.SupportResizeSubResource
 			intctrlutil.SupportResizeSubResource = func() (bool, error) { return false, nil }
 			t.Cleanup(func() { intctrlutil.SupportResizeSubResource = origSupportResize })
-			_, err := NewUpdateReconciler().Reconcile(tree)
-			if !errors.Is(err, tc.reloadErr) {
-				t.Fatalf("Reconcile() error = %v, want %v", err, tc.reloadErr)
+			if _, err := NewUpdateReconciler().Reconcile(tree); err != nil {
+				t.Fatal(err)
+			}
+			if !mountChanged {
+				if len(spy.configs) != 0 {
+					t.Fatal("action ran before invalidation")
+				}
+				if _, err := NewUpdateReconciler().Reconcile(tree); err != nil {
+					t.Fatal(err)
+				}
 			}
 			var wantCalls []string
 			if !mountChanged {
@@ -82,6 +94,9 @@ func TestInstanceConfigUpdateRouting(t *testing.T) {
 			}
 			if !reflect.DeepEqual(spy.configs, wantCalls) {
 				t.Fatalf("reloads = %v, want %v", spy.configs, wantCalls)
+			}
+			if tc.selector == kbappsv1.AnyReplica && (spy.opts == nil || spy.opts.TargetPodName != pod.Name) {
+				t.Fatalf("expected Exec on %s, got options %+v", pod.Name, spy.opts)
 			}
 			pods := tree.List(&corev1.Pod{})
 			if mountChanged || tc.restart {
@@ -102,13 +117,16 @@ func TestInstanceConfigUpdateRouting(t *testing.T) {
 				t.Fatalf("expected same Pod without switchover, Pods=%v, switchover=%d", pods, spy.switchoverCalls)
 			}
 			updated := pods[0].(*corev1.Pod)
-			wantHash := "desired-hash"
-			if tc.reloadErr != nil {
-				wantHash = "old-hash"
+			configs, err := workloadctrl.ConfigsFromPod(updated)
+			if err != nil {
+				t.Fatal(err)
 			}
-			configs, err := configsFromPod(updated)
-			if err != nil || len(configs) != 1 || ptr.Deref(configs[0].ConfigHash, "") != wantHash {
-				t.Fatalf("updated Pod configs = %#v, %v; want %q", configs, err, wantHash)
+			if tc.reloadErr != nil {
+				if len(configs) != 0 || len(inst.Status.Configs) != 1 || inst.Status.Configs[0].Reconfigure == nil {
+					t.Fatalf("failed reload hashes %v, status %v", configs, inst.Status.Configs)
+				}
+			} else if len(configs) != 1 || ptr.Deref(configs[0].ConfigHash, "") != "desired-hash" {
+				t.Fatalf("updated Pod configs = %#v", configs)
 			}
 			if tc.injectedCM && len(updated.Spec.Volumes) != 2 {
 				t.Fatal("metadata update removed injected ConfigMap volume")
@@ -176,7 +194,7 @@ func TestInstanceMixedConfigUpdateRouting(t *testing.T) {
 				Name: "aux", ConfigHash: ptr.To("old-aux"), Reconfigure: &kbappsv1.Action{}, Parameters: map[string]string{"id": "aux"},
 				Volume: &workloads.ConfigVolumeBinding{VolumeName: "aux", ConfigMapName: "aux-config"},
 			})
-			if err := configsToPod(inst.Spec.Configs, pod); err != nil {
+			if err := workloadctrl.ConfigsToPod(inst.Spec.Configs, pod); err != nil {
 				t.Fatal(err)
 			}
 			inst.Spec.Configs[0].ConfigHash = ptr.To("desired-main")
@@ -221,11 +239,13 @@ func TestInstanceMixedConfigUpdateRouting(t *testing.T) {
 type instanceConfigUpdateSpy struct {
 	lifecycle.Lifecycle
 	configs         []string
+	opts            *lifecycle.Options
 	switchoverCalls int
 	reloadErr       error
 }
 
-func (s *instanceConfigUpdateSpy) Reconfigure(_ context.Context, _ client.Reader, _ *lifecycle.Options, parameters map[string]string) error {
+func (s *instanceConfigUpdateSpy) Reconfigure(_ context.Context, _ client.Reader, opts *lifecycle.Options, parameters map[string]string) error {
+	s.opts = opts
 	s.configs = append(s.configs, parameters["id"])
 	return s.reloadErr
 }
@@ -239,10 +259,13 @@ func newInstanceConfigUpdateFixture(t *testing.T) (*workloads.Instance, *corev1.
 	t.Helper()
 	inst := builder.NewInstanceBuilder("default", "mysql-0").
 		SetPodTemplate(corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "mysql", Image: "mysql:8.4", VolumeMounts: []corev1.VolumeMount{{Name: "config", MountPath: "/etc/mysql"}}}},
-			Volumes:    []corev1.Volume{{Name: "config", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "old-config"}}}}},
+			Containers: []corev1.Container{
+				{Name: "mysql", Image: "mysql:8.4", VolumeMounts: []corev1.VolumeMount{{Name: "config", MountPath: "/etc/mysql"}}},
+				{Name: kbagent.ContainerName, Image: "agent:v1", Ports: []corev1.ContainerPort{{Name: kbagent.DefaultHTTPPortName, ContainerPort: 3501}}},
+			},
+			Volumes: []corev1.Volume{{Name: "config", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "old-config"}}}}},
 		}}).
-		SetConfigs([]workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("old-hash"), Reconfigure: &kbappsv1.Action{}, Parameters: map[string]string{"id": "main"}, Volume: &workloads.ConfigVolumeBinding{VolumeName: "config", ConfigMapName: "old-config"}}}).
+		SetConfigs([]workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("old-hash"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reload"}}}, Parameters: map[string]string{"id": "main"}, Volume: &workloads.ConfigVolumeBinding{VolumeName: "config", ConfigMapName: "old-config"}}}).
 		SetPodUpdatePolicy(kbappsv1.PreferInPlacePodUpdatePolicyType).
 		SetPodUpgradePolicy(kbappsv1.PreferInPlacePodUpdatePolicyType).
 		GetObject()

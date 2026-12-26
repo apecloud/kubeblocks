@@ -45,6 +45,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	"github.com/apecloud/kubeblocks/pkg/kbagent"
 	viper "github.com/apecloud/kubeblocks/pkg/viperx"
@@ -72,19 +73,6 @@ var _ = Describe("update reconciler test", func() {
 		Entry("keeps exact percentage results", 4, intstr.FromString("50%"), intstr.FromString("50%"), 2, 2),
 		Entry("keeps absolute values", 3, intstr.FromInt32(2), intstr.FromInt32(1), 2, 1),
 	)
-
-	Context("reconfigure options", func() {
-		It("passes workload reconfigure args as lifecycle arguments", func() {
-			args := [][]string{{"maxmemory", "1gb"}, {"timeout", "30"}}
-			opts := reconfigureOptions(workloads.ConfigTemplate{ReconfigureArgs: args})
-			Expect(opts).ShouldNot(BeNil())
-			Expect(opts.Arguments).Should(Equal(args))
-		})
-
-		It("uses nil options when reconfigure args are empty", func() {
-			Expect(reconfigureOptions(workloads.ConfigTemplate{})).Should(BeNil())
-		})
-	})
 
 	BeforeEach(func() {
 		replicas = 3
@@ -900,6 +888,12 @@ func TestDirectConfigOverridesUpdateRouting(t *testing.T) {
 			its.Generation++
 			runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
 			runDirectReconciler(t, NewUpdateReconciler(), tree)
+			if len(tc.wantCalls) > 0 {
+				if len(spy.configs) != 0 {
+					t.Fatal("action ran before hash invalidation was committed")
+				}
+				runDirectReconciler(t, NewUpdateReconciler(), tree)
+			}
 			if !reflect.DeepEqual(spy.configs, tc.wantCalls) {
 				t.Fatalf("reload calls %v, want %v", spy.configs, tc.wantCalls)
 			}
@@ -928,7 +922,7 @@ func TestDirectConfigOverridesUpdateRouting(t *testing.T) {
 					t.Fatal("member not recreated")
 				}
 				recreated := obj.(*corev1.Pod)
-				pending, err := configsToUpdate(desired[member].Configs, recreated)
+				pending, err := workloadctrl.ConfigsToUpdate(desired[member].Configs, recreated)
 				if err != nil || len(pending) != 0 {
 					t.Fatal("recreated member did not start with effective hashes")
 				}
@@ -937,6 +931,29 @@ func TestDirectConfigOverridesUpdateRouting(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDirectMixedActionsPreserveOrderBeforeReplacement(t *testing.T) {
+	its, tree, pods, member := newDirectConfigFixture(t, "named")
+	spy := installDirectConfigSpy(t)
+	mutateDirectTemplate(t, its, tree, func(tpl *workloads.InstanceTemplate) {
+		tpl.Configs[0].Restart = ptr.To(true)
+		tpl.Configs[0].ConfigHash = ptr.To("main-new")
+		tpl.Configs[1].ConfigHash = ptr.To("aux-new")
+	})
+	its.Generation++
+	runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
+	runDirectReconciler(t, NewUpdateReconciler(), tree)
+	if len(spy.configs) != 0 {
+		t.Fatalf("actions ran before hash invalidation: %v", spy.configs)
+	}
+	runDirectReconciler(t, NewUpdateReconciler(), tree)
+	if !reflect.DeepEqual(spy.configs, []string{"main", "aux"}) {
+		t.Fatalf("expected spec order before replacement, got %v", spy.configs)
+	}
+	if obj, err := tree.Get(pods[member]); err != nil || obj != nil {
+		t.Fatalf("expected member deletion after both actions, got %v, %v", obj, err)
 	}
 }
 
@@ -982,20 +999,62 @@ func TestDirectConfigOverrideMemberPlan(t *testing.T) {
 	its.Spec.Configs[0].ConfigHash = ptr.To("global-new")
 	runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
 	runDirectReconciler(t, NewUpdateReconciler(), tree)
+	runDirectReconciler(t, NewUpdateReconciler(), tree)
 	if !reflect.DeepEqual(spy.configs, []string{"global-main"}) {
 		t.Fatalf("member plan used global hashes for overridden member: %v", spy.configs)
 	}
 }
 
+func TestDirectAnyReloadTargetsReportedMember(t *testing.T) {
+	its, tree, _, member := newDirectConfigFixture(t, "named")
+	spy := installDirectConfigSpy(t)
+	spy.reloadErr = lifecycle.ErrActionFailed
+	mutateDirectTemplate(t, its, tree, func(tpl *workloads.InstanceTemplate) {
+		cfg := &tpl.Configs[0]
+		cfg.ConfigHash = ptr.To("new")
+		cfg.ReconfigureActionName = "reconfigure-cmpd-main"
+		// The action's Any selector takes precedence over the legacy Exec selector.
+		cfg.Reconfigure = &kbappsv1.Action{
+			TargetPodSelector: kbappsv1.AnyReplica,
+			Exec: &kbappsv1.ExecAction{
+				Command: []string{"reload"}, TargetPodSelector: kbappsv1.OrdinalSelector, MatchingKey: "9",
+			},
+		}
+	})
+	its.Generation++
+	runDirectReconciler(t, NewRevisionUpdateReconciler(), tree)
+	runDirectReconciler(t, NewUpdateReconciler(), tree)
+	runDirectReconciler(t, NewUpdateReconciler(), tree)
+	status := its.FindInstanceStatus(member)
+	if status == nil || spy.opts == nil || spy.opts.TargetPodName != status.PodName {
+		t.Fatalf("expected Exec on %s, got options %+v and status %+v", member, spy.opts, status)
+	}
+	if !slices.ContainsFunc(status.Configs, func(cfg workloads.InstanceConfigStatus) bool {
+		return cfg.Name == "main" && cfg.ConfigHash == nil && cfg.Reconfigure != nil &&
+			cfg.Reconfigure.ConfigHash == "new" && cfg.Reconfigure.Result == workloads.ReconfigureFailed
+	}) {
+		t.Fatalf("missing failure on %s: %+v", member, status.Configs)
+	}
+}
+
 type directConfigSpy struct {
 	lifecycleCallSpy
-	configs []string
+	configs   []string
+	opts      *lifecycle.Options
+	reloadErr error
+}
+
+func (s *directConfigSpy) UserDefined(_ context.Context, _ client.Reader, opts *lifecycle.Options,
+	_ string, _ *kbappsv1.Action, _ map[string]string) error {
+	s.opts = opts
+	return s.reloadErr
 }
 
 func (s *directConfigSpy) Reconfigure(_ context.Context, _ client.Reader, _ *lifecycle.Options, params map[string]string) error {
 	s.configs = append(s.configs, params["id"])
 	return nil
 }
+
 func installDirectConfigSpy(t *testing.T) *directConfigSpy {
 	t.Helper()
 	spy := &directConfigSpy{}
@@ -1009,6 +1068,7 @@ func installDirectConfigSpy(t *testing.T) *directConfigSpy {
 
 func TestDirectLegacyConfigReloadOnUnrelatedMountChange(t *testing.T) {
 	its := legacyInstanceStatusSet(1)
+	addConfigAgent(its)
 	its.Spec.Instances = nil
 	its.Spec.FlatInstanceOrdinal = false
 	its.Spec.PodUpdatePolicy = kbappsv1.PreferInPlacePodUpdatePolicyType
@@ -1048,6 +1108,7 @@ func TestDirectLegacyConfigReloadOnUnrelatedMountChange(t *testing.T) {
 	its.Spec.Configs[0].Restart = ptr.To(true)
 	its.Generation++
 	run(NewValidationReconciler(), NewStatusReconciler(), NewRevisionUpdateReconciler(), NewUpdateReconciler())
+	run(NewUpdateReconciler())
 	obj, err := tree.Get(pod)
 	if err != nil {
 		t.Fatal(err)
@@ -1075,6 +1136,10 @@ func TestDirectConfigRollbackPreservesExplicitSameMountReload(t *testing.T) {
 					runDirectReconciler(t, r, tree)
 				}
 			}
+			if len(spy.configs) != 0 {
+				t.Fatal("action ran before invalidating the mounted configuration")
+			}
+			runDirectReconciler(t, NewUpdateReconciler(), tree)
 			if !reflect.DeepEqual(spy.configs, []string{"aux"}) {
 				t.Fatalf("calls=%v want aux only", spy.configs)
 			}
@@ -1157,6 +1222,7 @@ func TestDirectConfigRollbackPreservesInheritedSameMountReload(t *testing.T) {
 					runDirectReconciler(t, r, tree)
 				}
 			}
+			runDirectReconciler(t, NewUpdateReconciler(), tree)
 			obj, err = tree.Get(pod)
 			if err != nil {
 				t.Fatal(err)
@@ -1173,7 +1239,7 @@ func TestDirectConfigRollbackPreservesInheritedSameMountReload(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			pending, err := configsToUpdate(desired[member].Configs, obj.(*corev1.Pod))
+			pending, err := workloadctrl.ConfigsToUpdate(desired[member].Configs, obj.(*corev1.Pod))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -12112,11 +12112,40 @@ spec:
                 items:
                   properties:
                     configHash:
-                      description: Represents a checksum or hash of the config content.
+                      description: |-
+                        ConfigHash identifies the applied configuration. It is omitted while the applied
+                        configuration cannot be confirmed.
                       type: string
                     name:
                       description: The name of the config.
                       type: string
+                    reconfigure:
+                      description: |-
+                        Reconfigure reports a failure or an unknown outcome of the synchronous reconfigure action
+                        for the current target. It is cleared when the action succeeds or the target changes.
+                        Its absence alone does not indicate that the configuration has been applied.
+                      properties:
+                        configHash:
+                          description: ConfigHash identifies the target configuration
+                            for the reconfigure action.
+                          type: string
+                        message:
+                          description: Message describes the error.
+                          type: string
+                        reason:
+                          description: Reason is a machine-readable cause of the error.
+                          type: string
+                        result:
+                          description: Result distinguishes an explicit failure from
+                            an unknown outcome.
+                          enum:
+                          - Failed
+                          - Unknown
+                          type: string
+                      required:
+                      - configHash
+                      - result
+                      type: object
                   required:
                   - name
                   type: object

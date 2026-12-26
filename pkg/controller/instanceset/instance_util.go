@@ -33,7 +33,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -43,6 +42,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/builder"
 	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
@@ -415,7 +415,7 @@ func buildInstancePodByTemplate(name string, template *instancetemplate.Instance
 	})
 
 	// 4. build configs annotation
-	if err = configsToPod(template.Configs, pod); err != nil {
+	if err = workloadctrl.ConfigsToPod(template.Configs, pod); err != nil {
 		return nil, err
 	}
 
@@ -595,84 +595,4 @@ func getInstanceTemplateMap(annotations map[string]string) (map[string]string, e
 		return nil, err
 	}
 	return templateMap, nil
-}
-
-func configsToPod(configs []workloads.ConfigTemplate, pod *corev1.Pod) error {
-	if len(configs) == 0 {
-		return nil
-	}
-	m := make(map[string]string)
-	for _, config := range configs {
-		m[config.Name] = ptr.Deref(config.ConfigHash, "")
-	}
-	res, err := json.Marshal(m)
-	if err != nil {
-		return err
-	}
-	if pod.Annotations == nil {
-		pod.Annotations = make(map[string]string)
-	}
-	pod.Annotations[constant.CMInsConfigurationHashLabelKey] = string(res)
-	return nil
-}
-
-func configsFromPod(pod *corev1.Pod) ([]workloads.ConfigTemplate, error) {
-	str := pod.Annotations[constant.CMInsConfigurationHashLabelKey]
-	if str == "" {
-		return nil, nil
-	}
-
-	m := make(map[string]string)
-	if err := json.Unmarshal([]byte(str), &m); err != nil {
-		return nil, err
-	}
-	if len(m) == 0 {
-		return nil, nil
-	}
-
-	var configs []workloads.ConfigTemplate
-	for k := range m {
-		configs = append(configs, workloads.ConfigTemplate{
-			Name:       k,
-			ConfigHash: ptr.To(m[k]),
-		})
-	}
-	slices.SortFunc(configs, func(a, b workloads.ConfigTemplate) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-	return configs, nil
-}
-
-func configsToUpdate(desired []workloads.ConfigTemplate, pod *corev1.Pod) ([]workloads.ConfigTemplate, error) {
-	configs, err := configsFromPod(pod)
-	if err != nil {
-		return nil, err
-	}
-	toUpdate := make([]workloads.ConfigTemplate, 0)
-	for i, config := range desired {
-		idx := slices.IndexFunc(configs, func(cfg workloads.ConfigTemplate) bool {
-			return cfg.Name == config.Name
-		})
-		if idx < 0 || ptr.Deref(config.ConfigHash, "") != ptr.Deref(configs[idx].ConfigHash, "") {
-			toUpdate = append(toUpdate, desired[i])
-		}
-	}
-	return toUpdate, nil
-}
-
-func hasConfigRestart(desired []workloads.ConfigTemplate, pod *corev1.Pod) (bool, []string, error) {
-	toUpdate, err := configsToUpdate(desired, pod)
-	if err != nil {
-		return false, nil, err
-	}
-	toRestart := make([]string, 0)
-	for _, config := range toUpdate {
-		if ptr.Deref(config.Restart, false) {
-			toRestart = append(toRestart, config.Name) // Config requires restart and is not up-to-date
-		}
-	}
-	if len(toRestart) > 0 {
-		return true, toRestart, nil
-	}
-	return false, nil, nil
 }

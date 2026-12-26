@@ -28,7 +28,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/utils/ptr"
 
 	kbappsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
@@ -36,6 +35,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
@@ -146,12 +146,16 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 			updatePolicy = recreatePolicy
 		}
 
-		allUpdated, err := r.reconfigure(tree, inst, pod, desiredPod)
+		mounted := instancetemplate.ConfigsForMountedVolumes(inst.Spec.Configs, pod, desiredPod)
+		pending, err := workloadctrl.ConfigsToUpdate(mounted, pod)
 		if err != nil {
 			return kubebuilderx.Continue, err
 		}
-		if !allUpdated && updatePolicy == noOpsPolicy {
-			continue
+		if len(pending) > 0 {
+			res, err := r.reconfigure(tree, inst, pod, pending, updatePolicy == recreatePolicy)
+			if err != nil || res != kubebuilderx.Continue {
+				return res, err
+			}
 		}
 
 		switch updatePolicy {
@@ -197,6 +201,20 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 	return kubebuilderx.Continue, nil
 }
 
+func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, inst *workloads.Instance, pod *corev1.Pod,
+	pending []workloads.ConfigTemplate, recreate bool) (kubebuilderx.Result, error) {
+	newAction := func(action *kbappsv1.Action) (lifecycle.Lifecycle, error) {
+		instCopy := inst.DeepCopy()
+		if instCopy.Spec.LifecycleActions == nil {
+			instCopy.Spec.LifecycleActions = &workloads.LifecycleActions{}
+		}
+		instCopy.Spec.LifecycleActions.Reconfigure = action
+
+		return newLifecycleAction(instCopy, []*corev1.Pod{pod}, pod)
+	}
+	return workloadctrl.ReconcileConfigs(tree, pod, pending, recreate, &inst.Status.Configs, newAction)
+}
+
 func (r *updateReconciler) switchover(tree *kubebuilderx.ObjectTree, inst *workloads.Instance, pod *corev1.Pod) error {
 	if inst.Spec.LifecycleActions == nil || inst.Spec.LifecycleActions.Switchover == nil {
 		return nil
@@ -215,63 +233,6 @@ func (r *updateReconciler) switchover(tree *kubebuilderx.ObjectTree, inst *workl
 		tree.Logger.Info("failed to call switchover action, ignore it", "pod", pod.Name, "error", err)
 	}
 	return nil
-}
-
-func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, inst *workloads.Instance, pod, desiredPod *corev1.Pod) (bool, error) {
-	configs := instancetemplate.ConfigsForMountedVolumes(inst.Spec.Configs, pod, desiredPod)
-	toUpdate, err := configsToUpdate(configs, pod)
-	if err != nil {
-		return false, err
-	}
-	for _, config := range toUpdate {
-		if err = r.reconfigureInst(tree, inst, pod, config); err != nil {
-			return false, err
-		}
-	}
-	return len(toUpdate) == 0, nil
-}
-
-func (r *updateReconciler) reconfigureInst(tree *kubebuilderx.ObjectTree, inst *workloads.Instance, pod *corev1.Pod, config workloads.ConfigTemplate) error {
-	if config.Reconfigure == nil {
-		return nil
-	}
-
-	instCopy := inst.DeepCopy()
-	if instCopy.Spec.LifecycleActions == nil {
-		instCopy.Spec.LifecycleActions = &workloads.LifecycleActions{}
-	}
-	instCopy.Spec.LifecycleActions.Reconfigure = config.Reconfigure
-
-	lfa, err := newLifecycleAction(instCopy, []*corev1.Pod{pod}, pod)
-	if err != nil {
-		return err
-	}
-
-	opts := reconfigureOptions(config)
-	if len(config.ReconfigureActionName) == 0 {
-		err = lfa.Reconfigure(tree.Context, nil, opts, config.Parameters)
-	} else {
-		err = lfa.UserDefined(tree.Context, nil, opts, config.ReconfigureActionName, config.Reconfigure, config.Parameters)
-	}
-	if err != nil {
-		if errors.Is(err, lifecycle.ErrActionNotDefined) {
-			return nil
-		}
-		if errors.Is(err, lifecycle.ErrPreconditionFailed) {
-			return intctrlutil.NewDelayedRequeueError(time.Second,
-				fmt.Sprintf("replicas not up-to-date when reconfiguring: %s", err.Error()))
-		}
-		return err
-	}
-	tree.Logger.Info("successfully reconfigure the pod", "pod", pod.Name, "configHash", ptr.Deref(config.ConfigHash, ""))
-	return nil
-}
-
-func reconfigureOptions(config workloads.ConfigTemplate) *lifecycle.Options {
-	if len(config.ReconfigureArgs) == 0 {
-		return nil
-	}
-	return &lifecycle.Options{Arguments: config.ReconfigureArgs}
 }
 
 func buildBlockedCondition(inst *workloads.Instance, message string) *metav1.Condition {

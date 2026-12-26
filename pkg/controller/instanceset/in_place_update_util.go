@@ -34,6 +34,7 @@ import (
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	"github.com/apecloud/kubeblocks/pkg/kbagent"
 	viper "github.com/apecloud/kubeblocks/pkg/viperx"
@@ -430,7 +431,7 @@ func getPodUpdatePolicy(its *workloads.InstanceSet, pod *corev1.Pod, template *i
 		return noOpsPolicy, "", "", err
 	}
 	specUpdatePolicy := getPodUpdatePolicyInSpec(its, pod, newPod)
-	configRestart, configs, err := hasConfigRestart(instancetemplate.ConfigsForMountedVolumes(template.Configs, pod, newPod), pod)
+	configRestart, configs, err := workloadctrl.ConfigsRequireRestart(instancetemplate.ConfigsForMountedVolumes(template.Configs, pod, newPod), pod)
 	if err != nil {
 		return noOpsPolicy, "", "", err
 	}

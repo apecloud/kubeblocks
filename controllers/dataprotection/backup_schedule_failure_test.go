@@ -180,12 +180,15 @@ func paramsJSON(g *WithT, params []opsv1alpha1.ParameterPair) string {
 	return string(raw)
 }
 
-func scheduleOpsRequest(scheduleName, opsName string, phase opsv1alpha1.OpsPhase, params []opsv1alpha1.ParameterPair) *opsv1alpha1.OpsRequest {
+func scheduleOpsRequest(scheduleName, opsName, method string, phase opsv1alpha1.OpsPhase, params []opsv1alpha1.ParameterPair) *opsv1alpha1.OpsRequest {
 	return &opsv1alpha1.OpsRequest{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:              opsName,
-			Namespace:         "default",
-			Labels:            map[string]string{dptypes.BackupScheduleLabelKey: scheduleName},
+			Name:      opsName,
+			Namespace: "default",
+			Labels: map[string]string{
+				dptypes.BackupScheduleLabelKey: scheduleName,
+				dptypes.BackupMethodLabelKey:   method,
+			},
 			CreationTimestamp: metav1.Now(),
 		},
 		Spec: opsv1alpha1.OpsRequestSpec{
@@ -201,18 +204,17 @@ func scheduleOpsRequest(scheduleName, opsName string, phase opsv1alpha1.OpsPhase
 func TestBackupScheduleFailureIsolation(t *testing.T) {
 	actionSet, policy, cluster, schedule := scheduleFailureTestObjects(continuousMethodA, continuousMethodB)
 	g := NewWithT(t)
-	paramsA := []opsv1alpha1.ParameterPair{{Key: "param-a", Value: pointer.String("value-a")}}
-	paramsB := []opsv1alpha1.ParameterPair{{Key: "param-b", Value: pointer.String("value-b")}}
+	params := []opsv1alpha1.ParameterPair{{Key: "param", Value: pointer.String("value")}}
 	schedule.Annotations = reconfigureAnnotations(g,
 		map[string][]opsv1alpha1.ParameterPair{
-			continuousMethodA: paramsA,
-			continuousMethodB: paramsB,
+			continuousMethodA: params,
+			continuousMethodB: params,
 		},
 		map[string]string{
-			continuousMethodA: paramsJSON(g, paramsA),
-			continuousMethodB: paramsJSON(g, paramsB),
+			continuousMethodA: paramsJSON(g, params),
+			continuousMethodB: paramsJSON(g, params),
 		})
-	failedOps := scheduleOpsRequest(schedule.Name, "schedule-enable-1", opsv1alpha1.OpsFailedPhase, paramsA)
+	failedOps := scheduleOpsRequest(schedule.Name, "schedule-enable-1", continuousMethodA, opsv1alpha1.OpsFailedPhase, params)
 	backupA := continuousBackupForSchedule(schedule, continuousMethodA)
 	backupB := continuousBackupForSchedule(schedule, continuousMethodB)
 
@@ -263,7 +265,7 @@ func TestBackupScheduleRequeuePersistsPerScheduleStatus(t *testing.T) {
 			continuousMethodB: {Phase: dpv1alpha1.ScheduleRunning},
 		},
 	}
-	runningOps := scheduleOpsRequest(schedule.Name, "schedule-enable-2", opsv1alpha1.OpsRunningPhase, paramsB)
+	runningOps := scheduleOpsRequest(schedule.Name, "schedule-enable-2", continuousMethodB, opsv1alpha1.OpsRunningPhase, paramsB)
 	backupA := continuousBackupForSchedule(schedule, continuousMethodA)
 	backupB := continuousBackupForSchedule(schedule, continuousMethodB)
 
@@ -281,6 +283,39 @@ func TestBackupScheduleRequeuePersistsPerScheduleStatus(t *testing.T) {
 	reqCtx := intctrlutil.RequestCtx{Ctx: env.ctx}
 	g.Expect(validateContinuousBackup(backupA, reqCtx, env.cli)).To(Succeed())
 	g.Expect(validateContinuousBackup(backupB, reqCtx, env.cli)).To(Succeed())
+}
+
+func TestBackupScheduleRequeuePreservesOtherScheduleFailures(t *testing.T) {
+	actionSet, policy, cluster, schedule := scheduleFailureTestObjects(continuousMethodA, continuousMethodB)
+	g := NewWithT(t)
+	paramsA := []opsv1alpha1.ParameterPair{{Key: "param-a", Value: pointer.String("value-a")}}
+	schedule.Annotations = reconfigureAnnotations(g,
+		map[string][]opsv1alpha1.ParameterPair{continuousMethodA: paramsA},
+		map[string]string{continuousMethodA: paramsJSON(g, paramsA)})
+	schedule.Status = dpv1alpha1.BackupScheduleStatus{
+		Phase: dpv1alpha1.BackupSchedulePhaseFailed,
+		Schedules: map[string]dpv1alpha1.ScheduleStatus{
+			continuousMethodA: {Phase: dpv1alpha1.ScheduleRunning},
+			continuousMethodB: {Phase: dpv1alpha1.ScheduleFailed, FailureReason: "previous failure"},
+		},
+	}
+	runningOps := scheduleOpsRequest(schedule.Name, "schedule-enable-1", continuousMethodA, opsv1alpha1.OpsRunningPhase, paramsA)
+	backupA := continuousBackupForSchedule(schedule, continuousMethodA)
+	backupB := continuousBackupForSchedule(schedule, continuousMethodB)
+
+	env := newScheduleFailureTestEnv(t, actionSet, policy, cluster, schedule, runningOps, backupA, backupB)
+	_, err := env.reconciler.Reconcile(env.ctx, env.req)
+	g.Expect(err).ShouldNot(HaveOccurred())
+
+	storedSchedule := &dpv1alpha1.BackupSchedule{}
+	g.Expect(env.cli.Get(env.ctx, client.ObjectKeyFromObject(schedule), storedSchedule)).To(Succeed())
+	g.Expect(storedSchedule.Status.Schedules[continuousMethodA].Phase).To(Equal(dpv1alpha1.ScheduleRunning))
+	g.Expect(storedSchedule.Status.Schedules[continuousMethodB].Phase).To(Equal(dpv1alpha1.ScheduleFailed))
+	g.Expect(storedSchedule.Status.Schedules[continuousMethodB].FailureReason).To(Equal("previous failure"))
+
+	reqCtx := intctrlutil.RequestCtx{Ctx: env.ctx}
+	g.Expect(validateContinuousBackup(backupA, reqCtx, env.cli)).To(Succeed())
+	g.Expect(validateContinuousBackup(backupB, reqCtx, env.cli)).To(MatchError(ContainSubstring("previous failure")))
 }
 
 func TestBackupScheduleValidationFailureIsolated(t *testing.T) {

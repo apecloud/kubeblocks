@@ -42,6 +42,23 @@ func IgnoreNotDefined(err error) error {
 	return err
 }
 
+type actionError struct {
+	error
+	message string
+}
+
+func (e *actionError) Unwrap() error { return e.error }
+
+// ActionMessage returns the agent's message for a single action error.
+// The action defines its contents. Callers must decide whether to display it.
+func ActionMessage(err error) string {
+	var result *actionError
+	if errors.As(err, &result) {
+		return result.message
+	}
+	return ""
+}
+
 // IsActionFailure reports whether err contains at least one real action
 // failure. Waiting states are not failures. Aggregate errors are inspected
 // child by child so a waiting result from one Pod cannot hide a failure from

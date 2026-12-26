@@ -34,8 +34,6 @@ import (
 const (
 	reconfigureActionName = "reconfigure"
 	udfReconfigurePrefix  = "udf-" + reconfigureActionName
-	cmpdReconfigurePrefix = udfReconfigurePrefix + "-cmpd-"
-	userReconfigurePrefix = udfReconfigurePrefix + "-user-"
 
 	reconfigureRejectedExitCodeMin = 112
 	reconfigureRejectedExitCodeMax = 119
@@ -49,10 +47,12 @@ func init() {
 	registerActionErrorHandler(isReconfigureExec, handleReconfigureExecError)
 }
 
+func isReconfigureAction(name string) bool {
+	return name == reconfigureActionName || strings.HasPrefix(name, udfReconfigurePrefix)
+}
+
 func isReconfigureExec(action *proto.Action) bool {
-	return action.Exec != nil && (action.Name == reconfigureActionName ||
-		strings.HasPrefix(action.Name, cmpdReconfigurePrefix) ||
-		strings.HasPrefix(action.Name, userReconfigurePrefix))
+	return action.Exec != nil && isReconfigureAction(action.Name)
 }
 
 func handleReconfigureExecError(err error) error {
@@ -108,7 +108,7 @@ func handleReconfigureExecFailure(err error, exitCode int, stderr string) error 
 }
 
 func checkReconfigure(_ context.Context, req *proto.ActionRequest) error {
-	if req.Action != reconfigureActionName && !strings.HasPrefix(req.Action, udfReconfigurePrefix) {
+	if !isReconfigureAction(req.Action) {
 		return nil
 	}
 

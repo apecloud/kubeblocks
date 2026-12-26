@@ -245,8 +245,22 @@ var _ = Describe("reconfigure", func() {
 			Expect(rsp.Message).To(Equal(strings.Repeat(symbol, 255) + "..."))
 		})
 
-		It("keeps the ordinary action contract for lookalike names", func() {
-			action.Name = "udf-reconfigure-backup"
+		DescribeTable("uses the same UDF prefix for file checks and Exec results", func(name string) {
+			action.Name = name
+			req.Parameters = map[string]string{configFilesCreated: filepath.Join(GinkgoT().TempDir(), "missing")}
+			Expect(run("exit 1").Error).To(Equal("preconditionFailed"))
+
+			req.Parameters = nil
+			Expect(run("exit 1").Error).To(Equal("unknown"))
+		},
+			Entry("bare prefix", "udf-reconfigure"),
+			Entry("legacy template", "udf-reconfigure-server.conf"),
+			Entry("custom action", "udf-reconfigure-backup"),
+		)
+
+		It("requires an exact match for the non-UDF action", func() {
+			action.Name = "reconfigure-backup"
+			req.Parameters = map[string]string{configFilesCreated: filepath.Join(GinkgoT().TempDir(), "missing")}
 			rsp := run("exit 1")
 			Expect(rsp.Error).To(Equal("failed"))
 			Expect(rsp.Message).To(Equal("exit code: 1: failed"))

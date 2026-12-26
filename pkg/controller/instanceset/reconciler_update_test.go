@@ -45,7 +45,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
-	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	"github.com/apecloud/kubeblocks/pkg/kbagent"
 	viper "github.com/apecloud/kubeblocks/pkg/viperx"
@@ -922,7 +922,7 @@ func TestDirectConfigOverridesUpdateRouting(t *testing.T) {
 					t.Fatal("member not recreated")
 				}
 				recreated := obj.(*corev1.Pod)
-				pending, err := instanceconfig.ToUpdate(desired[member].Configs, recreated)
+				pending, err := workloadctrl.ConfigsToUpdate(desired[member].Configs, recreated)
 				if err != nil || len(pending) != 0 {
 					t.Fatal("recreated member did not start with effective hashes")
 				}
@@ -1239,7 +1239,7 @@ func TestDirectConfigRollbackPreservesInheritedSameMountReload(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			pending, err := instanceconfig.ToUpdate(desired[member].Configs, obj.(*corev1.Pod))
+			pending, err := workloadctrl.ConfigsToUpdate(desired[member].Configs, obj.(*corev1.Pod))
 			if err != nil {
 				t.Fatal(err)
 			}

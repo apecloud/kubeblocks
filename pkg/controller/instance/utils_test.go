@@ -35,7 +35,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/builder"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
-	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	viper "github.com/apecloud/kubeblocks/pkg/viperx"
 )
@@ -234,16 +234,16 @@ func TestConfigsToUpdateTreatsNilAndEmptyConfigHashAsEqual(t *testing.T) {
 		}}).
 		GetObject()
 	pod := builder.NewPodBuilder("default", "valkey-0").GetObject()
-	if err := instanceconfig.ToPod([]workloads.ConfigTemplate{{
+	if err := workloadctrl.ConfigsToPod([]workloads.ConfigTemplate{{
 		Name:       "valkey-replication-config",
 		ConfigHash: ptr.To(""),
 	}}, pod); err != nil {
-		t.Fatalf("instanceconfig.ToPod() error = %v", err)
+		t.Fatalf("workloadctrl.ConfigsToPod() error = %v", err)
 	}
 
-	toUpdate, err := instanceconfig.ToUpdate(inst.Spec.Configs, pod)
+	toUpdate, err := workloadctrl.ConfigsToUpdate(inst.Spec.Configs, pod)
 	if err != nil {
-		t.Fatalf("instanceconfig.ToUpdate() error = %v", err)
+		t.Fatalf("workloadctrl.ConfigsToUpdate() error = %v", err)
 	}
 	if len(toUpdate) != 0 {
 		t.Fatalf("expected no config drift, got %#v", toUpdate)
@@ -256,11 +256,11 @@ func TestSafeMetadataOnlyInPlaceUpdate(t *testing.T) {
 		AddLabels("app", "valkey").
 		SetContainers([]corev1.Container{{Name: "valkey", Image: "valkey:9"}}).
 		GetObject()
-	if err := instanceconfig.ToPod([]workloads.ConfigTemplate{{
+	if err := workloadctrl.ConfigsToPod([]workloads.ConfigTemplate{{
 		Name:       "valkey-replication-config",
 		ConfigHash: ptr.To("old-hash"),
 	}}, basePod); err != nil {
-		t.Fatalf("instanceconfig.ToPod() error = %v", err)
+		t.Fatalf("workloadctrl.ConfigsToPod() error = %v", err)
 	}
 
 	positiveCases := []struct {
@@ -269,11 +269,11 @@ func TestSafeMetadataOnlyInPlaceUpdate(t *testing.T) {
 	}{{
 		name: "config-hash annotation patch",
 		mutate: func(pod *corev1.Pod) {
-			if err := instanceconfig.ToPod([]workloads.ConfigTemplate{{
+			if err := workloadctrl.ConfigsToPod([]workloads.ConfigTemplate{{
 				Name:       "valkey-replication-config",
 				ConfigHash: ptr.To("new-hash"),
 			}}, pod); err != nil {
-				t.Fatalf("instanceconfig.ToPod() error = %v", err)
+				t.Fatalf("workloadctrl.ConfigsToPod() error = %v", err)
 			}
 		},
 	}, {
@@ -368,16 +368,16 @@ func TestConfigsToUpdateStillReportsRealConfigHashMismatch(t *testing.T) {
 		}}).
 		GetObject()
 	pod := builder.NewPodBuilder("default", "valkey-0").GetObject()
-	if err := instanceconfig.ToPod([]workloads.ConfigTemplate{{
+	if err := workloadctrl.ConfigsToPod([]workloads.ConfigTemplate{{
 		Name:       "valkey-replication-config",
 		ConfigHash: ptr.To(""),
 	}}, pod); err != nil {
-		t.Fatalf("instanceconfig.ToPod() error = %v", err)
+		t.Fatalf("workloadctrl.ConfigsToPod() error = %v", err)
 	}
 
-	toUpdate, err := instanceconfig.ToUpdate(inst.Spec.Configs, pod)
+	toUpdate, err := workloadctrl.ConfigsToUpdate(inst.Spec.Configs, pod)
 	if err != nil {
-		t.Fatalf("instanceconfig.ToUpdate() error = %v", err)
+		t.Fatalf("workloadctrl.ConfigsToUpdate() error = %v", err)
 	}
 	if len(toUpdate) != 1 {
 		t.Fatalf("expected one config drift item, got %#v", toUpdate)
@@ -608,30 +608,30 @@ func TestBuildInstancePodAndPVCs(t *testing.T) {
 
 func TestConfigsFromPod(t *testing.T) {
 	pod := builder.NewPodBuilder("default", "mysql-0").GetObject()
-	if got, err := instanceconfig.FromPod(pod); err != nil || got != nil {
-		t.Fatalf("empty instanceconfig.FromPod() = %#v, %v; want nil, nil", got, err)
+	if got, err := workloadctrl.ConfigsFromPod(pod); err != nil || got != nil {
+		t.Fatalf("empty workloadctrl.ConfigsFromPod() = %#v, %v; want nil, nil", got, err)
 	}
 
-	if err := instanceconfig.ToPod([]workloads.ConfigTemplate{
+	if err := workloadctrl.ConfigsToPod([]workloads.ConfigTemplate{
 		{Name: "z-config", ConfigHash: ptr.To("z")},
 		{Name: "a-config", ConfigHash: ptr.To("a")},
 	}, pod); err != nil {
-		t.Fatalf("instanceconfig.ToPod() error = %v", err)
+		t.Fatalf("workloadctrl.ConfigsToPod() error = %v", err)
 	}
-	got, err := instanceconfig.FromPod(pod)
+	got, err := workloadctrl.ConfigsFromPod(pod)
 	if err != nil {
-		t.Fatalf("instanceconfig.FromPod() error = %v", err)
+		t.Fatalf("workloadctrl.ConfigsFromPod() error = %v", err)
 	}
 	want := []workloads.InstanceConfigStatus{
 		{Name: "a-config", ConfigHash: ptr.To("a")},
 		{Name: "z-config", ConfigHash: ptr.To("z")},
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("instanceconfig.FromPod() = %#v, want %#v", got, want)
+		t.Fatalf("workloadctrl.ConfigsFromPod() = %#v, want %#v", got, want)
 	}
 
 	pod.Annotations[constant.CMInsConfigurationHashLabelKey] = "not-json"
-	if _, err := instanceconfig.FromPod(pod); err == nil {
+	if _, err := workloadctrl.ConfigsFromPod(pod); err == nil {
 		t.Fatal("expected invalid config hash annotation error")
 	}
 }
@@ -644,23 +644,23 @@ func TestHasConfigRestart(t *testing.T) {
 		}).
 		GetObject()
 	pod := builder.NewPodBuilder("default", "mysql-0").GetObject()
-	if err := instanceconfig.ToPod([]workloads.ConfigTemplate{
+	if err := workloadctrl.ConfigsToPod([]workloads.ConfigTemplate{
 		{Name: "restart-conf", ConfigHash: ptr.To("old")},
 		{Name: "reload-conf", ConfigHash: ptr.To("old")},
 	}, pod); err != nil {
-		t.Fatalf("instanceconfig.ToPod() error = %v", err)
+		t.Fatalf("workloadctrl.ConfigsToPod() error = %v", err)
 	}
 
-	needRestart, names, err := instanceconfig.HasRestart(inst.Spec.Configs, pod)
+	needRestart, names, err := workloadctrl.ConfigsRequireRestart(inst.Spec.Configs, pod)
 	if err != nil {
-		t.Fatalf("instanceconfig.HasRestart() error = %v", err)
+		t.Fatalf("workloadctrl.ConfigsRequireRestart() error = %v", err)
 	}
 	if !needRestart || !reflect.DeepEqual(names, []string{"restart-conf"}) {
-		t.Fatalf("instanceconfig.HasRestart() = %v, %v; want true, [restart-conf]", needRestart, names)
+		t.Fatalf("workloadctrl.ConfigsRequireRestart() = %v, %v; want true, [restart-conf]", needRestart, names)
 	}
 
 	pod.Annotations[constant.CMInsConfigurationHashLabelKey] = "not-json"
-	if _, _, err := instanceconfig.HasRestart(inst.Spec.Configs, pod); err == nil {
+	if _, _, err := workloadctrl.ConfigsRequireRestart(inst.Spec.Configs, pod); err == nil {
 		t.Fatal("expected invalid config annotation error")
 	}
 }

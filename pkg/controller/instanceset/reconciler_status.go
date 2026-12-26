@@ -37,7 +37,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
-	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instancestatus"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
@@ -518,7 +518,7 @@ func setInstanceStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet
 				}
 				if previous := its.FindInstanceStatus(pod.Name); previous != nil {
 					observation.UpToDate = previous.UpToDate
-					observation.Configs = instanceconfig.WithErrors(template.Configs, observation.Configs, previous.Configs)
+					observation.Configs = workloadctrl.ConfigStatusWithErrors(template.Configs, observation.Configs, previous.Configs)
 				}
 				pending, observed := hasPendingPVCExpansion(its.Name, pod.Name, template.VolumeClaimTemplates, pvcsByName)
 				if observed {
@@ -578,7 +578,7 @@ func invalidateRoleDeliveries(its *workloads.InstanceSet, pods []*corev1.Pod, te
 		if previous == nil {
 			continue
 		}
-		changed, err := instanceconfig.InvalidateRoleDelivery(pod, template.Configs, previous.Role, observedPodRole(pod, roles), its.Spec.PodUpdatePolicy)
+		changed, err := workloadctrl.InvalidateRoleDelivery(pod, template.Configs, previous.Role, observedPodRole(pod, roles), its.Spec.PodUpdatePolicy)
 		if err != nil {
 			return false, err
 		}
@@ -609,7 +609,7 @@ func observePodRuntime(its *workloads.InstanceSet, pod *corev1.Pod, roles map[st
 	observation.Available = observation.Ready && intctrlutil.IsPodAvailable(pod, its.Spec.MinReadySeconds)
 	observation.Failed = instancePodFailed(pod)
 	observation.Role = observedPodRole(pod, roles)
-	configs, err := instanceconfig.FromPod(pod)
+	configs, err := workloadctrl.ConfigsFromPod(pod)
 	if err != nil && !isStopRequested(its) {
 		return observation, err
 	}

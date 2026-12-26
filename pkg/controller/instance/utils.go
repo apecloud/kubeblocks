@@ -36,7 +36,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/builder"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
-	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
@@ -231,7 +231,7 @@ func buildInstancePod(inst *workloads.Instance, revision string) (*corev1.Pod, e
 			return v.Name == item.Name
 		}
 	})
-	if err := instanceconfig.ToPod(inst.Spec.Configs, pod); err != nil {
+	if err := workloadctrl.ConfigsToPod(inst.Spec.Configs, pod); err != nil {
 		return nil, err
 	}
 

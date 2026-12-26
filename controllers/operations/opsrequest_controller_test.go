@@ -1782,14 +1782,17 @@ func TestOpsRequestSwitchoverResolvesStoppedShard(t *testing.T) {
 	cluster.Spec.Shardings = []appsv1.ClusterSharding{{Name: "shards", Shards: 2, Template: appsv1.ClusterComponentSpec{
 		ComponentDef: "database", Replicas: 2, Stop: ptr.To(true),
 	}}}
-	ops.Spec.SwitchoverList = []opsv1alpha1.Switchover{{ComponentObjectName: "demo-shards-abc", InstanceName: "demo-shards-abc-0"}}
+	ops.Spec.SwitchoverList = []opsv1alpha1.Switchover{
+		{ComponentObjectName: "demo-shards-xyz", InstanceName: "demo-shards-xyz-0"},
+		{ComponentObjectName: "demo-shards-abc", InstanceName: "demo-shards-abc-0"},
+	}
 	ops.Spec.TimeoutSeconds = ptr.To(int32(60))
 	ha := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ha", Namespace: cluster.Namespace, Annotations: map[string]string{"enable": "true"}}}
 	ops.Annotations = map[string]string{constant.DisableHAAnnotationKey: ha.Name}
 	def := testapps.NewComponentDefinitionFactory("database").SetDefaultSpec().SetLifecycleAction("Switchover", testapps.NewLifecycleAction("switchover")).GetObject()
 	r := ownerTestReconciler(t, cluster, ops, def, ha)
 
-	// If the Component isn't visible yet, preserve the existing action retry and timeout.
+	// Missing Component objects retry in Creating, where timeoutSeconds applies.
 	reconcileOwnerTest(t, r, ops)
 	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)})
 	g.Expect(err).To(HaveOccurred())
@@ -1797,6 +1800,7 @@ func TestOpsRequestSwitchoverResolvesStoppedShard(t *testing.T) {
 	g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
 	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ha), ha)).To(Succeed())
 	g.Expect(ha.Annotations["enable"]).To(Equal("true"))
+	// A stopped target takes precedence even if the first object is still missing.
 	comp := testapps.NewComponentFactory(cluster.Namespace, "demo-shards-abc", "database").
 		AddAppInstanceLabel(cluster.Name).AddAnnotations(constant.KBAppClusterUIDKey, string(cluster.UID)).
 		AddAppComponentLabel("shards-abc").AddLabels(constant.KBAppShardingNameLabelKey, "shards").GetObject()
@@ -1819,7 +1823,9 @@ func TestOpsRequestSwitchoverKeepsPrecheckOrder(t *testing.T) {
 		{ComponentName: "shards", InstanceName: "demo-shards-abc-0"},
 		{ComponentObjectName: "demo-missing", InstanceName: "demo-missing-0"},
 	}
-	r := ownerTestReconciler(t, cluster, ops)
+	ha := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ha", Namespace: cluster.Namespace, Annotations: map[string]string{"enable": "true"}}}
+	ops.Annotations = map[string]string{constant.DisableHAAnnotationKey: ha.Name}
+	r := ownerTestReconciler(t, cluster, ops, ha)
 	// The missing instance fails the first item before the unresolved second item can retry.
 	reconcileOwnerTest(t, r, ops)
 	reconcileOwnerTest(t, r, ops)
@@ -1828,11 +1834,13 @@ func TestOpsRequestSwitchoverKeepsPrecheckOrder(t *testing.T) {
 	condition := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)
 	g.Expect(condition).NotTo(BeNil())
 	g.Expect(condition.Message).To(ContainSubstring("demo-shards-abc-0"))
+	g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(ha), ha)).To(Succeed())
+	g.Expect(ha.Annotations["enable"]).To(Equal("true"))
 	g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
 	g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
 }
 
-func TestOpsRequestSwitchoverHA(t *testing.T) {
+func TestOpsRequestSwitchoverPrechecksBeforeHA(t *testing.T) {
 	for _, next := range []string{"force stop", "delete", "retry"} {
 		t.Run(next, func(t *testing.T) {
 			g := NewWithT(t)
@@ -1859,16 +1867,23 @@ func TestOpsRequestSwitchoverHA(t *testing.T) {
 				g.Expect(ha.Annotations["enable"]).To(Equal(enabled))
 			}
 
-			// The source role is not visible yet. No switch can be dispatched.
-			reconcileOwnerTest(t, r, ops)
 			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
-			result, err := r.Reconcile(ctx, req)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
-			check(opsv1alpha1.OpsCreatingPhase, "true")
-			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(source), source)).To(Succeed())
-			source.Labels[constant.RoleLabelKey] = testapps.Leader
-			g.Expect(r.Update(ctx, source)).To(Succeed())
+			expectWaiting := func() {
+				t.Helper()
+				result, err := r.Reconcile(ctx, req)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+				check(opsv1alpha1.OpsCreatingPhase, "true")
+			}
+			setRole := func(role string) {
+				t.Helper()
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(source), source)).To(Succeed())
+				source.Labels[constant.RoleLabelKey] = role
+				g.Expect(r.Update(ctx, source)).To(Succeed())
+			}
+			reconcileOwnerTest(t, r, ops)
+			expectWaiting()
+			setRole(testapps.Leader)
 
 			agent := kbacli.NewMockClient(gomock.NewController(t))
 			kbacli.SetMockClient(agent, nil)
@@ -1883,7 +1898,7 @@ func TestOpsRequestSwitchoverHA(t *testing.T) {
 					return cli.Update(ctx, obj, opts...)
 				},
 			})
-			_, err = r.Reconcile(ctx, req)
+			_, err := r.Reconcile(ctx, req)
 			g.Expect(err).To(MatchError(writeErr))
 			check(opsv1alpha1.OpsCreatingPhase, "true")
 			r.Client = base
@@ -1912,6 +1927,10 @@ func TestOpsRequestSwitchoverHA(t *testing.T) {
 				return
 			}
 
+			// The role can disappear again while the HA write is retried.
+			setRole("")
+			expectWaiting()
+			setRole(testapps.Leader)
 			reconcileOwnerTest(t, r, ops)
 			check(opsv1alpha1.OpsRunningPhase, "false")
 			agent.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, kbagentproto.ActionRequest) (kbagentproto.ActionResponse, error) {

@@ -99,13 +99,10 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 	if stopped != "" {
 		return &ctrl.Result{}, patchValidateErrorCondition(reqCtx.Ctx, cli, opsRes, stoppedTargetMessage(opsRequest, stopped))
 	}
-	// Switchover disables HA in Action after all targets pass their role checks.
-	if err == nil && opsRequest.Spec.Type != opsv1alpha1.SwitchoverType {
+	if err == nil {
 		if err = updateHAConfigIfNecessary(reqCtx, cli, opsRequest, "false"); err != nil {
 			return nil, err
 		}
-	}
-	if err == nil {
 		err = opsBehaviour.OpsHandler.Action(reqCtx, cli, opsRes)
 	}
 	if err != nil {
@@ -192,11 +189,16 @@ func checkOpsTargets(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *O
 func stoppedTarget[T ComponentOpsInterface](cluster *appsv1.Cluster, targets []T) string {
 	for _, target := range targets {
 		name := target.GetComponentName()
-		if comp := getComponentSpecOrShardingTemplate(cluster, name); comp != nil && ptr.Deref(comp.Stop, false) {
+		if isTargetStopped(cluster, name) {
 			return name
 		}
 	}
 	return ""
+}
+
+func isTargetStopped(cluster *appsv1.Cluster, name string) bool {
+	comp := getComponentSpecOrShardingTemplate(cluster, name)
+	return comp != nil && ptr.Deref(comp.Stop, false)
 }
 
 func stoppedTargetMessage(ops *opsv1alpha1.OpsRequest, name string) string {

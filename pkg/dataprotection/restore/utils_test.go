@@ -27,8 +27,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -211,6 +213,65 @@ func TestRestoreSourcePodAndSnapshotHelpers(t *testing.T) {
 	}}}
 	assert.Equal(t, map[string]string{"data": "snap-data"}, GetVolumeSnapshotsBySourcePod(backup, target, "pod-1"))
 	assert.Nil(t, GetVolumeSnapshotsBySourcePod(backup, target, "missing"))
+}
+
+func TestRestorePVCFromSnapshot(t *testing.T) {
+	const pvcName = "restored-0"
+	for name, tt := range map[string]struct {
+		strategy     dpv1alpha1.PodSelectionStrategy
+		sourcePod    string
+		volumeSource string
+		snapshot     string
+		expectedErr  string
+	}{
+		"any pod":                          {dpv1alpha1.PodSelectionStrategyAny, "", "data", "snap-data-0", ""},
+		"any pod, no snapshot of volume":   {dpv1alpha1.PodSelectionStrategyAny, "", "log", "", `no volumeSnapshot of volume "log"`},
+		"known pod":                        {dpv1alpha1.PodSelectionStrategyAll, "pod-1", "data", "snap-data-1", ""},
+		"known pod, no snapshot of volume": {dpv1alpha1.PodSelectionStrategyAll, "pod-1", "log", "", `no volumeSnapshot of volume "log"`},
+		// more target pods than source pods: there is nothing to restore, an empty volume is expected.
+		"no source pod": {dpv1alpha1.PodSelectionStrategyAll, "", "data", "", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			target := &dpv1alpha1.BackupStatusTarget{BackupTarget: dpv1alpha1.BackupTarget{PodSelector: &dpv1alpha1.PodSelector{Strategy: tt.strategy}}}
+			policy := &dpv1alpha1.RequiredPolicyForAllPodSelection{DataRestorePolicy: dpv1alpha1.OneToOneRestorePolicy}
+			if tt.sourcePod != "" {
+				policy = &dpv1alpha1.RequiredPolicyForAllPodSelection{DataRestorePolicy: dpv1alpha1.OneToManyRestorePolicy,
+					SourceOfOneToMany: &dpv1alpha1.SourceOfOneToMany{TargetPodName: tt.sourcePod}}
+			}
+			backup := &dpv1alpha1.Backup{ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: "ns"}, Status: dpv1alpha1.BackupStatus{Actions: []dpv1alpha1.ActionStatus{
+				{TargetPodName: "pod-0", VolumeSnapshots: []dpv1alpha1.VolumeSnapshotStatus{{VolumeName: "data", Name: "snap-data-0"}}},
+				{TargetPodName: "pod-1", VolumeSnapshots: []dpv1alpha1.VolumeSnapshotStatus{{VolumeName: "data", Name: "snap-data-1"}}},
+			}}}
+			restore := &dpv1alpha1.Restore{ObjectMeta: metav1.ObjectMeta{Name: "restore", Namespace: "ns"}, Spec: dpv1alpha1.RestoreSpec{
+				PrepareDataConfig: &dpv1alpha1.PrepareDataConfig{RequiredPolicyForAllPodSelection: policy, RestoreVolumeClaims: []dpv1alpha1.RestoreVolumeClaim{{
+					ObjectMeta: metav1.ObjectMeta{Name: pvcName}, VolumeConfig: dpv1alpha1.VolumeConfig{VolumeSource: tt.volumeSource},
+				}}},
+			}}
+			scheme := runtime.NewScheme()
+			assert.NoError(t, corev1.AddToScheme(scheme))
+			assert.NoError(t, dpv1alpha1.AddToScheme(scheme))
+			cli := fake.NewClientBuilder().WithScheme(scheme).Build()
+			mgr := NewRestoreManager(restore, record.NewFakeRecorder(10), scheme, cli)
+
+			reqCtx := intctrlutil.RequestCtx{Ctx: context.Background(), Req: ctrl.Request{NamespacedName: client.ObjectKeyFromObject(restore)}}
+			err := mgr.RestorePVCFromSnapshot(reqCtx, cli, BackupActionSet{Backup: backup, UseVolumeSnapshot: true}, target)
+			pvc := &corev1.PersistentVolumeClaim{}
+			getErr := cli.Get(context.Background(), client.ObjectKey{Namespace: "ns", Name: pvcName}, pvc)
+			if tt.expectedErr != "" {
+				assert.ErrorContains(t, err, tt.expectedErr)
+				assert.True(t, intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal))
+				assert.True(t, apierrors.IsNotFound(getErr), "an empty volume must not be created")
+				return
+			}
+			assert.NoError(t, err)
+			assert.NoError(t, getErr)
+			if tt.snapshot == "" {
+				assert.Nil(t, pvc.Spec.DataSource)
+			} else if assert.NotNil(t, pvc.Spec.DataSource) {
+				assert.Equal(t, tt.snapshot, pvc.Spec.DataSource.Name)
+			}
+		})
+	}
 }
 
 func TestGetSourcePodNameForTargetPod(t *testing.T) {

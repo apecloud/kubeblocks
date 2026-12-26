@@ -35,7 +35,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
-	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
@@ -147,7 +147,7 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 		}
 
 		mounted := instancetemplate.ConfigsForMountedVolumes(inst.Spec.Configs, pod, desiredPod)
-		pending, err := instanceconfig.ToUpdate(mounted, pod)
+		pending, err := workloadctrl.ConfigsToUpdate(mounted, pod)
 		if err != nil {
 			return kubebuilderx.Continue, err
 		}
@@ -212,7 +212,7 @@ func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, inst *work
 
 		return newLifecycleAction(instCopy, []*corev1.Pod{pod}, pod)
 	}
-	return instanceconfig.Reconcile(tree, pod, pending, recreate, &inst.Status.Configs, newAction)
+	return workloadctrl.ReconcileConfigs(tree, pod, pending, recreate, &inst.Status.Configs, newAction)
 }
 
 func (r *updateReconciler) switchover(tree *kubebuilderx.ObjectTree, inst *workloads.Instance, pod *corev1.Pod) error {

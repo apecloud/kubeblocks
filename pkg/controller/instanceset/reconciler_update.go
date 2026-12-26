@@ -36,7 +36,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
-	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
@@ -177,12 +177,12 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 			return kubebuilderx.Continue, err
 		}
 		mounted := instancetemplate.ConfigsForMountedVolumes(nameToTemplateMap[pod.Name].Configs, pod, desiredPod)
-		pending, err := instanceconfig.ToUpdate(mounted, pod)
+		pending, err := workloadctrl.ConfigsToUpdate(mounted, pod)
 		if err != nil {
 			return kubebuilderx.Continue, err
 		}
 		if len(pending) > 0 {
-			if res, err := instanceconfig.CheckReloadTargets(pending, oldPodList); err != nil || res != kubebuilderx.Continue {
+			if res, err := workloadctrl.CheckReloadTargets(pending, oldPodList); err != nil || res != kubebuilderx.Continue {
 				return res, err
 			}
 			res, err := r.reconfigure(tree, its, pod, pending, updatePolicy == recreatePolicy)
@@ -313,7 +313,7 @@ func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, its *workl
 		itsCopy.Spec.LifecycleActions.Reconfigure = action
 		return newLifecycleAction(itsCopy, tree, pod)
 	}
-	return instanceconfig.Reconcile(tree, pod, pending, recreate, observed, newAction)
+	return workloadctrl.ReconcileConfigs(tree, pod, pending, recreate, observed, newAction)
 }
 
 func (r *updateReconciler) switchover(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet, pod *corev1.Pod) error {
@@ -340,7 +340,7 @@ func (r *updateReconciler) isInstUpdated(its *workloads.InstanceSet, pod *corev1
 	if err1 != nil || !updated {
 		return updated, err1
 	}
-	toUpdate, err2 := instanceconfig.ToUpdate(template.Configs, pod)
+	toUpdate, err2 := workloadctrl.ConfigsToUpdate(template.Configs, pod)
 	return len(toUpdate) == 0, err2
 }
 

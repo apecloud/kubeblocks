@@ -17,7 +17,7 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-package instanceconfig
+package workloads
 
 import (
 	"reflect"
@@ -27,7 +27,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	kbappsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
-	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
+	workloadsv1 "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 )
@@ -48,7 +48,7 @@ func TestReconfigureOptions(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			action := &kbappsv1.Action{TargetPodSelector: tc.selector, Exec: &kbappsv1.ExecAction{TargetPodSelector: tc.legacy}}
-			got := reconfigureOptions(workloads.ConfigTemplate{Reconfigure: action, ReconfigureArgs: tc.args}, "demo-0")
+			got := reconfigureOptions(workloadsv1.ConfigTemplate{Reconfigure: action, ReconfigureArgs: tc.args}, "demo-0")
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("options %+v, want %+v", got, tc.want)
 			}
@@ -57,7 +57,7 @@ func TestReconfigureOptions(t *testing.T) {
 }
 
 func TestUntrackedActionRetainsSelector(t *testing.T) {
-	config := workloads.ConfigTemplate{Reconfigure: &kbappsv1.Action{TargetPodSelector: kbappsv1.AllReplicas}}
+	config := workloadsv1.ConfigTemplate{Reconfigure: &kbappsv1.Action{TargetPodSelector: kbappsv1.AllReplicas}}
 	if got := reconfigureOptions(config, ""); got != nil {
 		t.Fatalf("unexpected options for an action without per-Pod targeting: %+v", got)
 	}
@@ -66,13 +66,13 @@ func TestUntrackedActionRetainsSelector(t *testing.T) {
 func TestInvalidateRoleDelivery(t *testing.T) {
 	action := &kbappsv1.Action{TargetPodSelector: kbappsv1.RoleSelector, MatchingKey: "primary",
 		Exec: &kbappsv1.ExecAction{TargetPodSelector: kbappsv1.AllReplicas}}
-	configs := []workloads.ConfigTemplate{
+	configs := []workloadsv1.ConfigTemplate{
 		{Name: "reload", ConfigHash: ptr.To("B"), Reconfigure: action},
 		{Name: "restart", ConfigHash: ptr.To("B"), Reconfigure: action, Restart: ptr.To(true)},
 	}
 	for _, tc := range []struct {
 		from, to string
-		policy   workloads.PodUpdatePolicyType
+		policy   workloadsv1.PodUpdatePolicyType
 		want     bool
 	}{
 		{"", "primary", "", false},
@@ -84,14 +84,14 @@ func TestInvalidateRoleDelivery(t *testing.T) {
 		{"secondary", "", "", true},
 	} {
 		pod := &corev1.Pod{}
-		if err := ToPod(configs, pod); err != nil {
+		if err := ConfigsToPod(configs, pod); err != nil {
 			t.Fatal(err)
 		}
 		changed, err := InvalidateRoleDelivery(pod, configs, tc.from, tc.to, tc.policy)
 		if err != nil || changed != tc.want {
 			t.Fatalf("transition %+v: changed=%t err=%v", tc, changed, err)
 		}
-		pending, err := ToUpdate(configs, pod)
+		pending, err := ConfigsToUpdate(configs, pod)
 		if err != nil || (tc.want && (len(pending) != 1 || pending[0].Name != "reload")) || (!tc.want && len(pending) != 0) {
 			t.Fatalf("transition %+v: pending=%v err=%v", tc, pending, err)
 		}
@@ -100,34 +100,34 @@ func TestInvalidateRoleDelivery(t *testing.T) {
 
 func TestReloadWithoutAgent(t *testing.T) {
 	pod := &corev1.Pod{}
-	pending := []workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("B"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{}}}}
-	var observed []workloads.InstanceConfigStatus
+	pending := []workloadsv1.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("B"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{}}}}
+	var observed []workloadsv1.InstanceConfigStatus
 	newAction := func(*kbappsv1.Action) (lifecycle.Lifecycle, error) {
 		t.Fatal("unexpected call without an agent")
 		return nil, nil
 	}
-	result, err := Reconcile(kubebuilderx.NewObjectTree(), pod, pending, false, &observed, newAction)
+	result, err := ReconcileConfigs(kubebuilderx.NewObjectTree(), pod, pending, false, &observed, newAction)
 	if err != nil || result.RetryAfter <= 0 || len(observed) != 0 || len(pod.Annotations) != 0 {
 		t.Fatalf("missing agent should wait, got %+v %v %+v", result, err, observed)
 	}
 }
 
 func TestCurrentReloadError(t *testing.T) {
-	desired := []workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("B"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{}}}}
-	var previous []workloads.InstanceConfigStatus
+	desired := []workloadsv1.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("B"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{}}}}
+	var previous []workloadsv1.InstanceConfigStatus
 	updateReloadError(&previous, desired[0], lifecycle.ErrActionFailed)
-	if got := WithErrors(desired, nil, previous); !reflect.DeepEqual(got, previous) {
+	if got := ConfigStatusWithErrors(desired, nil, previous); !reflect.DeepEqual(got, previous) {
 		t.Fatalf("lost current error: %+v", got)
 	}
-	applied := []workloads.InstanceConfigStatus{{Name: "main", ConfigHash: ptr.To("B")}}
-	if got := WithErrors(desired, applied, previous); !reflect.DeepEqual(got, applied) {
+	applied := []workloadsv1.InstanceConfigStatus{{Name: "main", ConfigHash: ptr.To("B")}}
+	if got := ConfigStatusWithErrors(desired, applied, previous); !reflect.DeepEqual(got, applied) {
 		t.Fatalf("stale error after success: %+v", got)
 	}
 	desired[0].ConfigHash = ptr.To("C")
-	if got := WithErrors(desired, nil, previous); len(got) != 0 {
+	if got := ConfigStatusWithErrors(desired, nil, previous); len(got) != 0 {
 		t.Fatalf("published B error for C: %+v", got)
 	}
-	if got := ForTarget(nil, previous); len(got) != 0 {
+	if got := ConfigStatusForTarget(nil, previous); len(got) != 0 {
 		t.Fatalf("retained removed target: %+v", got)
 	}
 }

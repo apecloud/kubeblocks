@@ -36,7 +36,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/builder"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
-	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	"github.com/apecloud/kubeblocks/pkg/kbagent"
 )
@@ -117,7 +117,7 @@ func TestInstanceConfigUpdateRouting(t *testing.T) {
 				t.Fatalf("expected same Pod without switchover, Pods=%v, switchover=%d", pods, spy.switchoverCalls)
 			}
 			updated := pods[0].(*corev1.Pod)
-			configs, err := instanceconfig.FromPod(updated)
+			configs, err := workloadctrl.ConfigsFromPod(updated)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -194,7 +194,7 @@ func TestInstanceMixedConfigUpdateRouting(t *testing.T) {
 				Name: "aux", ConfigHash: ptr.To("old-aux"), Reconfigure: &kbappsv1.Action{}, Parameters: map[string]string{"id": "aux"},
 				Volume: &workloads.ConfigVolumeBinding{VolumeName: "aux", ConfigMapName: "aux-config"},
 			})
-			if err := instanceconfig.ToPod(inst.Spec.Configs, pod); err != nil {
+			if err := workloadctrl.ConfigsToPod(inst.Spec.Configs, pod); err != nil {
 				t.Fatal(err)
 			}
 			inst.Spec.Configs[0].ConfigHash = ptr.To("desired-main")

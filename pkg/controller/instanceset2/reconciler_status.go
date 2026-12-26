@@ -38,7 +38,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
 	"github.com/apecloud/kubeblocks/pkg/controller/revisionmap"
-	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instancestatus"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
@@ -524,7 +524,7 @@ func instancesForStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSe
 			}
 			for _, config := range inst.Spec.Configs {
 				if config.Name == status.Name && *status.ConfigHash == ptr.Deref(config.ConfigHash, "") {
-					role := instanceconfig.InPlaceReloadRole(config, inst.Spec.PodUpdatePolicy)
+					role := workloadctrl.InPlaceReloadRole(config, inst.Spec.PodUpdatePolicy)
 					return role != "" && !roles.Has(role)
 				}
 			}
@@ -549,5 +549,5 @@ func currentConfigs(desired, inst *workloads.Instance) []workloads.InstanceConfi
 	if desired != nil {
 		configs = desired.Spec.Configs
 	}
-	return instanceconfig.ForTarget(configs, inst.Status.Configs)
+	return workloadctrl.ConfigStatusForTarget(configs, inst.Status.Configs)
 }

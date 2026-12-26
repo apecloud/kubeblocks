@@ -42,7 +42,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/builder"
 	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
-	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
@@ -415,7 +415,7 @@ func buildInstancePodByTemplate(name string, template *instancetemplate.Instance
 	})
 
 	// 4. build configs annotation
-	if err = instanceconfig.ToPod(template.Configs, pod); err != nil {
+	if err = workloadctrl.ConfigsToPod(template.Configs, pod); err != nil {
 		return nil, err
 	}
 

@@ -491,15 +491,26 @@ func GetPodContainer(pod *corev1.Pod, containerName string) *corev1.Container {
 
 // IsPodFailedAndTimedOut checks if the pod is failed and timed out.
 func IsPodFailedAndTimedOut(pod *corev1.Pod) (bool, bool, string) {
-	initContainerFailed, message := isAnyContainerFailed(pod.Status.InitContainerStatuses)
-	if initContainerFailed {
-		return initContainerFailed, isContainerFailedAndTimedOut(pod, corev1.PodInitialized), message
+	failed, deadline, message := GetPodFailure(pod)
+	return failed, !deadline.IsZero() && time.Now().After(deadline), message
+}
+
+// GetPodFailure reports a container failure and its timeout deadline. A zero
+// deadline means the Pod has no failure or lacks a condition transition time.
+func GetPodFailure(pod *corev1.Pod) (failed bool, deadline time.Time, message string) {
+	conditionType := corev1.PodInitialized
+	failed, message = isAnyContainerFailed(pod.Status.InitContainerStatuses)
+	if !failed {
+		conditionType = corev1.ContainersReady
+		failed, message = isAnyContainerFailed(pod.Status.ContainerStatuses)
 	}
-	containerFailed, message := isAnyContainerFailed(pod.Status.ContainerStatuses)
-	if containerFailed {
-		return containerFailed, isContainerFailedAndTimedOut(pod, corev1.ContainersReady), message
+	if failed {
+		condition := GetPodCondition(&pod.Status, conditionType)
+		if condition != nil && !condition.LastTransitionTime.IsZero() {
+			deadline = condition.LastTransitionTime.Add(PodContainerFailedTimeout)
+		}
 	}
-	return false, false, ""
+	return failed, deadline, message
 }
 
 // IsAnyContainerFailed checks whether any container in the list is failed.
@@ -515,15 +526,6 @@ func isAnyContainerFailed(containersStatus []corev1.ContainerStatus) (bool, stri
 		}
 	}
 	return false, ""
-}
-
-// IsContainerFailedAndTimedOut checks whether the failed container has timed out.
-func isContainerFailedAndTimedOut(pod *corev1.Pod, podConditionType corev1.PodConditionType) bool {
-	containerReadyCondition := GetPodCondition(&pod.Status, podConditionType)
-	if containerReadyCondition == nil || containerReadyCondition.LastTransitionTime.IsZero() {
-		return false
-	}
-	return time.Now().After(containerReadyCondition.LastTransitionTime.Add(PodContainerFailedTimeout))
 }
 
 func BuildImagePullSecrets() []corev1.LocalObjectReference {

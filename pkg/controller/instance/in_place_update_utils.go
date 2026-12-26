@@ -30,7 +30,7 @@ import (
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
-	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	viper "github.com/apecloud/kubeblocks/pkg/viperx"
 )
@@ -344,7 +344,7 @@ func getPodUpdatePolicy(inst *workloads.Instance, pod *corev1.Pod) (podUpdatePol
 func getPodUpdatePolicyForDesiredPod(inst *workloads.Instance, pod, newPod *corev1.Pod) (podUpdatePolicy, workloads.PodUpdatePolicyType, error) {
 	specUpdatePolicy := getPodUpdatePolicyInSpec(inst, pod, newPod)
 	configs := instancetemplate.ConfigsForMountedVolumes(inst.Spec.Configs, pod, newPod)
-	configRestart, _, err := instanceconfig.HasRestart(configs, pod)
+	configRestart, _, err := workloadctrl.ConfigsRequireRestart(configs, pod)
 	if err != nil {
 		return noOpsPolicy, "", err
 	}
@@ -399,7 +399,7 @@ func isPodUpdated(inst *workloads.Instance, pod *corev1.Pod) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	toUpdate, err := instanceconfig.ToUpdate(inst.Spec.Configs, pod)
+	toUpdate, err := workloadctrl.ConfigsToUpdate(inst.Spec.Configs, pod)
 	if err != nil {
 		return false, err
 	}

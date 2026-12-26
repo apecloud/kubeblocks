@@ -31,7 +31,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
-	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instancestatus"
 )
 
@@ -152,11 +152,11 @@ func (r *revisionUpdateReconciler) publishInstanceUpdateTargets(its *workloads.I
 			status.UpToDate = false
 			continue
 		}
-		applied, err := instanceconfig.FromPod(pod)
+		applied, err := workloadctrl.ConfigsFromPod(pod)
 		if err != nil {
 			return err
 		}
-		status.Configs = instanceconfig.WithErrors(template.Configs, applied, status.Configs)
+		status.Configs = workloadctrl.ConfigStatusWithErrors(template.Configs, applied, status.Configs)
 		if !status.UpToDate {
 			continue
 		}

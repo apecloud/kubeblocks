@@ -35,7 +35,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
-	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instanceconfig"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
@@ -76,7 +76,7 @@ func (r *statusReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 	role := r.observedRoleOfPod(inst, pod)
 	invalidated := false
 	if !stopped && !model.IsReconciliationPaused(inst) && ptr.Deref(inst.Spec.InstanceUpdateStrategyType, "") != kbappsv1.OnDeleteStrategyType {
-		invalidated, err = instanceconfig.InvalidateRoleDelivery(pod, inst.Spec.Configs, inst.Status.Role, role, inst.Spec.PodUpdatePolicy)
+		invalidated, err = workloadctrl.InvalidateRoleDelivery(pod, inst.Spec.Configs, inst.Status.Role, role, inst.Spec.PodUpdatePolicy)
 		if err != nil {
 			return kubebuilderx.Continue, err
 		}
@@ -131,11 +131,11 @@ func (r *statusReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 	inst.Status.Available = available
 	inst.Status.Role = role
 	inst.Status.VolumeExpansion = r.hasRunningVolumeExpansion(tree, inst)
-	configs, err := instanceconfig.FromPod(pod)
+	configs, err := workloadctrl.ConfigsFromPod(pod)
 	if err != nil {
 		return kubebuilderx.Continue, err
 	}
-	inst.Status.Configs = instanceconfig.WithErrors(inst.Spec.Configs, configs, inst.Status.Configs)
+	inst.Status.Configs = workloadctrl.ConfigStatusWithErrors(inst.Spec.Configs, configs, inst.Status.Configs)
 
 	// Commit the withdrawn hashes before the update reconciler can invoke Exec.
 	if invalidated {

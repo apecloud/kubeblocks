@@ -425,9 +425,10 @@ func (r *BackupReconciler) recordBackupStatusTargets(
 		})
 		return nil
 	}
-	if request.Backup.Status.Target != nil || len(request.Backup.Status.Targets) > 0 {
-		return nil
-	}
+	// A failed initialization may have persisted some or all of the targets. Select them
+	// again, since the target pods are only prepared for the current reconcile.
+	request.Status.Target = nil
+	request.Status.Targets = nil
 	buildStatusTarget := func(target *dpv1alpha1.BackupTarget) (*dpv1alpha1.BackupStatusTarget, error) {
 		if err := prepareTarget(target); err != nil {
 			return nil, err

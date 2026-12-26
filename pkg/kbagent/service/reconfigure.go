@@ -46,7 +46,7 @@ const (
 )
 
 func init() {
-	registerActionErrorHandler(isReconfigureExec, reconfigureError)
+	registerActionErrorHandler(isReconfigureExec, handleReconfigureExecError)
 }
 
 func isReconfigureExec(action *proto.Action) bool {
@@ -55,17 +55,17 @@ func isReconfigureExec(action *proto.Action) bool {
 		strings.HasPrefix(action.Name, userReconfigurePrefix))
 }
 
-func reconfigureError(err error) error {
+func handleReconfigureExecError(err error) error {
 	var failure *execError
 	var pathErr *os.PathError
 	switch {
 	case errors.As(err, &failure):
-		return reconfigureExecFailure(err, failure.exitCode, failure.stderr)
+		return handleReconfigureExecFailure(err, failure.exitCode, failure.stderr)
 	case errors.As(err, &pathErr), errors.Is(err, proto.ErrTimedOut),
 		errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		// Filesystem errors can contain private paths. A canceled retry
 		// interval has no current attempt's stderr.
-		return reconfigureExecFailure(err, 0, "")
+		return handleReconfigureExecFailure(err, 0, "")
 	default:
 		return err
 	}
@@ -81,7 +81,7 @@ func (e *reconfigureExecError) Unwrap() error { return e.cause }
 
 // Only a normal exit in the reserved range confirms rejection. In particular,
 // an ExitError after a signal has exit code -1, and a start error has no code.
-func reconfigureExecFailure(err error, exitCode int, stderr string) error {
+func handleReconfigureExecFailure(err error, exitCode int, stderr string) error {
 	cause := proto.ErrUnknown
 	fallback := "Action outcome is unknown"
 	switch {

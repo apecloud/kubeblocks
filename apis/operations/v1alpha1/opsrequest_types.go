@@ -1232,7 +1232,16 @@ type OpsRequestComponentStatus struct {
 	// +optional
 	ProgressDetails []ProgressStatusDetail `json:"progressDetails,omitempty"`
 
+	// ParameterFailureGeneration records the ComponentParameter generation at which
+	// a reconfigure action failed. Ops can restore the previous overrides only while
+	// that generation is current. The restored configuration may advance the generation.
+	// +optional
+	ParameterFailureGeneration int64 `json:"parameterFailureGeneration,omitempty"`
+
 	// Provides an explanation for the Component being in its current state.
+	// For reconfiguration, ParameterActionFailed indicates pending recovery.
+	// ParameterRollbackSucceeded, ParameterRollbackFailed and ParameterRollbackUnconfirmed
+	// describe the recovery outcome. ParameterOutcomeUnknown skips automatic recovery.
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Reason string `json:"reason,omitempty" protobuf:"bytes,5,opt,name=reason"`

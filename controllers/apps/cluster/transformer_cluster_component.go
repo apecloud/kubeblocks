@@ -292,6 +292,7 @@ func copyAndMergeComponent(oldCompObj, newCompObj *appsv1.Component) *appsv1.Com
 	compObjCopy.Spec.DisableExporter = compProto.Spec.DisableExporter
 	compObjCopy.Spec.Stop = compProto.Spec.Stop
 	compObjCopy.Spec.Sidecars = compProto.Spec.Sidecars
+	compObjCopy.Spec.CustomActions = compProto.Spec.CustomActions
 	compObjCopy.Spec.Resources = compProto.Spec.Resources
 	compObjCopy.Spec.EnableInstanceAPI = compProto.Spec.EnableInstanceAPI
 
@@ -1401,7 +1402,7 @@ func (h *clusterShardingHandler) handleShardAddNRemove(transCtx *clusterTransfor
 	// know which shards will be blocked so both write paths can detect changes.
 	originals := make(map[string]*appsv1.Component)
 	for name, comp := range runningCompsMap {
-		if hasPendingNonBlockingAction(comp) || comp.Annotations[shardingAddShardKey] != "" || toDelete.Has(name) {
+		if hasPendingNonBlockingAction(comp) || comp.Annotations[shardingAddShardKey] != "" || len(toDelete) > 0 {
 			originals[name] = comp.DeepCopy()
 		}
 	}
@@ -1434,7 +1435,8 @@ func (h *clusterShardingHandler) handleShardAddNRemove(transCtx *clusterTransfor
 func shardingActionStateChanged(original, current *appsv1.Component) bool {
 	return original.Annotations[shardingAddActionTargetsKey] != current.Annotations[shardingAddActionTargetsKey] ||
 		original.Annotations[shardingRemoveActionTargetsKey] != current.Annotations[shardingRemoveActionTargetsKey] ||
-		original.Annotations[shardingAddShardKey] != current.Annotations[shardingAddShardKey]
+		original.Annotations[shardingAddShardKey] != current.Annotations[shardingAddShardKey] ||
+		len(original.Spec.CustomActions) != len(current.Spec.CustomActions)
 }
 
 func (h *clusterShardingHandler) handleShardAdd(transCtx *clusterTransformContext,
@@ -1483,7 +1485,8 @@ func (h *clusterShardingHandler) handleShardRemove(transCtx *clusterTransformCon
 		}
 	}
 
-	if shardingDef == nil || shardingDef.Spec.LifecycleActions == nil || shardingDef.Spec.LifecycleActions.ShardRemove == nil {
+	if shardingDef == nil || shardingDef.Spec.LifecycleActions == nil || shardingDef.Spec.LifecycleActions.ShardRemove == nil ||
+		!shardingDef.Spec.LifecycleActions.ShardRemove.Defined() {
 		return nil
 	}
 
@@ -1532,7 +1535,7 @@ func (h *clusterShardingHandler) shardingAction(transCtx *clusterTransformContex
 				map[string]string{constant.KBAppShardingNameLabelKey: shardingName}),
 		}
 		err2 := lfa.UserDefined(transCtx.Context, transCtx.Client, opts, actionName, &action.Action, args)
-		if err2 != nil && lifecycle.IgnoreNotDefined(err2) != nil {
+		if handleActionNotDefined(err2, actionName, action, shards...) != nil {
 			return err2
 		}
 	}

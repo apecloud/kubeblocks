@@ -361,6 +361,33 @@ func TestStartRestoresComponentAndInstanceTemplateConfigMounts(t *testing.T) {
 	}
 }
 
+func TestCopyAndMergeITSPodManagementPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		current, desired k8sappsv1.PodManagementPolicyType
+	}{
+		{k8sappsv1.OrderedReadyPodManagement, k8sappsv1.ParallelPodManagement},
+		{k8sappsv1.ParallelPodManagement, k8sappsv1.OrderedReadyPodManagement},
+		{k8sappsv1.ParallelPodManagement, k8sappsv1.ParallelPodManagement},
+	} {
+		t.Run(string(tc.current)+"To"+string(tc.desired), func(t *testing.T) {
+			g := NewWithT(t)
+			oldITS := &workloads.InstanceSet{}
+			oldITS.Spec.PodManagementPolicy = tc.current
+			newITS := oldITS.DeepCopy()
+			newITS.Spec.PodManagementPolicy = tc.desired
+
+			merged, err := copyAndMergeITS(oldITS, newITS, legacyConfigManagerPolicyKeep)
+			g.Expect(err).NotTo(HaveOccurred())
+			if tc.current == tc.desired {
+				g.Expect(merged).To(BeNil())
+				return
+			}
+			g.Expect(merged).NotTo(BeNil())
+			g.Expect(merged.Spec.PodManagementPolicy).To(Equal(tc.desired))
+		})
+	}
+}
+
 var _ = Describe("Component Workload Operations Test", func() {
 	const (
 		clusterName    = "test-cluster"

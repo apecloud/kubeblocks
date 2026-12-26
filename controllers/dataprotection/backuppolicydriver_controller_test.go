@@ -20,16 +20,23 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package dataprotection
 
 import (
+	"context"
 	"slices"
 	"strings"
+	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/stretchr/testify/require"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/pointer"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	dpv1alpha1 "github.com/apecloud/kubeblocks/apis/dataprotection/v1alpha1"
@@ -40,6 +47,84 @@ import (
 	testdp "github.com/apecloud/kubeblocks/pkg/testutil/dataprotection"
 	viper "github.com/apecloud/kubeblocks/pkg/viperx"
 )
+
+func TestBackupPolicyDriverSkipsUnchangedUpdates(t *testing.T) {
+	const compDefName = "compdef"
+	bpt := &dpv1alpha1.BackupPolicyTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "bpt"},
+		Spec: dpv1alpha1.BackupPolicyTemplateSpec{
+			Target:        dpv1alpha1.TargetInstance{Role: "secondary", FallbackRole: "primary", Account: "root"},
+			BackupMethods: []dpv1alpha1.BackupMethodTPL{{Name: "full", ActionSetName: "actionset"}},
+			Schedules:     []dpv1alpha1.SchedulePolicy{{BackupMethod: "full", CronExpression: "0 0 * * *"}},
+		},
+		Status: dpv1alpha1.BackupPolicyTemplateStatus{MatchedCompDefs: []string{compDefName}},
+	}
+	compSpec := appsv1.ClusterComponentSpec{Name: "comp", ComponentDef: compDefName, Replicas: 3}
+	for name, spec := range map[string]appsv1.ClusterSpec{
+		"component": {ComponentSpecs: []appsv1.ClusterComponentSpec{compSpec}},
+		"sharding":  {Shardings: []appsv1.ClusterSharding{{Name: "shard", Shards: 3, Template: compSpec}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			scheme := policyTestScheme(t)
+			require.NoError(t, appsv1.AddToScheme(scheme))
+			cluster := &appsv1.Cluster{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "cluster", UID: "cluster-uid"},
+				Spec:       spec,
+			}
+			objs := []client.Object{cluster, bpt.DeepCopy()}
+			for _, shard := range []string{"shard-a", "shard-b", "shard-c"} {
+				objs = append(objs, &appsv1.Component{ObjectMeta: metav1.ObjectMeta{
+					Namespace: cluster.Namespace,
+					Name:      constant.GenerateClusterComponentName(cluster.Name, shard),
+					Labels:    constant.GetCompLabels(cluster.Name, shard, map[string]string{constant.KBAppShardingNameLabelKey: "shard"}),
+				}})
+			}
+			lists, updates := 0, 0
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					err := c.List(ctx, list, opts...)
+					// the informer cache does not guarantee the order of the listed objects.
+					if comps, ok := list.(*appsv1.ComponentList); ok {
+						if lists++; lists%2 == 0 {
+							slices.Reverse(comps.Items)
+						}
+					}
+					return err
+				},
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					updates++
+					return c.Update(ctx, obj, opts...)
+				},
+			}).Build()
+			reconciler := &BackupPolicyDriverReconciler{Client: cli, Scheme: scheme, Recorder: record.NewFakeRecorder(100)}
+			reconcile := func(times int) {
+				for range times {
+					_, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+					require.NoError(t, err)
+				}
+			}
+
+			// settling the created backup policy and schedule
+			reconcile(3)
+			updates = 0
+			reconcile(4)
+			require.Zero(t, updates)
+
+			// updating the backup policy when the template changes
+			template := &dpv1alpha1.BackupPolicyTemplate{}
+			require.NoError(t, cli.Get(context.Background(), client.ObjectKeyFromObject(bpt), template))
+			template.Spec.BackoffLimit = pointer.Int32(5)
+			require.NoError(t, cli.Update(context.Background(), template))
+			updates = 0
+			reconcile(1)
+			require.NotZero(t, updates)
+			policies := &dpv1alpha1.BackupPolicyList{}
+			require.NoError(t, cli.List(context.Background(), policies))
+			require.Len(t, policies.Items, 1)
+			require.Equal(t, pointer.Int32(5), policies.Items[0].Spec.BackoffLimit)
+		})
+	}
+}
 
 var _ = Describe("BackupPolicyDriver Controller test", func() {
 	const (

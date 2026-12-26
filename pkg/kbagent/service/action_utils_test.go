@@ -184,6 +184,26 @@ var _ = Describe("action utils", func() {
 			}, 1200*time.Millisecond, 50*time.Millisecond).Should(BeFalse())
 		})
 
+		It("times out when a background child outlives the exec command", func() {
+			childMarker := filepath.Join(GinkgoT().TempDir(), "child-finished")
+			action := &proto.Action{
+				Exec: &proto.ExecAction{
+					Commands: []string{
+						"/bin/bash", "-c", `(sleep 3; touch "$0") & echo -n done`, childMarker,
+					},
+				},
+			}
+			timeout := int32(1)
+			start := time.Now()
+			_, err := blockingCallAction(ctx, action, nil, nil, &timeout)
+			Expect(errors.Is(err, proto.ErrTimedOut)).Should(BeTrue())
+			Expect(time.Since(start)).Should(BeNumerically("<", 2500*time.Millisecond))
+			Consistently(func() bool {
+				_, statErr := os.Stat(childMarker)
+				return statErr == nil
+			}, 2500*time.Millisecond, 50*time.Millisecond).Should(BeFalse())
+		})
+
 		It("x - timeout and stdout", func() {
 			action := &proto.Action{
 				Exec: &proto.ExecAction{

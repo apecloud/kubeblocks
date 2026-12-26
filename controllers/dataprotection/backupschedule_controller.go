@@ -88,6 +88,9 @@ func (r *BackupScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	backupSchedule.Status.Schedules = nil
 	if err = r.handleSchedule(reqCtx, backupSchedule); err != nil {
 		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeRequeue) {
+			if patchErr := r.patchStatusSchedules(reqCtx, original, backupSchedule); patchErr != nil {
+				return intctrlutil.CheckedRequeueWithError(patchErr, reqCtx.Log, "")
+			}
 			return intctrlutil.RequeueAfter(reconcileInterval, reqCtx.Log, "")
 		}
 		return r.patchStatusFailed(reqCtx, original, backupSchedule, "HandleBackupScheduleFailed", err)
@@ -158,6 +161,23 @@ func (r *BackupScheduleReconciler) patchStatusAvailable(reqCtx intctrlutil.Reque
 		}
 	}
 	return intctrlutil.Reconciled()
+}
+
+// patchStatusSchedules persists the per-schedule statuses rebuilt by the scheduler without changing the schedule phase.
+func (r *BackupScheduleReconciler) patchStatusSchedules(reqCtx intctrlutil.RequestCtx,
+	origin, backupSchedule *dpv1alpha1.BackupSchedule) error {
+	oldStatus := origin.Status.DeepCopy()
+	newStatus := backupSchedule.Status.DeepCopy()
+	if reflect.DeepEqual(*oldStatus, *newStatus) {
+		return nil
+	}
+	base := backupSchedule.DeepCopy()
+	base.Status = *oldStatus
+	backupSchedule.Status = *newStatus
+	if err := r.Client.Status().Patch(reqCtx.Ctx, backupSchedule, client.MergeFrom(base)); err != nil {
+		return err
+	}
+	return nil
 }
 
 // patchStatusFailed patches backup policy status phase to failed.

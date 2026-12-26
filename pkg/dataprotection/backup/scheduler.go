@@ -58,16 +58,28 @@ type Scheduler struct {
 }
 
 func (s *Scheduler) Schedule() error {
+	previousStatuses := s.BackupSchedule.Status.Schedules
 	s.BackupSchedule.Status.Schedules = nil
 	if err := s.validate(); err != nil {
 		return err
 	}
 
-	scheduleStatuses := make(map[string]dpv1alpha1.ScheduleStatus, len(s.BackupSchedule.Spec.Schedules))
+	schedules := s.BackupSchedule.Spec.Schedules
+	scheduleStatuses := make(map[string]dpv1alpha1.ScheduleStatus, len(schedules))
 	var scheduleErr, requeueErr error
-	for i := range s.BackupSchedule.Spec.Schedules {
-		schedulePolicy := &s.BackupSchedule.Spec.Schedules[i]
+	for i := range schedules {
+		schedulePolicy := &schedules[i]
 		name := schedulePolicy.GetScheduleName()
+		if err := s.validateSchedulePolicy(schedulePolicy); err != nil {
+			scheduleStatuses[name] = dpv1alpha1.ScheduleStatus{
+				Phase:         dpv1alpha1.ScheduleFailed,
+				FailureReason: err.Error(),
+			}
+			if scheduleErr == nil {
+				scheduleErr = err
+			}
+			continue
+		}
 		err := s.handleSchedulePolicy(i)
 		if err == nil {
 			scheduleStatuses[name] = dpv1alpha1.ScheduleStatus{Phase: dpv1alpha1.ScheduleRunning}
@@ -75,10 +87,16 @@ func (s *Scheduler) Schedule() error {
 		}
 		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeRequeue) {
 			scheduleStatuses[name] = dpv1alpha1.ScheduleStatus{Phase: dpv1alpha1.ScheduleRunning}
-			if requeueErr == nil {
-				requeueErr = err
+			requeueErr = err
+			for j := i + 1; j < len(schedules); j++ {
+				remaining := schedules[j].GetScheduleName()
+				if status, ok := previousStatuses[remaining]; ok {
+					scheduleStatuses[remaining] = status
+				} else {
+					scheduleStatuses[remaining] = dpv1alpha1.ScheduleStatus{Phase: dpv1alpha1.ScheduleRunning}
+				}
 			}
-			continue
+			break
 		}
 		scheduleStatuses[name] = dpv1alpha1.ScheduleStatus{
 			Phase:         dpv1alpha1.ScheduleFailed,
@@ -97,39 +115,26 @@ func (s *Scheduler) Schedule() error {
 
 // validate validates the backup schedule.
 func (s *Scheduler) validate() error {
-	methodInBackupPolicy := func(name string) *dpv1alpha1.BackupMethod {
-		for i, method := range s.BackupPolicy.Spec.BackupMethods {
-			if method.Name == name {
-				return &s.BackupPolicy.Spec.BackupMethods[i]
-			}
-		}
-		return nil
-	}
+	return dputils.ValidateScheduleNames(s.BackupSchedule.Spec.Schedules)
+}
 
-	// validate schedule names
-	if err := dputils.ValidateScheduleNames(s.BackupSchedule.Spec.Schedules); err != nil {
-		return err
+func (s *Scheduler) validateSchedulePolicy(schedulePolicy *dpv1alpha1.SchedulePolicy) error {
+	method := dputils.GetBackupMethodByName(schedulePolicy.BackupMethod, s.BackupPolicy)
+	if method == nil {
+		// backup method name is not in backup policy
+		return fmt.Errorf("backup method %s is not in backup policy %s/%s",
+			schedulePolicy.BackupMethod, s.BackupPolicy.Namespace, s.BackupPolicy.Name)
 	}
-
-	for _, sp := range s.BackupSchedule.Spec.Schedules {
-		method := methodInBackupPolicy(sp.BackupMethod)
-		if method == nil {
-			// backup method name is not in backup policy
-			return fmt.Errorf("backup method %s is not in backup policy %s/%s",
-				sp.BackupMethod, s.BackupPolicy.Namespace, s.BackupPolicy.Name)
+	// validate schedule parameters
+	if len(method.ActionSetName) > 0 && len(schedulePolicy.Parameters) > 0 {
+		actionSet, err := dputils.GetActionSetByName(s.RequestCtx, s.Client, method.ActionSetName)
+		if err != nil {
+			return err
 		}
-		// validate schedule parameters
-		if len(method.ActionSetName) > 0 && len(sp.Parameters) > 0 {
-			actionSet, err := dputils.GetActionSetByName(s.RequestCtx, s.Client, method.ActionSetName)
-			if err != nil {
-				return err
-			}
-			if err := dputils.ValidateParameters(actionSet, sp.Parameters, true); err != nil {
-				return fmt.Errorf("fails to validate parameters of backupMethod %s: %v", sp.BackupMethod, err)
-			}
+		if err := dputils.ValidateParameters(actionSet, schedulePolicy.Parameters, true); err != nil {
+			return fmt.Errorf("fails to validate parameters of backupMethod %s: %v", schedulePolicy.BackupMethod, err)
 		}
 	}
-
 	return nil
 }
 
@@ -495,7 +500,7 @@ func (s *Scheduler) reconfigure(schedulePolicy *dpv1alpha1.SchedulePolicy) error
 	updateParameterPairs := string(updateParameterPairsBytes)
 	if updateParameterPairs == lastAppliedConfigsMap[schedulePolicy.BackupMethod] {
 		// reconcile the config job if finished
-		return s.reconcileReconfigure(s.BackupSchedule)
+		return s.reconcileReconfigureWithParameters(s.BackupSchedule, parameters)
 	}
 	targets := dputils.GetBackupTargets(s.BackupPolicy, dputils.GetBackupMethodByName(schedulePolicy.BackupMethod, s.BackupPolicy))
 	if len(targets) == 0 {
@@ -566,11 +571,25 @@ func (s *Scheduler) reconfigure(schedulePolicy *dpv1alpha1.SchedulePolicy) error
 }
 
 func (s *Scheduler) reconcileReconfigure(backupSchedule *dpv1alpha1.BackupSchedule) error {
+	return s.reconcileReconfigureWithParameters(backupSchedule, nil)
+}
+
+func (s *Scheduler) reconcileReconfigureWithParameters(backupSchedule *dpv1alpha1.BackupSchedule,
+	parameters []opsv1alpha1.ParameterPair) error {
 	opsList := opsv1alpha1.OpsRequestList{}
 	if err := s.Client.List(s.Ctx, &opsList,
 		client.InNamespace(backupSchedule.Namespace),
 		client.MatchingLabels{dptypes.BackupScheduleLabelKey: backupSchedule.Name}); err != nil {
 		return err
+	}
+	if len(parameters) > 0 {
+		filtered := opsList.Items[:0]
+		for i := range opsList.Items {
+			if opsRequestHasParameters(&opsList.Items[i], parameters) {
+				filtered = append(filtered, opsList.Items[i])
+			}
+		}
+		opsList.Items = filtered
 	}
 	if len(opsList.Items) > 0 {
 		sort.Slice(opsList.Items, func(i, j int) bool {
@@ -585,6 +604,15 @@ func (s *Scheduler) reconcileReconfigure(backupSchedule *dpv1alpha1.BackupSchedu
 		}
 	}
 	return nil
+}
+
+func opsRequestHasParameters(ops *opsv1alpha1.OpsRequest, parameters []opsv1alpha1.ParameterPair) bool {
+	for i := range ops.Spec.Reconfigures {
+		if reflect.DeepEqual(ops.Spec.Reconfigures[i].Parameters, parameters) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Scheduler) buildCheckCommand(schedulePolicy *dpv1alpha1.SchedulePolicy) (string, error) {

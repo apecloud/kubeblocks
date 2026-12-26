@@ -46,7 +46,21 @@ import (
 	viper "github.com/apecloud/kubeblocks/pkg/viperx"
 )
 
-func TestBackupScheduleFailureIsolation(t *testing.T) {
+const (
+	continuousMethodA = "method-a"
+	continuousMethodB = "method-b"
+)
+
+type scheduleFailureTestEnv struct {
+	g          *WithT
+	ctx        context.Context
+	scheme     *runtime.Scheme
+	cli        client.Client
+	reconciler *BackupScheduleReconciler
+	req        ctrl.Request
+}
+
+func newScheduleFailureTestEnv(t *testing.T, objects ...client.Object) *scheduleFailureTestEnv {
 	g := NewWithT(t)
 	ctx := context.Background()
 
@@ -54,10 +68,10 @@ func TestBackupScheduleFailureIsolation(t *testing.T) {
 	oldClusterRole := viper.GetString(dptypes.CfgKeyWorkerClusterRoleName)
 	viper.Set(dptypes.CfgKeyWorkerServiceAccountName, "worker")
 	viper.Set(dptypes.CfgKeyWorkerClusterRoleName, "worker-role")
-	defer func() {
+	t.Cleanup(func() {
 		viper.Set(dptypes.CfgKeyWorkerServiceAccountName, oldServiceAccount)
 		viper.Set(dptypes.CfgKeyWorkerClusterRoleName, oldClusterRole)
-	}()
+	})
 
 	scheme := runtime.NewScheme()
 	g.Expect(corev1.AddToScheme(scheme)).To(Succeed())
@@ -66,13 +80,32 @@ func TestBackupScheduleFailureIsolation(t *testing.T) {
 	g.Expect(dpv1alpha1.AddToScheme(scheme)).To(Succeed())
 	g.Expect(opsv1alpha1.AddToScheme(scheme)).To(Succeed())
 
+	cli := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&dpv1alpha1.BackupSchedule{}, &dpv1alpha1.Backup{}).
+		WithObjects(objects...).
+		Build()
+	reconciler := &BackupScheduleReconciler{
+		Client:   cli,
+		Scheme:   scheme,
+		Recorder: record.NewFakeRecorder(10),
+	}
+	return &scheduleFailureTestEnv{
+		g:          g,
+		ctx:        ctx,
+		scheme:     scheme,
+		cli:        cli,
+		reconciler: reconciler,
+		req:        ctrl.Request{NamespacedName: client.ObjectKey{Namespace: "default", Name: "schedule"}},
+	}
+}
+
+func scheduleFailureTestObjects(methods ...string) (*dpv1alpha1.ActionSet, *dpv1alpha1.BackupPolicy, *kbappsv1.Cluster, *dpv1alpha1.BackupSchedule) {
 	const (
-		namespace         = "default"
-		policyName        = "policy"
-		scheduleName      = "schedule"
-		clusterName       = "cluster"
-		continuousMethodA = "method-a"
-		continuousMethodB = "method-b"
+		namespace    = "default"
+		policyName   = "policy"
+		scheduleName = "schedule"
+		clusterName  = "cluster"
 	)
 	actionSet := &dpv1alpha1.ActionSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "continuous-action"},
@@ -80,107 +113,121 @@ func TestBackupScheduleFailureIsolation(t *testing.T) {
 	}
 	policy := &dpv1alpha1.BackupPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: policyName, Namespace: namespace},
-		Spec: dpv1alpha1.BackupPolicySpec{
-			BackupMethods: []dpv1alpha1.BackupMethod{
-				{Name: continuousMethodA, ActionSetName: actionSet.Name},
-				{Name: continuousMethodB, ActionSetName: actionSet.Name},
-			},
-		},
-		Status: dpv1alpha1.BackupPolicyStatus{Phase: dpv1alpha1.AvailablePhase},
+		Status:     dpv1alpha1.BackupPolicyStatus{Phase: dpv1alpha1.AvailablePhase},
+	}
+	schedules := make([]dpv1alpha1.SchedulePolicy, 0, len(methods))
+	for _, method := range methods {
+		policy.Spec.BackupMethods = append(policy.Spec.BackupMethods,
+			dpv1alpha1.BackupMethod{Name: method, ActionSetName: actionSet.Name})
+		schedules = append(schedules, dpv1alpha1.SchedulePolicy{
+			Name:           method,
+			BackupMethod:   method,
+			Enabled:        pointer.Bool(true),
+			CronExpression: "0 0 * * *",
+		})
 	}
 	cluster := &kbappsv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: namespace},
 		Status:     kbappsv1.ClusterStatus{Phase: kbappsv1.RunningClusterPhase},
 	}
-	params := []opsv1alpha1.ParameterPair{{Key: "param", Value: pointer.String("value")}}
-	enableJSON, err := json.Marshal(map[string]map[string][]opsv1alpha1.ParameterPair{
-		"enable": {continuousMethodA: params},
-	})
-	g.Expect(err).ShouldNot(HaveOccurred())
-	paramsJSON, err := json.Marshal(params)
-	g.Expect(err).ShouldNot(HaveOccurred())
-	lastAppliedJSON, err := json.Marshal(map[string]string{continuousMethodA: string(paramsJSON)})
-	g.Expect(err).ShouldNot(HaveOccurred())
 	schedule := &dpv1alpha1.BackupSchedule{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      scheduleName,
 			Namespace: namespace,
 			UID:       "12345678",
-			Annotations: map[string]string{
-				dptypes.ReconfigureRefAnnotationKey:     string(enableJSON),
-				dptypes.LastAppliedConfigsAnnotationKey: string(lastAppliedJSON),
-			},
 		},
 		Spec: dpv1alpha1.BackupScheduleSpec{
 			BackupPolicyName: policyName,
-			Schedules: []dpv1alpha1.SchedulePolicy{
-				{
-					Name:           continuousMethodA,
-					BackupMethod:   continuousMethodA,
-					Enabled:        pointer.Bool(true),
-					CronExpression: "0 0 * * *",
-				},
-				{
-					Name:           continuousMethodB,
-					BackupMethod:   continuousMethodB,
-					Enabled:        pointer.Bool(true),
-					CronExpression: "0 0 * * *",
-				},
-			},
+			Schedules:        schedules,
 		},
 	}
-	failedOps := &opsv1alpha1.OpsRequest{
+	return actionSet, policy, cluster, schedule
+}
+
+func continuousBackupForSchedule(schedule *dpv1alpha1.BackupSchedule, method string) *dpv1alpha1.Backup {
+	return &dpv1alpha1.Backup{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:              "schedule-enable-1",
-			Namespace:         namespace,
+			Name:      dpbackup.GenerateCRNameByBackupSchedule(schedule, method),
+			Namespace: schedule.Namespace,
+			Labels: map[string]string{
+				constant.AppInstanceLabelKey:   "cluster",
+				dptypes.BackupScheduleLabelKey: schedule.Name,
+				dptypes.BackupTypeLabelKey:     string(dpv1alpha1.BackupTypeContinuous),
+			},
+		},
+		Spec: dpv1alpha1.BackupSpec{
+			BackupPolicyName: schedule.Spec.BackupPolicyName,
+			BackupMethod:     method,
+		},
+		Status: dpv1alpha1.BackupStatus{Phase: dpv1alpha1.BackupPhaseRunning},
+	}
+}
+
+func reconfigureAnnotations(g *WithT, enable map[string][]opsv1alpha1.ParameterPair, lastApplied map[string]string) map[string]string {
+	enableJSON, err := json.Marshal(map[string]map[string][]opsv1alpha1.ParameterPair{"enable": enable})
+	g.Expect(err).ShouldNot(HaveOccurred())
+	lastAppliedJSON, err := json.Marshal(lastApplied)
+	g.Expect(err).ShouldNot(HaveOccurred())
+	return map[string]string{
+		dptypes.ReconfigureRefAnnotationKey:     string(enableJSON),
+		dptypes.LastAppliedConfigsAnnotationKey: string(lastAppliedJSON),
+	}
+}
+
+func paramsJSON(g *WithT, params []opsv1alpha1.ParameterPair) string {
+	raw, err := json.Marshal(params)
+	g.Expect(err).ShouldNot(HaveOccurred())
+	return string(raw)
+}
+
+func scheduleOpsRequest(scheduleName, opsName string, phase opsv1alpha1.OpsPhase, params []opsv1alpha1.ParameterPair) *opsv1alpha1.OpsRequest {
+	return &opsv1alpha1.OpsRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              opsName,
+			Namespace:         "default",
 			Labels:            map[string]string{dptypes.BackupScheduleLabelKey: scheduleName},
 			CreationTimestamp: metav1.Now(),
 		},
-		Status: opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsFailedPhase},
-	}
-	newContinuousBackup := func(method string) *dpv1alpha1.Backup {
-		return &dpv1alpha1.Backup{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      dpbackup.GenerateCRNameByBackupSchedule(schedule, method),
-				Namespace: namespace,
-				Labels: map[string]string{
-					constant.AppInstanceLabelKey:   clusterName,
-					dptypes.BackupScheduleLabelKey: scheduleName,
-					dptypes.BackupTypeLabelKey:     string(dpv1alpha1.BackupTypeContinuous),
-				},
+		Spec: opsv1alpha1.OpsRequestSpec{
+			Type: opsv1alpha1.ReconfiguringType,
+			SpecificOpsRequest: opsv1alpha1.SpecificOpsRequest{
+				Reconfigures: []opsv1alpha1.Reconfigure{{Parameters: params}},
 			},
-			Spec: dpv1alpha1.BackupSpec{
-				BackupPolicyName: policyName,
-				BackupMethod:     method,
-			},
-			Status: dpv1alpha1.BackupStatus{Phase: dpv1alpha1.BackupPhaseRunning},
-		}
+		},
+		Status: opsv1alpha1.OpsRequestStatus{Phase: phase},
 	}
-	backupA := newContinuousBackup(continuousMethodA)
-	backupB := newContinuousBackup(continuousMethodB)
+}
 
-	cli := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithStatusSubresource(&dpv1alpha1.BackupSchedule{}, &dpv1alpha1.Backup{}).
-		WithObjects(actionSet, policy, cluster, schedule, failedOps, backupA, backupB).
-		Build()
-	reconciler := &BackupScheduleReconciler{
-		Client:   cli,
-		Scheme:   scheme,
-		Recorder: record.NewFakeRecorder(10),
-	}
-	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(schedule)}
-	_, err = reconciler.Reconcile(ctx, req)
+func TestBackupScheduleFailureIsolation(t *testing.T) {
+	actionSet, policy, cluster, schedule := scheduleFailureTestObjects(continuousMethodA, continuousMethodB)
+	g := NewWithT(t)
+	paramsA := []opsv1alpha1.ParameterPair{{Key: "param-a", Value: pointer.String("value-a")}}
+	paramsB := []opsv1alpha1.ParameterPair{{Key: "param-b", Value: pointer.String("value-b")}}
+	schedule.Annotations = reconfigureAnnotations(g,
+		map[string][]opsv1alpha1.ParameterPair{
+			continuousMethodA: paramsA,
+			continuousMethodB: paramsB,
+		},
+		map[string]string{
+			continuousMethodA: paramsJSON(g, paramsA),
+			continuousMethodB: paramsJSON(g, paramsB),
+		})
+	failedOps := scheduleOpsRequest(schedule.Name, "schedule-enable-1", opsv1alpha1.OpsFailedPhase, paramsA)
+	backupA := continuousBackupForSchedule(schedule, continuousMethodA)
+	backupB := continuousBackupForSchedule(schedule, continuousMethodB)
+
+	env := newScheduleFailureTestEnv(t, actionSet, policy, cluster, schedule, failedOps, backupA, backupB)
+	_, err := env.reconciler.Reconcile(env.ctx, env.req)
 	g.Expect(err).Should(HaveOccurred())
 
 	storedSchedule := &dpv1alpha1.BackupSchedule{}
-	g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(schedule), storedSchedule)).To(Succeed())
+	g.Expect(env.cli.Get(env.ctx, client.ObjectKeyFromObject(schedule), storedSchedule)).To(Succeed())
 	g.Expect(storedSchedule.Status.Phase).To(Equal(dpv1alpha1.BackupSchedulePhaseFailed))
 
-	reqCtx := intctrlutil.RequestCtx{Ctx: ctx}
-	g.Expect(validateContinuousBackup(backupA, reqCtx, cli)).ShouldNot(Succeed())
-	g.Expect(validateContinuousBackup(backupB, reqCtx, cli)).To(Succeed())
-	g.Expect(validateContinuousBackup(backupA, reqCtx, cli)).To(MatchError(ContainSubstring(failedOps.Name)))
+	reqCtx := intctrlutil.RequestCtx{Ctx: env.ctx}
+	g.Expect(validateContinuousBackup(backupA, reqCtx, env.cli)).ShouldNot(Succeed())
+	g.Expect(validateContinuousBackup(backupB, reqCtx, env.cli)).To(Succeed())
+	g.Expect(validateContinuousBackup(backupA, reqCtx, env.cli)).To(MatchError(ContainSubstring(failedOps.Name)))
 
 	g.Expect(storedSchedule.Status.Schedules).To(HaveKey(continuousMethodA))
 	g.Expect(storedSchedule.Status.Schedules[continuousMethodA].Phase).To(Equal(dpv1alpha1.ScheduleFailed))
@@ -190,14 +237,97 @@ func TestBackupScheduleFailureIsolation(t *testing.T) {
 	// A shared failure is still reported for every method.
 	sharedFailureSchedule := storedSchedule.DeepCopy()
 	sharedFailureSchedule.Spec.Schedules[1].Name = sharedFailureSchedule.Spec.Schedules[0].Name
-	g.Expect(cli.Update(ctx, sharedFailureSchedule)).To(Succeed())
-	_, err = reconciler.Reconcile(ctx, req)
+	g.Expect(env.cli.Update(env.ctx, sharedFailureSchedule)).To(Succeed())
+	_, err = env.reconciler.Reconcile(env.ctx, env.req)
 	g.Expect(err).Should(HaveOccurred())
 
 	storedSchedule = &dpv1alpha1.BackupSchedule{}
-	g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(schedule), storedSchedule)).To(Succeed())
+	g.Expect(env.cli.Get(env.ctx, client.ObjectKeyFromObject(schedule), storedSchedule)).To(Succeed())
 	g.Expect(storedSchedule.Status.Phase).To(Equal(dpv1alpha1.BackupSchedulePhaseFailed))
 	g.Expect(storedSchedule.Status.Schedules).To(BeEmpty())
-	g.Expect(validateContinuousBackup(backupA, reqCtx, cli)).ShouldNot(Succeed())
-	g.Expect(validateContinuousBackup(backupB, reqCtx, cli)).ShouldNot(Succeed())
+	g.Expect(validateContinuousBackup(backupA, reqCtx, env.cli)).ShouldNot(Succeed())
+	g.Expect(validateContinuousBackup(backupB, reqCtx, env.cli)).ShouldNot(Succeed())
+}
+
+func TestBackupScheduleRequeuePersistsPerScheduleStatus(t *testing.T) {
+	actionSet, policy, cluster, schedule := scheduleFailureTestObjects(continuousMethodA, continuousMethodB)
+	g := NewWithT(t)
+	paramsB := []opsv1alpha1.ParameterPair{{Key: "param-b", Value: pointer.String("value-b")}}
+	schedule.Annotations = reconfigureAnnotations(g,
+		map[string][]opsv1alpha1.ParameterPair{continuousMethodB: paramsB},
+		map[string]string{continuousMethodB: paramsJSON(g, paramsB)})
+	schedule.Status = dpv1alpha1.BackupScheduleStatus{
+		Phase: dpv1alpha1.BackupSchedulePhaseFailed,
+		Schedules: map[string]dpv1alpha1.ScheduleStatus{
+			continuousMethodA: {Phase: dpv1alpha1.ScheduleFailed, FailureReason: "stale failure"},
+			continuousMethodB: {Phase: dpv1alpha1.ScheduleRunning},
+		},
+	}
+	runningOps := scheduleOpsRequest(schedule.Name, "schedule-enable-2", opsv1alpha1.OpsRunningPhase, paramsB)
+	backupA := continuousBackupForSchedule(schedule, continuousMethodA)
+	backupB := continuousBackupForSchedule(schedule, continuousMethodB)
+
+	env := newScheduleFailureTestEnv(t, actionSet, policy, cluster, schedule, runningOps, backupA, backupB)
+	_, err := env.reconciler.Reconcile(env.ctx, env.req)
+	g.Expect(err).ShouldNot(HaveOccurred())
+
+	storedSchedule := &dpv1alpha1.BackupSchedule{}
+	g.Expect(env.cli.Get(env.ctx, client.ObjectKeyFromObject(schedule), storedSchedule)).To(Succeed())
+	g.Expect(storedSchedule.Status.Schedules).To(HaveKey(continuousMethodA))
+	g.Expect(storedSchedule.Status.Schedules[continuousMethodA].Phase).To(Equal(dpv1alpha1.ScheduleRunning))
+	g.Expect(storedSchedule.Status.Schedules).To(HaveKey(continuousMethodB))
+	g.Expect(storedSchedule.Status.Schedules[continuousMethodB].Phase).To(Equal(dpv1alpha1.ScheduleRunning))
+
+	reqCtx := intctrlutil.RequestCtx{Ctx: env.ctx}
+	g.Expect(validateContinuousBackup(backupA, reqCtx, env.cli)).To(Succeed())
+	g.Expect(validateContinuousBackup(backupB, reqCtx, env.cli)).To(Succeed())
+}
+
+func TestBackupScheduleValidationFailureIsolated(t *testing.T) {
+	actionSet, policy, cluster, schedule := scheduleFailureTestObjects(continuousMethodA)
+	g := NewWithT(t)
+	schedule.Spec.Schedules = append(schedule.Spec.Schedules, dpv1alpha1.SchedulePolicy{
+		Name:           "invalid-method",
+		BackupMethod:   "missing-method",
+		Enabled:        pointer.Bool(true),
+		CronExpression: "0 0 * * *",
+	})
+	backupA := continuousBackupForSchedule(schedule, continuousMethodA)
+	backupB := continuousBackupForSchedule(schedule, "missing-method")
+
+	env := newScheduleFailureTestEnv(t, actionSet, policy, cluster, schedule, backupA, backupB)
+	_, err := env.reconciler.Reconcile(env.ctx, env.req)
+	g.Expect(err).Should(HaveOccurred())
+
+	storedSchedule := &dpv1alpha1.BackupSchedule{}
+	g.Expect(env.cli.Get(env.ctx, client.ObjectKeyFromObject(schedule), storedSchedule)).To(Succeed())
+	g.Expect(storedSchedule.Status.Phase).To(Equal(dpv1alpha1.BackupSchedulePhaseFailed))
+	g.Expect(storedSchedule.Status.Schedules[continuousMethodA].Phase).To(Equal(dpv1alpha1.ScheduleRunning))
+	g.Expect(storedSchedule.Status.Schedules["invalid-method"].Phase).To(Equal(dpv1alpha1.ScheduleFailed))
+
+	reqCtx := intctrlutil.RequestCtx{Ctx: env.ctx}
+	g.Expect(validateContinuousBackup(backupA, reqCtx, env.cli)).To(Succeed())
+	g.Expect(validateContinuousBackup(backupB, reqCtx, env.cli)).ShouldNot(Succeed())
+}
+
+func TestValidateContinuousBackupChecksAllSchedulesForMethod(t *testing.T) {
+	actionSet, policy, cluster, schedule := scheduleFailureTestObjects(continuousMethodA)
+	schedule.Spec.Schedules = append(schedule.Spec.Schedules, dpv1alpha1.SchedulePolicy{
+		Name:           "second",
+		BackupMethod:   continuousMethodA,
+		Enabled:        pointer.Bool(true),
+		CronExpression: "0 0 * * *",
+	})
+	schedule.Status = dpv1alpha1.BackupScheduleStatus{
+		Phase: dpv1alpha1.BackupSchedulePhaseFailed,
+		Schedules: map[string]dpv1alpha1.ScheduleStatus{
+			continuousMethodA: {Phase: dpv1alpha1.ScheduleRunning},
+			"second":          {Phase: dpv1alpha1.ScheduleFailed, FailureReason: "second schedule failed"},
+		},
+	}
+	backup := continuousBackupForSchedule(schedule, continuousMethodA)
+	env := newScheduleFailureTestEnv(t, actionSet, policy, cluster, schedule)
+
+	reqCtx := intctrlutil.RequestCtx{Ctx: env.ctx}
+	env.g.Expect(validateContinuousBackup(backup, reqCtx, env.cli)).To(MatchError(ContainSubstring("second schedule failed")))
 }

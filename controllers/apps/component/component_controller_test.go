@@ -794,6 +794,18 @@ var _ = Describe("Component Controller", func() {
 				Expect(cm.Data).Should(HaveKeyWithValue(k, v))
 			}
 		})).Should(Succeed())
+
+		By("change only the data of the env ConfigMap, the controller should restore it")
+		Eventually(testapps.GetAndChangeObj(&testCtx, envCMKey, func(cm *corev1.ConfigMap) {
+			cm.Data = map[string]string{"UNEXPECTED": "true"}
+		})).Should(Succeed())
+		Eventually(testapps.CheckObj(&testCtx, envCMKey, func(g Gomega, cm *corev1.ConfigMap) {
+			_, envData := buildEnvVarsNData(targetEnvVars)
+			g.Expect(cm.Data).ShouldNot(HaveKey("UNEXPECTED"))
+			for k, v := range envData {
+				g.Expect(cm.Data).Should(HaveKeyWithValue(k, v))
+			}
+		})).Should(Succeed())
 	}
 
 	testCompReplicasLimit := func(compName, compDefName string) {

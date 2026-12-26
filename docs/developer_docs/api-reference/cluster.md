@@ -19679,8 +19679,8 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>ConfigHash is the applied configuration version. It is absent while a dynamic
-reload has invalidated the previous version and has not confirmed a new one.</p>
+<p>ConfigHash identifies the applied configuration. It is omitted while the applied
+configuration cannot be confirmed.</p>
 </td>
 </tr>
 <tr>
@@ -19694,8 +19694,9 @@ ReconfigureStatus
 </td>
 <td>
 <em>(Optional)</em>
-<p>Reconfigure reports an unsuccessful synchronous reload of the current target.
-It is cleared when the target changes or the configuration is applied.</p>
+<p>Reconfigure reports a failure or an unknown outcome of the synchronous reconfigure action
+for the current target. It is cleared when the action succeeds or the target changes.
+Its absence alone does not indicate that the configuration has been applied.</p>
 </td>
 </tr>
 </tbody>
@@ -21507,7 +21508,7 @@ Members with different priorities may update together.</p>
 (<em>Appears on:</em><a href="#workloads.kubeblocks.io/v1.ReconfigureStatus">ReconfigureStatus</a>)
 </p>
 <div>
-<p>ReconfigureResult describes the outcome of an unsuccessful reload.</p>
+<p>ReconfigureResult distinguishes a confirmed reconfigure action failure from an unknown outcome.</p>
 </div>
 <table>
 <thead>
@@ -21528,7 +21529,7 @@ Members with different priorities may update together.</p>
 (<em>Appears on:</em><a href="#workloads.kubeblocks.io/v1.InstanceConfigStatus">InstanceConfigStatus</a>)
 </p>
 <div>
-<p>ReconfigureStatus describes a reload error observed for one instance configuration.</p>
+<p>ReconfigureStatus describes a failure or an unknown outcome of a reconfigure action for one instance configuration.</p>
 </div>
 <table>
 <thead>
@@ -21546,7 +21547,7 @@ string
 </em>
 </td>
 <td>
-<p>ConfigHash identifies the configuration content passed to the action.</p>
+<p>ConfigHash identifies the target configuration for the reconfigure action.</p>
 </td>
 </tr>
 <tr>
@@ -21583,7 +21584,7 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Message describes the reconfigure error.</p>
+<p>Message describes the error.</p>
 </td>
 </tr>
 </tbody>

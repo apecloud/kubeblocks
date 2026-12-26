@@ -13968,23 +13968,24 @@ spec:
                         properties:
                           configHash:
                             description: |-
-                              ConfigHash is the applied configuration version. It is absent while a dynamic
-                              reload has invalidated the previous version and has not confirmed a new one.
+                              ConfigHash identifies the applied configuration. It is omitted while the applied
+                              configuration cannot be confirmed.
                             type: string
                           name:
                             description: The name of the config.
                             type: string
                           reconfigure:
                             description: |-
-                              Reconfigure reports an unsuccessful synchronous reload of the current target.
-                              It is cleared when the target changes or the configuration is applied.
+                              Reconfigure reports a failure or an unknown outcome of the synchronous reconfigure action
+                              for the current target. It is cleared when the action succeeds or the target changes.
+                              Its absence alone does not indicate that the configuration has been applied.
                             properties:
                               configHash:
-                                description: ConfigHash identifies the configuration
-                                  content passed to the action.
+                                description: ConfigHash identifies the target configuration
+                                  for the reconfigure action.
                                 type: string
                               message:
-                                description: Message describes the reconfigure error.
+                                description: Message describes the error.
                                 type: string
                               reason:
                                 description: Reason is a machine-readable cause of

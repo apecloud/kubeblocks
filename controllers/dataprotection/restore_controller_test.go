@@ -790,6 +790,70 @@ func mockBackupForRestore(
 	return backup
 }
 
+func TestRestoreFailsWhenOneOfTheJobsHasFailed(t *testing.T) {
+	const actionName = "postReady-0"
+	for name, tt := range map[string]struct {
+		recorded dpv1alpha1.RestoreActionStatus
+		last     batchv1.JobConditionType
+		expected dpv1alpha1.RestorePhase
+	}{
+		"all jobs completed":    {dpv1alpha1.RestoreActionCompleted, batchv1.JobComplete, dpv1alpha1.RestorePhaseCompleted},
+		"only the first failed": {dpv1alpha1.RestoreActionFailed, batchv1.JobComplete, dpv1alpha1.RestorePhaseFailed},
+		"only the last failed":  {dpv1alpha1.RestoreActionCompleted, batchv1.JobFailed, dpv1alpha1.RestorePhaseFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			actionSet := &dpv1alpha1.ActionSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "action-set"},
+				Spec: dpv1alpha1.ActionSetSpec{BackupType: dpv1alpha1.BackupTypeFull, Restore: &dpv1alpha1.RestoreActionSpec{
+					PostReady: []dpv1alpha1.ActionSpec{{Exec: &dpv1alpha1.ExecActionSpec{Command: []string{"load"}}}},
+				}},
+			}
+			backup := &dpv1alpha1.Backup{
+				ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: "default"},
+				Status: dpv1alpha1.BackupStatus{
+					Phase:        dpv1alpha1.BackupPhaseCompleted,
+					BackupMethod: &dpv1alpha1.BackupMethod{Name: "full", ActionSetName: actionSet.Name},
+					Target: &dpv1alpha1.BackupStatusTarget{BackupTarget: dpv1alpha1.BackupTarget{
+						PodSelector: &dpv1alpha1.PodSelector{Strategy: dpv1alpha1.PodSelectionStrategyAny},
+					}},
+				},
+			}
+			// one job for each target pod: the first one has finished in an earlier reconciliation, the last one finishes now.
+			lastJob := &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "job-1", Namespace: "default",
+					Labels: map[string]string{dprestore.DataProtectionRestoreLabelKey: "restore"}},
+				Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: tt.last, Status: corev1.ConditionTrue, Message: "done"}}},
+			}
+			restore := &dpv1alpha1.Restore{
+				ObjectMeta: metav1.ObjectMeta{Name: "restore", Namespace: "default", UID: "restore-uid", Finalizers: []string{dptypes.DataProtectionFinalizerName}},
+				Spec: dpv1alpha1.RestoreSpec{
+					Backup:             dpv1alpha1.BackupRef{Name: backup.Name, Namespace: backup.Namespace},
+					ServiceAccountName: "test-worker",
+					ReadyConfig: &dpv1alpha1.ReadyConfig{ExecAction: &dpv1alpha1.ExecAction{Target: dpv1alpha1.ExecActionTarget{
+						PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}},
+					}}},
+				},
+				Status: dpv1alpha1.RestoreStatus{
+					Phase:          dpv1alpha1.RestorePhaseRunning,
+					StartTimestamp: &metav1.Time{Time: time.Now()},
+					Actions: dpv1alpha1.RestoreStatusActions{PostReady: []dpv1alpha1.RestoreStatusAction{
+						{Name: actionName, BackupName: backup.Name, ObjectKey: dprestore.BuildJobKeyForActionStatus("job-0"), Status: tt.recorded},
+						{Name: actionName, BackupName: backup.Name, ObjectKey: dprestore.BuildJobKeyForActionStatus(lastJob.Name), Status: dpv1alpha1.RestoreActionProcessing},
+					}},
+				},
+			}
+			scheme := policyTestScheme(t)
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(restore).
+				WithObjects(actionSet, backup, lastJob, restore).Build()
+			r := &RestoreReconciler{Client: cli, Scheme: scheme, Recorder: record.NewFakeRecorder(20)}
+			_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(restore)})
+			require.NoError(t, err)
+			require.NoError(t, cli.Get(context.Background(), client.ObjectKeyFromObject(restore), restore))
+			require.Equal(t, tt.expected, restore.Status.Phase)
+		})
+	}
+}
+
 func policyTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	scheme := runtime.NewScheme()

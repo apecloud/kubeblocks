@@ -36,6 +36,30 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
 )
 
+type actionErrorHandler struct {
+	match  func(*proto.Action) bool
+	handle func(error) error
+}
+
+// Registered during package initialization and read-only while serving requests.
+var actionErrorHandlers []actionErrorHandler
+
+func registerActionErrorHandler(match func(*proto.Action) bool, handle func(error) error) {
+	actionErrorHandlers = append(actionErrorHandlers, actionErrorHandler{match: match, handle: handle})
+}
+
+func handleActionError(action *proto.Action, err error) error {
+	if action == nil {
+		return err
+	}
+	for _, handler := range actionErrorHandlers {
+		if handler.match(action) {
+			return handler.handle(err)
+		}
+	}
+	return err
+}
+
 func newActionService(logger logr.Logger, actions []proto.Action) (*actionService, error) {
 	sa := &actionService{
 		logger:  logger,
@@ -86,6 +110,7 @@ func (s *actionService) HandleRequest(ctx context.Context, payload []byte) ([]by
 	resp, err := s.handleRequest(ctx, req)
 	result := string(resp)
 	if err != nil {
+		err = handleActionError(s.actions[req.Action], err)
 		result = err.Error()
 	}
 	s.logger.Info("Action Executed", "action", req.Action, "result", result)
@@ -123,8 +148,9 @@ func (s *actionService) handleRequest(ctx context.Context, req *proto.ActionRequ
 	if req.Query && !action.NonBlocking {
 		return nil, errors.Wrap(proto.ErrBadRequest, "query requires a non-blocking action")
 	}
+	// HACK: pre-check for the reconfigure action
 	if !req.Query {
-		if err := checkReconfigureAction(ctx, action, req); err != nil {
+		if err := checkReconfigure(ctx, req); err != nil {
 			return nil, err
 		}
 	}
@@ -243,6 +269,14 @@ func startNonBlockingActionCall(ctx context.Context, action *proto.Action, param
 		noAttemptTimeout := int32(-1)
 		stdout, err := callActionWithRetryCap(
 			actionCtx, action, parameters, arguments, &noAttemptTimeout, retryPolicy, false)
+		if err != nil && errors.Is(actionCtx.Err(), context.DeadlineExceeded) {
+			var failure *execError
+			if errors.As(err, &failure) {
+				err = &execError{error: proto.ErrTimedOut, stderr: failure.stderr}
+			} else {
+				err = proto.ErrTimedOut
+			}
+		}
 		resultChan <- &asyncResult{
 			err:    err,
 			stdout: bytes.NewBuffer(stdout),
@@ -276,44 +310,32 @@ func callActionWithRetryCap(ctx context.Context, action *proto.Action, parameter
 
 func callActionWithRetryOnceCap(ctx context.Context, action *proto.Action, parameters map[string]string,
 	arguments []string, timeout *int32, retryPolicy *proto.RetryPolicy, capTimeout bool) ([]byte, error) {
-	if isReconfigureExec(action) {
-		return executeReconfigure(ctx, action, parameters, arguments, timeout, retryPolicy, capTimeout)
-	}
-	result := retryAction(ctx, action, parameters, arguments, timeout, retryPolicy, capTimeout)
-	if !capTimeout && result.err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return nil, proto.ErrTimedOut
-	}
-	return result.response()
-}
-
-func retryAction(ctx context.Context, action *proto.Action, parameters map[string]string,
-	arguments []string, timeout *int32, retryPolicy *proto.RetryPolicy, capTimeout bool) *asyncResult {
-	result := blockingCallActionWithTimeoutCap(ctx, action, parameters, arguments, timeout, capTimeout)
-	if result.err == nil || retryPolicy == nil || retryPolicy.MaxRetries <= 0 {
-		return result
+	output, err := blockingCallActionWithTimeoutCap(ctx, action, parameters, arguments, timeout, capTimeout)
+	if err == nil || retryPolicy == nil || retryPolicy.MaxRetries <= 0 {
+		return output, err
 	}
 
 	interval := retryPolicy.RetryInterval
 	for i := 0; i < retryPolicy.MaxRetries; i++ {
 		if err := ctx.Err(); err != nil {
-			return &asyncResult{err: err}
+			return nil, err
 		}
 		if interval > 0 {
 			select {
 			case <-ctx.Done():
-				return &asyncResult{err: ctx.Err()}
+				return nil, ctx.Err()
 			case <-time.After(interval):
 			}
 		}
 		if err := ctx.Err(); err != nil {
-			return &asyncResult{err: err}
+			return nil, err
 		}
-		result = blockingCallActionWithTimeoutCap(ctx, action, parameters, arguments, timeout, capTimeout)
-		if result.err == nil {
-			return result
+		output, err = blockingCallActionWithTimeoutCap(ctx, action, parameters, arguments, timeout, capTimeout)
+		if err == nil {
+			return output, nil
 		}
 	}
-	return result
+	return output, err
 }
 
 func validateActionArguments(action *proto.Action, arguments [][]string) error {

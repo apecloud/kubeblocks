@@ -500,7 +500,10 @@ func (s *Scheduler) reconfigure(schedulePolicy *dpv1alpha1.SchedulePolicy) error
 	updateParameterPairs := string(updateParameterPairsBytes)
 	if updateParameterPairs == lastAppliedConfigsMap[schedulePolicy.BackupMethod] {
 		// reconcile the config job if finished
-		return s.reconcileReconfigureWithParameters(s.BackupSchedule, parameters)
+		return s.reconcileReconfigure(s.BackupSchedule, reconfigureFilter{
+			method:     schedulePolicy.BackupMethod,
+			parameters: parameters,
+		})
 	}
 	targets := dputils.GetBackupTargets(s.BackupPolicy, dputils.GetBackupMethodByName(schedulePolicy.BackupMethod, s.BackupPolicy))
 	if len(targets) == 0 {
@@ -530,6 +533,7 @@ func (s *Scheduler) reconfigure(schedulePolicy *dpv1alpha1.SchedulePolicy) error
 			Namespace: s.BackupSchedule.Namespace,
 			Labels: map[string]string{
 				dptypes.BackupScheduleLabelKey: s.BackupSchedule.Name,
+				dptypes.BackupMethodLabelKey:   schedulePolicy.BackupMethod,
 			},
 		},
 		Spec: opsv1alpha1.OpsRequestSpec{
@@ -570,22 +574,24 @@ func (s *Scheduler) reconfigure(schedulePolicy *dpv1alpha1.SchedulePolicy) error
 	return intctrlutil.NewErrorf(intctrlutil.ErrorTypeRequeue, "requeue to waiting for ops %s finished.", ops.Name)
 }
 
-func (s *Scheduler) reconcileReconfigure(backupSchedule *dpv1alpha1.BackupSchedule) error {
-	return s.reconcileReconfigureWithParameters(backupSchedule, nil)
+type reconfigureFilter struct {
+	method     string
+	parameters []opsv1alpha1.ParameterPair
 }
 
-func (s *Scheduler) reconcileReconfigureWithParameters(backupSchedule *dpv1alpha1.BackupSchedule,
-	parameters []opsv1alpha1.ParameterPair) error {
+func (s *Scheduler) reconcileReconfigure(backupSchedule *dpv1alpha1.BackupSchedule,
+	filters ...reconfigureFilter) error {
 	opsList := opsv1alpha1.OpsRequestList{}
 	if err := s.Client.List(s.Ctx, &opsList,
 		client.InNamespace(backupSchedule.Namespace),
 		client.MatchingLabels{dptypes.BackupScheduleLabelKey: backupSchedule.Name}); err != nil {
 		return err
 	}
-	if len(parameters) > 0 {
+	if len(filters) > 0 && (filters[0].method != "" || len(filters[0].parameters) > 0) {
+		filter := filters[0]
 		filtered := opsList.Items[:0]
 		for i := range opsList.Items {
-			if opsRequestHasParameters(&opsList.Items[i], parameters) {
+			if opsRequestMatchesReconfigure(&opsList.Items[i], filter) {
 				filtered = append(filtered, opsList.Items[i])
 			}
 		}
@@ -606,9 +612,14 @@ func (s *Scheduler) reconcileReconfigureWithParameters(backupSchedule *dpv1alpha
 	return nil
 }
 
-func opsRequestHasParameters(ops *opsv1alpha1.OpsRequest, parameters []opsv1alpha1.ParameterPair) bool {
+func opsRequestMatchesReconfigure(ops *opsv1alpha1.OpsRequest, filter reconfigureFilter) bool {
+	if filter.method != "" {
+		if method, ok := ops.Labels[dptypes.BackupMethodLabelKey]; ok {
+			return method == filter.method
+		}
+	}
 	for i := range ops.Spec.Reconfigures {
-		if reflect.DeepEqual(ops.Spec.Reconfigures[i].Parameters, parameters) {
+		if reflect.DeepEqual(ops.Spec.Reconfigures[i].Parameters, filter.parameters) {
 			return true
 		}
 	}

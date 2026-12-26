@@ -84,8 +84,6 @@ func (r *BackupScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return *res, err
 	}
 
-	// the scheduler rebuilds the per-schedule statuses on every reconcile.
-	backupSchedule.Status.Schedules = nil
 	if err = r.handleSchedule(reqCtx, backupSchedule); err != nil {
 		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeRequeue) {
 			if patchErr := r.patchStatusSchedules(reqCtx, original, backupSchedule); patchErr != nil {
@@ -210,14 +208,17 @@ func (r *BackupScheduleReconciler) handleSchedule(
 	backupSchedule *dpv1alpha1.BackupSchedule) error {
 	backupPolicy, err := dputils.GetBackupPolicyByName(reqCtx, r.Client, backupSchedule.Spec.BackupPolicyName)
 	if err != nil {
+		backupSchedule.Status.Schedules = nil
 		return err
 	}
 	if err = r.patchScheduleMetadata(reqCtx, backupSchedule); err != nil {
+		backupSchedule.Status.Schedules = nil
 		return err
 	}
 	// TODO: update the mcMgr param
 	saName, err := EnsureWorkerServiceAccount(reqCtx, r.Client, backupSchedule.Namespace, nil)
 	if err != nil {
+		backupSchedule.Status.Schedules = nil
 		return err
 	}
 	scheduler := dpbackup.Scheduler{

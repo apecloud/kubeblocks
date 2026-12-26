@@ -86,9 +86,12 @@ func (r *BackupScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	if err = r.handleSchedule(reqCtx, backupSchedule); err != nil {
 		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeRequeue) {
+			if patchErr := r.patchStatusSchedules(reqCtx, original, backupSchedule); patchErr != nil {
+				return intctrlutil.CheckedRequeueWithError(patchErr, reqCtx.Log, "")
+			}
 			return intctrlutil.RequeueAfter(reconcileInterval, reqCtx.Log, "")
 		}
-		return r.patchStatusFailed(reqCtx, backupSchedule, "HandleBackupScheduleFailed", err)
+		return r.patchStatusFailed(reqCtx, original, backupSchedule, "HandleBackupScheduleFailed", err)
 	}
 
 	return r.patchStatusAvailable(reqCtx, original, backupSchedule)
@@ -137,40 +140,53 @@ func (r *BackupScheduleReconciler) deleteExternalResources(
 // patchStatusAvailable patches backup policy status phase to available.
 func (r *BackupScheduleReconciler) patchStatusAvailable(reqCtx intctrlutil.RequestCtx,
 	origin, backupSchedule *dpv1alpha1.BackupSchedule) (ctrl.Result, error) {
+	newStatus := backupSchedule.Status.DeepCopy()
 	if !reflect.DeepEqual(origin.Spec, backupSchedule.Spec) {
 		if err := r.Client.Update(reqCtx.Ctx, backupSchedule); err != nil {
 			return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "")
 		}
 	}
-	// update status phase
-	if backupSchedule.Status.Phase != dpv1alpha1.BackupSchedulePhaseAvailable ||
-		backupSchedule.Status.ObservedGeneration != backupSchedule.Generation {
-		patch := client.MergeFrom(backupSchedule.DeepCopy())
-		backupSchedule.Status.ObservedGeneration = backupSchedule.Generation
-		backupSchedule.Status.Phase = dpv1alpha1.BackupSchedulePhaseAvailable
-		backupSchedule.Status.FailureReason = ""
-		if err := r.Client.Status().Patch(reqCtx.Ctx, backupSchedule, patch); err != nil {
-			return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "")
-		}
+	newStatus.ObservedGeneration = backupSchedule.Generation
+	newStatus.Phase = dpv1alpha1.BackupSchedulePhaseAvailable
+	newStatus.FailureReason = ""
+	if err := r.patchStatusIfChanged(reqCtx, backupSchedule, origin.Status.DeepCopy(), newStatus); err != nil {
+		return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "")
 	}
 	return intctrlutil.Reconciled()
 }
 
+// patchStatusSchedules persists the per-schedule statuses rebuilt by the scheduler without changing the schedule phase.
+func (r *BackupScheduleReconciler) patchStatusSchedules(reqCtx intctrlutil.RequestCtx,
+	origin, backupSchedule *dpv1alpha1.BackupSchedule) error {
+	return r.patchStatusIfChanged(reqCtx, backupSchedule, origin.Status.DeepCopy(), backupSchedule.Status.DeepCopy())
+}
+
+// patchStatusIfChanged patches the status subresource when the status changed.
+func (r *BackupScheduleReconciler) patchStatusIfChanged(reqCtx intctrlutil.RequestCtx,
+	backupSchedule *dpv1alpha1.BackupSchedule,
+	oldStatus, newStatus *dpv1alpha1.BackupScheduleStatus) error {
+	if reflect.DeepEqual(*oldStatus, *newStatus) {
+		return nil
+	}
+	base := backupSchedule.DeepCopy()
+	base.Status = *oldStatus
+	backupSchedule.Status = *newStatus
+	return r.Client.Status().Patch(reqCtx.Ctx, backupSchedule, client.MergeFrom(base))
+}
+
 // patchStatusFailed patches backup policy status phase to failed.
 func (r *BackupScheduleReconciler) patchStatusFailed(reqCtx intctrlutil.RequestCtx,
-	backupSchedule *dpv1alpha1.BackupSchedule,
+	origin, backupSchedule *dpv1alpha1.BackupSchedule,
 	reason string,
 	err error) (ctrl.Result, error) {
 	if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeRequeue) {
 		return intctrlutil.RequeueAfter(reconcileInterval, reqCtx.Log, "")
 	}
-	backupScheduleDeepCopy := backupSchedule.DeepCopy()
-	backupSchedule.Status.Phase = dpv1alpha1.BackupSchedulePhaseFailed
-	backupSchedule.Status.FailureReason = err.Error()
-	if !reflect.DeepEqual(backupSchedule.Status, backupScheduleDeepCopy.Status) {
-		if patchErr := r.Client.Status().Patch(reqCtx.Ctx, backupSchedule, client.MergeFrom(backupScheduleDeepCopy)); patchErr != nil {
-			return intctrlutil.RequeueWithError(patchErr, reqCtx.Log, "")
-		}
+	newStatus := backupSchedule.Status.DeepCopy()
+	newStatus.Phase = dpv1alpha1.BackupSchedulePhaseFailed
+	newStatus.FailureReason = err.Error()
+	if patchErr := r.patchStatusIfChanged(reqCtx, backupSchedule, origin.Status.DeepCopy(), newStatus); patchErr != nil {
+		return intctrlutil.RequeueWithError(patchErr, reqCtx.Log, "")
 	}
 	r.Recorder.Event(backupSchedule, corev1.EventTypeWarning, reason, err.Error())
 	return intctrlutil.RequeueWithError(err, reqCtx.Log, "")
@@ -182,14 +198,17 @@ func (r *BackupScheduleReconciler) handleSchedule(
 	backupSchedule *dpv1alpha1.BackupSchedule) error {
 	backupPolicy, err := dputils.GetBackupPolicyByName(reqCtx, r.Client, backupSchedule.Spec.BackupPolicyName)
 	if err != nil {
+		backupSchedule.Status.Schedules = nil
 		return err
 	}
 	if err = r.patchScheduleMetadata(reqCtx, backupSchedule); err != nil {
+		backupSchedule.Status.Schedules = nil
 		return err
 	}
 	// TODO: update the mcMgr param
 	saName, err := EnsureWorkerServiceAccount(reqCtx, r.Client, backupSchedule.Namespace, nil)
 	if err != nil {
+		backupSchedule.Status.Schedules = nil
 		return err
 	}
 	scheduler := dpbackup.Scheduler{

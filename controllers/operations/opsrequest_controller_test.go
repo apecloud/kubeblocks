@@ -30,6 +30,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/golang/mock/gomock"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -60,6 +61,8 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	ctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/generics"
+	kbacli "github.com/apecloud/kubeblocks/pkg/kbagent/client"
+	kbagentproto "github.com/apecloud/kubeblocks/pkg/kbagent/proto"
 	kboperations "github.com/apecloud/kubeblocks/pkg/operations"
 	customops "github.com/apecloud/kubeblocks/pkg/operations/custom"
 	opsutil "github.com/apecloud/kubeblocks/pkg/operations/util"
@@ -1620,6 +1623,330 @@ func TestOpsRequestRetriesMissingDependency(t *testing.T) {
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
 		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
 	})
+}
+
+func pendingTargetOps(kind opsv1alpha1.OpsType) (*appsv1.Cluster, *opsv1alpha1.OpsRequest) {
+	cluster, ops := ownerTestObjects()
+	ops.Name = strings.ToLower(string(kind))
+	ops.UID = types.UID(ops.Name)
+	ops.Spec.Type = kind
+	ops.Labels[constant.OpsRequestTypeLabelKey] = string(kind)
+	ops.Status.Phase = opsv1alpha1.OpsPendingPhase
+	return cluster, ops
+}
+
+func TestOpsRequestRejectsStoppedTargets(t *testing.T) {
+	db := opsv1alpha1.ComponentOps{ComponentName: "db"}
+	aux := opsv1alpha1.ComponentOps{ComponentName: "aux"}
+	for _, kind := range []opsv1alpha1.OpsType{
+		opsv1alpha1.RestartType, opsv1alpha1.HorizontalScalingType, opsv1alpha1.VerticalScalingType,
+		opsv1alpha1.UpgradeType, opsv1alpha1.RebuildInstanceType, opsv1alpha1.SwitchoverType,
+	} {
+		t.Run(string(kind), func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			cluster, ops := pendingTargetOps(kind)
+			// The target is stopping while the Cluster still reports Running.
+			cluster.Spec.ComponentSpecs[0].Stop = ptr.To(true)
+			cluster.Spec.ComponentSpecs[0].Replicas = 2
+			cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: "aux", ComponentDef: "database", Replicas: 1})
+			switch kind {
+			case opsv1alpha1.RestartType:
+				ops.Spec.RestartList = []opsv1alpha1.ComponentOps{aux, db}
+			case opsv1alpha1.HorizontalScalingType:
+				ops.Spec.Force = true
+				ops.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{{
+					ComponentOps: db, ScaleOut: &opsv1alpha1.ScaleOut{ReplicaChanger: opsv1alpha1.ReplicaChanger{ReplicaChanges: ptr.To(int32(1))}},
+				}}
+			case opsv1alpha1.VerticalScalingType:
+				ops.Spec.Force, ops.Spec.EnqueueOnForce = true, true
+				ops.Spec.VerticalScalingList = []opsv1alpha1.VerticalScaling{{
+					ComponentOps: db, ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
+				}}
+			case opsv1alpha1.UpgradeType:
+				ops.Spec.PreConditionDeadlineSeconds = ptr.To(int32(60))
+				ops.Spec.Upgrade = &opsv1alpha1.Upgrade{Components: []opsv1alpha1.UpgradeComponent{{ComponentOps: db, ServiceVersion: ptr.To("2.0.0")}}}
+			case opsv1alpha1.RebuildInstanceType:
+				ops.Spec.Force = true
+				ops.Spec.RebuildFrom = []opsv1alpha1.RebuildInstance{{ComponentOps: db, Instances: []opsv1alpha1.Instance{{Name: "demo-db-0"}}, InPlace: true}}
+			case opsv1alpha1.SwitchoverType:
+				ops.Spec.SwitchoverList = []opsv1alpha1.Switchover{{ComponentName: "db", InstanceName: "demo-db-0"}}
+			}
+			def := testapps.NewComponentDefinitionFactory("database").SetDefaultSpec().GetObject()
+			// The fake client uses the namespace in the horizontal scaling validator's lookup.
+			def.Namespace = cluster.Namespace
+			r := ownerTestReconciler(t, cluster, ops, def)
+
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+			condition := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeValidated)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.Reason).To(Equal(opsv1alpha1.ReasonValidateFailed))
+			g.Expect(condition.Message).To(ContainSubstring(`"db"`))
+			g.Expect(ops.Status.StartTimestamp.IsZero()).To(BeTrue())
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+
+			// A later Start must be able to clear the stop intent.
+			_, start := pendingTargetOps(opsv1alpha1.StartType)
+			g.Expect(r.Create(ctx, start)).To(Succeed())
+			reconcileOwnerTest(t, r, start)
+			reconcileOwnerTest(t, r, start)
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(BeNil())
+		})
+	}
+}
+
+func TestOpsRequestRechecksShardingBeforeDispatch(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	cluster, ops := pendingTargetOps(opsv1alpha1.RestartType)
+	cluster.Spec.ComponentSpecs[0].Stop = ptr.To(true)
+	cluster.Spec.Shardings = []appsv1.ClusterSharding{{Name: "shards", Shards: 2, Template: appsv1.ClusterComponentSpec{ComponentDef: "database", Replicas: 1}}}
+	ops.Spec.Force = true
+	ops.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "shards"}}
+	ha := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ha", Namespace: cluster.Namespace, Annotations: map[string]string{"enable": "true"}}}
+	ops.Annotations = map[string]string{constant.DisableHAAnnotationKey: ha.Name}
+	r := ownerTestReconciler(t, cluster, ops, ha)
+
+	// An unrelated stopped component does not block the sharding.
+	reconcileOwnerTest(t, r, ops)
+	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+	g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+	cluster.Spec.Shardings[0].Template.Stop = ptr.To(true)
+	g.Expect(r.Update(ctx, cluster)).To(Succeed())
+	reconcileOwnerTest(t, r, ops)
+	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+	g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ha), ha)).To(Succeed())
+	g.Expect(ha.Annotations["enable"]).To(Equal("true"))
+	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+	g.Expect(cluster.Spec.Shardings[0].Template.Annotations).NotTo(HaveKey(constant.RestartAnnotationKey))
+	g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+}
+
+func TestOpsRequestWaitsForStartBeforeCheckingTarget(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		t.Run(fmt.Sprintf("force=%t", force), func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			cluster, start := pendingTargetOps(opsv1alpha1.StartType)
+			cluster.Spec.ComponentSpecs[0].Stop = ptr.To(true)
+			cluster.Status.Phase = appsv1.StoppedClusterPhase
+			cluster.Status.Components["db"] = appsv1.ClusterComponentStatus{Phase: appsv1.StoppedComponentPhase}
+			_, restart := pendingTargetOps(opsv1alpha1.RestartType)
+			restart.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "db"}}
+			if force {
+				// Bypass the queue, but still wait for the explicit prerequisite.
+				restart.Spec.Force = true
+				restart.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: start.Name}
+			}
+			r := ownerTestReconciler(t, cluster, start, restart)
+			step := func(op *opsv1alpha1.OpsRequest, phase opsv1alpha1.OpsPhase) {
+				t.Helper()
+				reconcileOwnerTest(t, r, op)
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(op), op)).To(Succeed())
+				g.Expect(op.Status.Phase).To(Equal(phase))
+			}
+			step(start, opsv1alpha1.OpsCreatingPhase)
+			step(restart, opsv1alpha1.OpsPendingPhase)
+			step(start, opsv1alpha1.OpsRunningPhase)
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(BeNil())
+			cluster.Status.Phase = appsv1.RunningClusterPhase
+			cluster.Status.ObservedGeneration = cluster.Generation
+			cluster.Status.Components["db"] = appsv1.ClusterComponentStatus{Phase: appsv1.RunningComponentPhase, UpToDate: true, ObservedGeneration: cluster.Generation}
+			g.Expect(r.Status().Update(ctx, cluster)).To(Succeed())
+			its := &workloads.InstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "demo-db", Namespace: cluster.Namespace}}
+			its.Status.InstanceStatus = []workloads.InstanceStatus{{
+				PodName: "demo-db-0", DesiredState: workloads.InstanceDesiredStateActive, CurrentState: workloads.InstanceCurrentStatePresent,
+				UpToDate: true, Ready: true, Available: true,
+			}}
+			g.Expect(r.Create(ctx, its)).To(Succeed())
+			step(start, opsv1alpha1.OpsSucceedPhase)
+			for i := 0; i < 3 && restart.Status.Phase != opsv1alpha1.OpsRunningPhase; i++ {
+				reconcileOwnerTest(t, r, restart)
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(restart), restart)).To(Succeed())
+			}
+			g.Expect(restart.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		})
+	}
+}
+
+func TestOpsRequestSwitchoverResolvesStoppedShard(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	cluster, ops := pendingTargetOps(opsv1alpha1.SwitchoverType)
+	cluster.Spec.Shardings = []appsv1.ClusterSharding{{Name: "shards", Shards: 2, Template: appsv1.ClusterComponentSpec{
+		ComponentDef: "database", Replicas: 2, Stop: ptr.To(true),
+	}}}
+	ops.Spec.SwitchoverList = []opsv1alpha1.Switchover{
+		{ComponentObjectName: "demo-shards-xyz", InstanceName: "demo-shards-xyz-0"},
+		{ComponentObjectName: "demo-shards-abc", InstanceName: "demo-shards-abc-0"},
+	}
+	ops.Spec.TimeoutSeconds = ptr.To(int32(60))
+	ha := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ha", Namespace: cluster.Namespace, Annotations: map[string]string{"enable": "true"}}}
+	ops.Annotations = map[string]string{constant.DisableHAAnnotationKey: ha.Name}
+	def := testapps.NewComponentDefinitionFactory("database").SetDefaultSpec().SetLifecycleAction("Switchover", testapps.NewLifecycleAction("switchover")).GetObject()
+	r := ownerTestReconciler(t, cluster, ops, def, ha)
+
+	// Missing Component objects retry in Creating, where timeoutSeconds applies.
+	reconcileOwnerTest(t, r, ops)
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)})
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+	g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ha), ha)).To(Succeed())
+	g.Expect(ha.Annotations["enable"]).To(Equal("true"))
+	// A stopped target takes precedence even if the first object is still missing.
+	comp := testapps.NewComponentFactory(cluster.Namespace, "demo-shards-abc", "database").
+		AddAppInstanceLabel(cluster.Name).AddAnnotations(constant.KBAppClusterUIDKey, string(cluster.UID)).
+		AddAppComponentLabel("shards-abc").AddLabels(constant.KBAppShardingNameLabelKey, "shards").GetObject()
+	g.Expect(r.Create(ctx, comp)).To(Succeed())
+	reconcileOwnerTest(t, r, ops)
+	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+	g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+	condition := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeValidated)
+	g.Expect(condition).NotTo(BeNil())
+	g.Expect(condition.Message).To(ContainSubstring(`"shards"`))
+}
+
+func TestOpsRequestSwitchoverKeepsPrecheckOrder(t *testing.T) {
+	g := NewWithT(t)
+	cluster, ops := pendingTargetOps(opsv1alpha1.SwitchoverType)
+	cluster.Spec.Shardings = []appsv1.ClusterSharding{{Name: "shards", Shards: 2, Template: appsv1.ClusterComponentSpec{
+		ComponentDef: "database", Replicas: 2,
+	}}}
+	ops.Spec.SwitchoverList = []opsv1alpha1.Switchover{
+		{ComponentName: "shards", InstanceName: "demo-shards-abc-0"},
+		{ComponentObjectName: "demo-missing", InstanceName: "demo-missing-0"},
+	}
+	ha := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ha", Namespace: cluster.Namespace, Annotations: map[string]string{"enable": "true"}}}
+	ops.Annotations = map[string]string{constant.DisableHAAnnotationKey: ha.Name}
+	r := ownerTestReconciler(t, cluster, ops, ha)
+	// The missing instance fails the first item before the unresolved second item can retry.
+	reconcileOwnerTest(t, r, ops)
+	reconcileOwnerTest(t, r, ops)
+	g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+	g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+	condition := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)
+	g.Expect(condition).NotTo(BeNil())
+	g.Expect(condition.Message).To(ContainSubstring("demo-shards-abc-0"))
+	g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(ha), ha)).To(Succeed())
+	g.Expect(ha.Annotations["enable"]).To(Equal("true"))
+	g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+	g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+}
+
+func TestOpsRequestSwitchoverPrechecksBeforeHA(t *testing.T) {
+	for _, next := range []string{"force stop", "delete", "retry"} {
+		t.Run(next, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			cluster, ops := pendingTargetOps(opsv1alpha1.SwitchoverType)
+			cluster.Spec.ComponentSpecs[0].Replicas = 2
+			def := testapps.NewComponentDefinitionFactory("database").SetDefaultSpec().
+				SetLifecycleAction("Switchover", testapps.NewLifecycleAction("switchover")).GetObject()
+			comp := testapps.NewComponentFactory(cluster.Namespace, "demo-db", def.Name).
+				AddAppInstanceLabel(cluster.Name).AddAppComponentLabel("db").AddAppManagedByLabel().
+				AddAnnotations(constant.KBAppClusterUIDKey, string(cluster.UID)).GetObject()
+			comp.Spec.Replicas = 2
+			source := testapps.NewPodFactory(cluster.Namespace, "demo-db-0").AddLabelsInMap(comp.Labels).GetObject()
+			candidate := testapps.NewPodFactory(cluster.Namespace, "demo-db-1").AddLabelsInMap(comp.Labels).AddRoleLabel(testapps.Follower).GetObject()
+			ops.Spec.SwitchoverList = []opsv1alpha1.Switchover{{ComponentName: "db", InstanceName: source.Name, CandidateName: candidate.Name}}
+			ha := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ha", Namespace: cluster.Namespace, Annotations: map[string]string{"enable": "true"}}}
+			ops.Annotations = map[string]string{constant.DisableHAAnnotationKey: ha.Name}
+			r := ownerTestReconciler(t, cluster, ops, def, comp, source, candidate, ha)
+			check := func(phase opsv1alpha1.OpsPhase, enabled string) {
+				t.Helper()
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+				g.Expect(ops.Status.Phase).To(Equal(phase))
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ha), ha)).To(Succeed())
+				g.Expect(ha.Annotations["enable"]).To(Equal(enabled))
+			}
+
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+			expectWaiting := func() {
+				t.Helper()
+				result, err := r.Reconcile(ctx, req)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+				check(opsv1alpha1.OpsCreatingPhase, "true")
+			}
+			setRole := func(role string) {
+				t.Helper()
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(source), source)).To(Succeed())
+				source.Labels[constant.RoleLabelKey] = role
+				g.Expect(r.Update(ctx, source)).To(Succeed())
+			}
+			reconcileOwnerTest(t, r, ops)
+			expectWaiting()
+			setRole(testapps.Leader)
+
+			agent := kbacli.NewMockClient(gomock.NewController(t))
+			kbacli.SetMockClient(agent, nil)
+			t.Cleanup(kbacli.UnsetMockClient)
+			base := r.Client.(client.WithWatch)
+			writeErr := errors.New("HA update unavailable")
+			r.Client = interceptor.NewClient(base, interceptor.Funcs{
+				Update: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if _, ok := obj.(*corev1.ConfigMap); ok {
+						return writeErr
+					}
+					return cli.Update(ctx, obj, opts...)
+				},
+			})
+			_, err := r.Reconcile(ctx, req)
+			g.Expect(err).To(MatchError(writeErr))
+			check(opsv1alpha1.OpsCreatingPhase, "true")
+			r.Client = base
+
+			switch next {
+			case "delete":
+				g.Expect(r.Delete(ctx, ops)).To(Succeed())
+				reconcileOwnerTest(t, r, ops)
+				g.Expect(apierrors.IsNotFound(r.Get(ctx, req.NamespacedName, ops))).To(BeTrue())
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+				g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+				return
+			case "force stop":
+				_, forceStop := pendingTargetOps(opsv1alpha1.StopType)
+				forceStop.Spec.Force = true
+				g.Expect(r.Create(ctx, forceStop)).To(Succeed())
+				reconcileOwnerTest(t, r, forceStop)
+				reconcileOwnerTest(t, r, forceStop)
+				reconcileOwnerTest(t, r, ops)
+				check(opsv1alpha1.OpsFailedPhase, "true")
+				condition := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeValidated)
+				g.Expect(condition).NotTo(BeNil())
+				g.Expect(condition.Reason).To(Equal(opsv1alpha1.ReasonValidateFailed))
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+				g.Expect(r.parseRunningOpsRequests(ctx, cluster)).To(ConsistOf(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(forceStop)}))
+				return
+			}
+
+			// The role can disappear again while the HA write is retried.
+			setRole("")
+			expectWaiting()
+			setRole(testapps.Leader)
+			reconcileOwnerTest(t, r, ops)
+			check(opsv1alpha1.OpsRunningPhase, "false")
+			agent.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, kbagentproto.ActionRequest) (kbagentproto.ActionResponse, error) {
+				check(opsv1alpha1.OpsRunningPhase, "false")
+				return kbagentproto.ActionResponse{}, nil
+			})
+			reconcileOwnerTest(t, r, ops)
+			check(opsv1alpha1.OpsRunningPhase, "false")
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(candidate), candidate)).To(Succeed())
+			candidate.Labels[constant.RoleLabelKey] = testapps.Leader
+			g.Expect(r.Update(ctx, candidate)).To(Succeed())
+			reconcileOwnerTest(t, r, ops)
+			check(opsv1alpha1.OpsSucceedPhase, "true")
+		})
+	}
 }
 
 func TestOpsRequestTimeoutBeforeActionRetry(t *testing.T) {

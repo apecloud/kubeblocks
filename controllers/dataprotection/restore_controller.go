@@ -342,9 +342,10 @@ func (r *RestoreReconciler) handleRunningPhase(reqCtx intctrlutil.RequestCtx, re
 		r.Recorder.Event(restore, corev1.EventTypeWarning, corev1.EventTypeWarning, err.Error())
 		return intctrlutil.RequeueAfter(reconcileInterval, reqCtx.Log, "")
 	}
-	// patch restore status if changes occur
 	if !reflect.DeepEqual(restoreMgr.OriginalRestore.Status, restoreMgr.Restore.Status) {
-		err = r.Client.Status().Patch(reqCtx.Ctx, restoreMgr.Restore, client.MergeFrom(restoreMgr.OriginalRestore))
+		// A merge patch replaces the action list, including any logs collected since we read the Restore.
+		patch := client.MergeFromWithOptions(restoreMgr.OriginalRestore, client.MergeFromWithOptimisticLock{})
+		err = r.Client.Status().Patch(reqCtx.Ctx, restoreMgr.Restore, patch)
 	}
 	if err != nil {
 		r.Recorder.Event(restore, corev1.EventTypeWarning, corev1.EventTypeWarning, err.Error())

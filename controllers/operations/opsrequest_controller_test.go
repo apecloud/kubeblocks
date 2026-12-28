@@ -376,7 +376,7 @@ var _ = Describe("OpsRequest Controller", func() {
 			Expect(podList.Items).Should(BeEmpty())
 		})
 
-		It("cleans deleted ops annotations and reconciles related ops requests", func() {
+		It("removes a deleted request from all Cluster queues", func() {
 			deletedOpsName := "deleted-ops"
 			firstCluster := &appsv1.Cluster{
 				ObjectMeta: metav1.ObjectMeta{
@@ -392,12 +392,11 @@ var _ = Describe("OpsRequest Controller", func() {
 				},
 			}
 			opsutil.SetOpsRequestToCluster(secondCluster, []opsv1alpha1.OpsRecorder{{Name: deletedOpsName, Type: opsv1alpha1.RestartType}})
-			relatedOps := testops.NewOpsRequestObj("related-ops", helperNamespace, helperClusterName, opsv1alpha1.RestartType)
 			invalid := &appsv1.Cluster{ObjectMeta: metav1.ObjectMeta{
 				Name: "invalid", Namespace: helperNamespace,
 				Annotations: map[string]string{constant.OpsRequestAnnotationKey: "invalid"},
 			}}
-			reconciler := newOpsRequestReconciler(firstCluster, invalid, secondCluster, relatedOps)
+			reconciler := newOpsRequestReconciler(firstCluster, invalid, secondCluster)
 
 			reqCtx := ctrlutil.RequestCtx{
 				Ctx: ctx,
@@ -416,17 +415,6 @@ var _ = Describe("OpsRequest Controller", func() {
 			opsSlice, err = opsutil.GetOpsRequestSliceFromCluster(fetchedCluster)
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(opsSlice).Should(BeEmpty())
-
-			sourceOps := testops.NewOpsRequestObj("source-ops", helperNamespace, helperClusterName, opsv1alpha1.RestartType)
-			sourceOps.ResourceVersion = "42"
-			sourceOps.Annotations = map[string]string{
-				constant.RelatedOpsAnnotationKey: "related-ops,missing-ops",
-			}
-			Expect(reconciler.annotateRelatedOps(reqCtx, sourceOps)).Should(Succeed())
-
-			fetchedOps := &opsv1alpha1.OpsRequest{}
-			Expect(reconciler.Client.Get(ctx, client.ObjectKeyFromObject(relatedOps), fetchedOps)).Should(Succeed())
-			Expect(fetchedOps.Annotations[constant.ReconcileAnnotationKey]).Should(Equal(sourceOps.ResourceVersion))
 		})
 
 		It("fetches clusters for supported ops requests and reports unsupported or missing targets", func() {
@@ -1008,7 +996,7 @@ var _ = Describe("OpsRequest Controller", func() {
 			return testops.CreateOpsRequest(ctx, testCtx, ops)
 		}
 
-		It("wakes a queued forced restart when its non-queued prerequisite is deleted", func() {
+		DescribeTable("wakes a queued forced restart when its non-queued prerequisite changes", func(deleted bool, want opsv1alpha1.OpsPhase) {
 			createMysqlCluster(3)
 			mockCompRunning(3, false)
 			first := createRestartOps(clusterObj.Name, 1)
@@ -1037,11 +1025,20 @@ var _ = Describe("OpsRequest Controller", func() {
 			running := opsv1alpha1.OpsRecorder{Name: first.Name, Type: first.Spec.Type}
 			expectQueue(running, opsv1alpha1.OpsRecorder{Name: earlier.Name, Type: earlier.Spec.Type, InQueue: true})
 
-			// Deletion does not produce a successful completion notification.
-			Expect(k8sClient.Delete(ctx, backup)).To(Succeed())
-			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(earlier))).Should(Equal(opsv1alpha1.OpsFailedPhase))
+			if deleted {
+				Expect(k8sClient.Delete(ctx, backup)).To(Succeed())
+			} else {
+				Eventually(testapps.ChangeObj(&testCtx, backup, func(op *opsv1alpha1.OpsRequest) {
+					op.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] = "missing"
+				})).Should(Succeed())
+				Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(backup))).Should(Equal(opsv1alpha1.OpsFailedPhase))
+			}
+			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(earlier))).Should(Equal(want))
 			expectQueue(running)
-		})
+		},
+			Entry("deletion", true, opsv1alpha1.OpsFailedPhase),
+			Entry("failure", false, opsv1alpha1.OpsCancelledPhase),
+		)
 
 		It("test opsRequest queue", func() {
 			By("create cluster and mock it to running")
@@ -1214,16 +1211,16 @@ var _ = Describe("OpsRequest Controller", func() {
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(exposeOps2))).Should(Equal(opsv1alpha1.OpsSucceedPhase))
 		})
 
-		It("test opsRequest timeout", func() {
+		It("releases a queued forced restart when scaling times out", func() {
 			By("create cluster and mock it to running")
 			replicas := int32(3)
 			createMysqlCluster(replicas)
 			mockCompRunning(replicas, false)
 
-			By("create a opsRequest and specified the timeoutSeconds to 1")
+			By("allow time to observe both queue records before scaling times out")
 			ops := testops.NewOpsRequestObj("restart-ops-1", testCtx.DefaultNamespace,
 				clusterObj.Name, opsv1alpha1.HorizontalScalingType)
-			ops.Spec.TimeoutSeconds = pointer.Int32(1)
+			ops.Spec.TimeoutSeconds = pointer.Int32(3)
 			ops.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{
 				{
 					ComponentOps: opsv1alpha1.ComponentOps{ComponentName: mysqlCompName},
@@ -1233,16 +1230,21 @@ var _ = Describe("OpsRequest Controller", func() {
 			testops.CreateOpsRequest(ctx, testCtx, ops)
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops))).Should(Equal(opsv1alpha1.OpsRunningPhase))
 
-			By("create a next opsRequest")
-			ops1 := createRestartOps(clusterObj.Name, 2, true)
-			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops1))).Should(Equal(opsv1alpha1.OpsPendingPhase))
+			restart := testops.NewOpsRequestObj("queued-restart", testCtx.DefaultNamespace, clusterObj.Name, opsv1alpha1.RestartType)
+			restart.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: mysqlCompName}}
+			restart.Spec.Force, restart.Spec.EnqueueOnForce = true, true
+			testops.CreateOpsRequest(ctx, testCtx, restart)
+			Eventually(testapps.CheckObj(&testCtx, clusterKey, func(g Gomega, cluster *appsv1.Cluster) {
+				queue, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(queue).To(Equal([]opsv1alpha1.OpsRecorder{
+					{Name: ops.Name, Type: ops.Spec.Type},
+					{Name: restart.Name, Type: restart.Spec.Type, InQueue: true},
+				}))
+			})).Should(Succeed())
 
-			By("mock timeout")
-			time.Sleep(time.Second)
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops))).Should(Equal(opsv1alpha1.OpsAbortedPhase))
-
-			By("expect for the next ops is running")
-			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops1))).ShouldNot(Equal(opsv1alpha1.OpsPendingPhase))
+			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(restart))).Should(Equal(opsv1alpha1.OpsRunningPhase))
 		})
 	})
 })
@@ -1271,6 +1273,7 @@ func ownerTestReconciler(t *testing.T, objects ...client.Object) *OpsRequestReco
 		}
 	}
 	return &OpsRequestReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&opsv1alpha1.OpsRequest{}, dependencyIndex, indexPendingDependencies).
 		WithStatusSubresource(&appsv1.Cluster{}, &opsv1alpha1.OpsRequest{}).WithObjects(objects...).Build(),
 		Scheme: scheme, Recorder: record.NewFakeRecorder(100)}
 }
@@ -1445,15 +1448,6 @@ func TestFailedQueueHeadOnlyCancelsExplicitDependents(t *testing.T) {
 	last.Name, last.UID = "stop-after-stop", "last"
 	last.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: dependent.Name}
 	r := ownerTestReconciler(t, cluster, head, backup, dependent, last, independent)
-	// Cancellation must still work when neither prerequisite can accept another annotation.
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		Update: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-			if op, ok := obj.(*opsv1alpha1.OpsRequest); ok && op.Annotations[constant.RelatedOpsAnnotationKey] != "" {
-				return fmt.Errorf("cannot register a waiter on %s", op.Name)
-			}
-			return cli.Update(ctx, obj, opts...)
-		},
-	})
 	step := func(op *opsv1alpha1.OpsRequest, phase opsv1alpha1.OpsPhase) {
 		t.Helper()
 		reconcileOwnerTest(t, r, op)
@@ -1500,100 +1494,48 @@ func TestFailedQueueHeadOnlyCancelsExplicitDependents(t *testing.T) {
 	g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(HaveValue(BeTrue()))
 }
 
-func TestOpsRequestWaitsOnlyForUnfinishedPrerequisites(t *testing.T) {
+func TestOpsRequestWakesOnCurrentPrerequisite(t *testing.T) {
 	g := NewWithT(t)
 	ctx := t.Context()
-	cluster, stop := ownerTestObjects()
-	stop.Status.Phase = opsv1alpha1.OpsPendingPhase
-	running := stop.DeepCopy()
-	running.Name, running.UID = "backup-running", "running"
-	running.Spec.Type = opsv1alpha1.BackupType
-	running.Labels[constant.OpsRequestTypeLabelKey] = string(running.Spec.Type)
-	running.Status.Phase = opsv1alpha1.OpsRunningPhase
-	done := running.DeepCopy()
-	done.Name, done.UID = "backup-done", "done"
-	done.Status.Phase = opsv1alpha1.OpsSucceedPhase
-	stop.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: running.Name + "," + done.Name}
-	r := ownerTestReconciler(t, cluster, stop, running, done)
+	cluster, _ := ownerTestObjects()
+	first := pendingQueueOps("first", opsv1alpha1.BackupType, "")
+	second := pendingQueueOps("second", opsv1alpha1.BackupType, "")
+	first.Status.Phase, second.Status.Phase = opsv1alpha1.OpsRunningPhase, opsv1alpha1.OpsRunningPhase
+	stop := pendingQueueOps("stop", opsv1alpha1.StopType, first.Name)
+	// An old registration may survive an upgrade and a subsequent dependency edit.
+	first.Annotations[constant.RelatedOpsAnnotationKey] = stop.Name
+	r := ownerTestReconciler(t, cluster, first, second, stop)
 	refresh := func(op *opsv1alpha1.OpsRequest) {
-		t.Helper()
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(op), op)).To(Succeed())
 	}
-
-	reconcileOwnerTest(t, r, stop)
 	reconcileOwnerTest(t, r, stop)
 	refresh(stop)
-	refresh(running)
-	refresh(done)
+	stop.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] = second.Name
+	g.Expect(r.Update(ctx, stop)).To(Succeed())
+	refresh(second)
+	version := second.ResourceVersion
+	reconcileOwnerTest(t, r, stop)
+	refresh(second)
+	g.Expect(second.ResourceVersion).To(Equal(version), "waiting must not write the prerequisite")
+	refresh(stop)
 	g.Expect(stop.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
-	g.Expect(running.Annotations[constant.RelatedOpsAnnotationKey]).To(Equal(stop.Name))
-	g.Expect(done.Annotations).NotTo(HaveKey(constant.RelatedOpsAnnotationKey))
-
-	running.Status.Phase = opsv1alpha1.OpsSucceedPhase
-	g.Expect(r.Status().Update(ctx, running)).To(Succeed())
-	reconcileOwnerTest(t, r, running)
+	version = stop.ResourceVersion
+	refresh(first)
+	first.Status.Phase = opsv1alpha1.OpsFailedPhase
+	g.Expect(r.Status().Update(ctx, first)).To(Succeed())
+	reconcileOwnerTest(t, r, first)
 	refresh(stop)
-	g.Expect(stop.Annotations[constant.ReconcileAnnotationKey]).To(Equal(running.ResourceVersion))
-	reconcileOwnerTest(t, r, stop)
+	g.Expect(stop.ResourceVersion).To(Equal(version), "completion must not write the former waiter")
+	g.Expect(dependentRequests(ctx, r.Client, first)).To(BeEmpty())
+
+	second.Status.Phase = opsv1alpha1.OpsSucceedPhase
+	g.Expect(r.Status().Update(ctx, second)).To(Succeed())
+	requests := dependentRequests(ctx, r.Client, second)
+	g.Expect(requests).To(ConsistOf(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(stop)}))
+	_, err := r.Reconcile(ctx, requests[0])
+	g.Expect(err).NotTo(HaveOccurred())
 	refresh(stop)
 	g.Expect(stop.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
-}
-
-func TestOpsRequestNotificationsStopAfterDependencyChange(t *testing.T) {
-	g := NewWithT(t)
-	ctx := t.Context()
-	cluster, stop := ownerTestObjects()
-	stop.Status.Phase = opsv1alpha1.OpsPendingPhase
-	backup := stop.DeepCopy()
-	backup.Name, backup.UID = "backup", "backup"
-	backup.Spec.Type = opsv1alpha1.BackupType
-	backup.Labels[constant.OpsRequestTypeLabelKey] = string(backup.Spec.Type)
-	backup.Spec.Backup = &opsv1alpha1.Backup{BackupPolicyName: "policy", BackupMethod: "snapshot"}
-	running := backup.DeepCopy()
-	running.Name, running.UID = "running", "running"
-	running.Status.Phase = opsv1alpha1.OpsRunningPhase
-	const dependsOn = constant.OpsDependentOnSuccessfulOpsAnnoKey
-	backup.Annotations = map[string]string{dependsOn: running.Name}
-	stop.Annotations = map[string]string{dependsOn: running.Name + "," + backup.Name}
-	r := ownerTestReconciler(t, cluster, stop, backup, running)
-	refresh := func(op *opsv1alpha1.OpsRequest) {
-		t.Helper()
-		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(op), op)).To(Succeed())
-	}
-	step := func(op *opsv1alpha1.OpsRequest, phase opsv1alpha1.OpsPhase) {
-		t.Helper()
-		reconcileOwnerTest(t, r, op)
-		refresh(op)
-		g.Expect(op.Status.Phase).To(Equal(phase), op.Name)
-	}
-	step(backup, opsv1alpha1.OpsPendingPhase)
-	step(stop, opsv1alpha1.OpsPendingPhase)
-	refresh(backup)
-	g.Expect(backup.Annotations[constant.RelatedOpsAnnotationKey]).To(Equal(stop.Name))
-
-	// Reverse the dependency while both requests are waiting. Backup still remembers Stop.
-	stop.Annotations[dependsOn] = running.Name
-	g.Expect(r.Update(ctx, stop)).To(Succeed())
-	step(stop, opsv1alpha1.OpsPendingPhase)
-	backup.Annotations[dependsOn] = stop.Name
-	g.Expect(r.Update(ctx, backup)).To(Succeed())
-	step(backup, opsv1alpha1.OpsPendingPhase)
-	refresh(stop)
-	stop.Spec.Cancel = true
-	g.Expect(r.Update(ctx, stop)).To(Succeed())
-	step(stop, opsv1alpha1.OpsCancelledPhase)
-	step(stop, opsv1alpha1.OpsCancelledPhase)
-	refresh(backup)
-	g.Expect(backup.Annotations[constant.ReconcileAnnotationKey]).To(Equal(stop.ResourceVersion))
-	step(backup, opsv1alpha1.OpsCancelledPhase)
-
-	// Replaying either completion must not trigger another round of notifications.
-	stopVersion, backupVersion := stop.ResourceVersion, backup.ResourceVersion
-	step(backup, opsv1alpha1.OpsCancelledPhase)
-	step(stop, opsv1alpha1.OpsCancelledPhase)
-	refresh(backup)
-	g.Expect(stop.ResourceVersion).To(Equal(stopVersion))
-	g.Expect(backup.ResourceVersion).To(Equal(backupVersion))
 }
 
 func TestOpsRequestRetriesMissingDependency(t *testing.T) {
@@ -2788,13 +2730,11 @@ func TestOpsQueueBreakCycleThroughNonQueuedRequest(t *testing.T) {
 	source := pendingQueueOps("source", opsv1alpha1.BackupType, "a")
 	other := pendingQueueOps("other", opsv1alpha1.StopType, "source")
 	other.Namespace = "other"
-	r := ownerTestReconciler(t)
-	r.Client = fake.NewClientBuilder().WithScheme(r.Scheme).WithIndex(&opsv1alpha1.OpsRequest{}, dependencyIndex, indexPendingDependencies).
-		WithStatusSubresource(&appsv1.Cluster{}, &opsv1alpha1.OpsRequest{}).WithObjects(cluster, a, middle, source, other).Build()
+	r := ownerTestReconciler(t, cluster, a, middle, source, other)
 	for _, op := range []*opsv1alpha1.OpsRequest{a, middle, source} {
 		reconcileOwnerTest(t, r, op)
 	}
-	requests := r.dependentRequests(t.Context(), source)
+	requests := dependentRequests(t.Context(), r.Client, source)
 	g.Expect(requests).To(ConsistOf(
 		reconcile.Request{NamespacedName: client.ObjectKeyFromObject(a)},
 		reconcile.Request{NamespacedName: client.ObjectKeyFromObject(middle)},
@@ -2807,7 +2747,7 @@ func TestOpsQueueBreakCycleThroughNonQueuedRequest(t *testing.T) {
 	g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(source), source)).To(Succeed())
 	delete(source.Annotations, constant.OpsDependentOnSuccessfulOpsAnnoKey)
 	g.Expect(r.Update(t.Context(), source)).To(Succeed())
-	for _, req := range r.dependentRequests(t.Context(), source) {
+	for _, req := range dependentRequests(t.Context(), r.Client, source) {
 		_, err := r.Reconcile(t.Context(), req)
 		g.Expect(err).NotTo(HaveOccurred())
 	}
@@ -2826,10 +2766,21 @@ func TestOpsQueueForcedPrerequisiteDoesNotAbortDependent(t *testing.T) {
 	restart.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "db"}}
 	stop := pendingQueueOps("stop", opsv1alpha1.StopType, "")
 	stop.Spec.Force = true
-	r := ownerTestReconciler(t, cluster, restart, stop)
+	expose := queueTestExpose()
+	r := ownerTestReconciler(t, cluster, restart, stop, expose)
 	// The later Stop must leave its explicit successor queued.
 	reconcileOwnerTest(t, r, restart)
 	reconcileOwnerTest(t, r, stop)
+	reconcileOwnerTest(t, r, expose)
+	// Expose is in a different queue. Its availability must not affect Stop.Action.
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*opsv1alpha1.OpsRequest); ok && key.Name == expose.Name {
+				return errors.New("unrelated Expose unavailable")
+			}
+			return cli.Get(ctx, key, obj, opts...)
+		},
+	})
 	reconcileOwnerTest(t, r, stop)
 	g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(stop), stop)).To(Succeed())
 	g.Expect(stop.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
@@ -2841,6 +2792,7 @@ func TestOpsQueueForcedPrerequisiteDoesNotAbortDependent(t *testing.T) {
 	g.Expect(queue).To(Equal([]opsv1alpha1.OpsRecorder{
 		{Name: restart.Name, Type: restart.Spec.Type, InQueue: true},
 		{Name: stop.Name, Type: stop.Spec.Type},
+		{Name: expose.Name, Type: expose.Spec.Type, QueueBySelf: true},
 	}))
 }
 
@@ -3189,9 +3141,7 @@ func TestOpsQueueBackupEditWakesVolumeWithoutQueueWrite(t *testing.T) {
 	first := pendingQueueOps("first", opsv1alpha1.StopType, backup.Name)
 	volume := queueTestVolume(cluster, "volume", "")
 
-	r := ownerTestReconciler(t)
-	r.Client = fake.NewClientBuilder().WithScheme(r.Scheme).WithIndex(&opsv1alpha1.OpsRequest{}, dependencyIndex, indexPendingDependencies).
-		WithStatusSubresource(&appsv1.Cluster{}, &opsv1alpha1.OpsRequest{}).WithObjects(cluster, restart, first, volume, backup).Build()
+	r := ownerTestReconciler(t, cluster, restart, first, volume, backup)
 	for _, op := range []*opsv1alpha1.OpsRequest{restart, restart, first, volume} {
 		reconcileOwnerTest(t, r, op)
 	}
@@ -3204,7 +3154,7 @@ func TestOpsQueueBackupEditWakesVolumeWithoutQueueWrite(t *testing.T) {
 	reconcileOwnerTest(t, r, first)
 	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
 	g.Expect(cluster.ResourceVersion).To(Equal(rv))
-	requests := r.dependentRequests(ctx, backup)
+	requests := dependentRequests(ctx, r.Client, backup)
 	g.Expect(requests).To(ContainElement(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(volume)}))
 	for _, req := range requests {
 		_, err := r.Reconcile(ctx, req)

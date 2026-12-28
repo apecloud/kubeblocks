@@ -255,7 +255,7 @@ var _ = Describe("OpsUtil functions", func() {
 			Expect(remaining).To(Equal(opsSlice[1:]))
 		})
 
-		It("Test opsRequest dependency", func() {
+		DescribeTable("a forced request waits for its prerequisite", func(result, expected opsv1alpha1.OpsPhase) {
 			By("init operations resources ")
 			reqCtx := intctrlutil.RequestCtx{Ctx: testCtx.Ctx}
 			opsRes, _, _ := initOperationsResources(compDefName, clusterName)
@@ -272,44 +272,31 @@ var _ = Describe("OpsUtil functions", func() {
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(opsRes.OpsRequest.Status.Phase).Should(Equal(opsv1alpha1.OpsCreatingPhase))
 
-			By("create another horizontal opsRequest with force flag and dependent the first opsRequest")
-			ops2 := createHorizontalScaling(clusterName, opsv1alpha1.HorizontalScaling{
+			ops2 := testops.NewOpsRequestObj("forced-"+testCtx.GetRandomStr(), testCtx.DefaultNamespace, clusterName, opsv1alpha1.HorizontalScalingType)
+			ops2.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{{
 				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: defaultCompName},
-				ScaleOut: &opsv1alpha1.ScaleOut{
-					ReplicaChanger: opsv1alpha1.ReplicaChanger{ReplicaChanges: pointer.Int32(1)},
-				},
-			}, false)
+				ScaleOut:     &opsv1alpha1.ScaleOut{ReplicaChanger: opsv1alpha1.ReplicaChanger{ReplicaChanges: pointer.Int32(1)}},
+			}}
 			ops2.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: ops1.Name}
 			ops2.Spec.Force = true
+			ops2 = testops.CreateOpsRequest(ctx, testCtx, ops2)
+			ops2.Status.Phase = opsv1alpha1.OpsPendingPhase
 			opsRes.OpsRequest = ops2
 			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			Expect(opsRes.OpsRequest.Status.Phase).Should(Equal(opsv1alpha1.OpsPendingPhase))
-			// expect the dependent ops has been annotated
-			Eventually(testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(ops1), func(g Gomega, ops *opsv1alpha1.OpsRequest) {
-				g.Expect(ops.Annotations[constant.RelatedOpsAnnotationKey]).Should(Equal(ops2.Name))
-			})).Should(Succeed())
+			Expect(opsRes.OpsRequest.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
 
-			By("expect for the ops is Creating when dependent ops is succeed")
-			Expect(testapps.ChangeObjStatus(&testCtx, ops1, func() {
-				ops1.Status.Phase = opsv1alpha1.OpsSucceedPhase
-			})).Should(Succeed())
-
+			opsRes.OpsRequest = ops1
+			Expect(PatchOpsStatus(reqCtx.Ctx, k8sClient, opsRes, result)).To(Succeed())
+			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops1))).Should(Equal(result))
+			opsRes.OpsRequest = ops2
 			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			Expect(opsRes.OpsRequest.Status.Phase).Should(Equal(opsv1alpha1.OpsCreatingPhase))
-
-			By("expect for the ops is Cancelled when dependent ops is Failed")
-			Expect(testapps.ChangeObjStatus(&testCtx, ops1, func() {
-				ops1.Status.Phase = opsv1alpha1.OpsFailedPhase
-			})).Should(Succeed())
-
-			ops2.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: ops1.Name}
-			ops2.Status.Phase = opsv1alpha1.OpsPendingPhase
-			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
-			Expect(err).ShouldNot(HaveOccurred())
-			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops2))).Should(Equal(opsv1alpha1.OpsCancelledPhase))
-		})
+			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops2))).Should(Equal(expected))
+		},
+			Entry("success", opsv1alpha1.OpsSucceedPhase, opsv1alpha1.OpsCreatingPhase),
+			Entry("failure", opsv1alpha1.OpsFailedPhase, opsv1alpha1.OpsCancelledPhase),
+		)
 
 		It("Test EnqueueOnForce=true", func() {
 			By("init operations resources ")

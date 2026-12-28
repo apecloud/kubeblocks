@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -83,17 +84,19 @@ func admitOpsRequest(ctx context.Context, cli client.Client, res *OpsResource, b
 		}
 	}
 
-	deps, err := forAdmission.pendingDependencies(ctx, cli, res, queue)
+	deps := forAdmission.graph(cli, res, queue)
+	node, err := deps.visit(ctx, op, nil)
 	if err != nil {
 		return false, err
 	}
-	node := deps[op.Name]
-	blocked := node.blocked
+	wait := node.waiting
 	if index >= 0 {
-		if queue[index].InQueue && !blocked {
-			blocked = queueBlocked(queue, index, deps)
+		if !wait && queue[index].InQueue {
+			if err := deps.loadQueue(ctx); err != nil {
+				return false, err
+			}
+			wait = queueBlocked(queue, index, deps.nodes)
 		}
-		wait := blocked || len(node.unfinished) > 0
 		if added || queue[index].InQueue != wait {
 			queue[index].InQueue = wait
 			if err := opsutil.UpdateClusterOpsAnnotations(ctx, cli, res.Cluster, queue); err != nil {
@@ -101,7 +104,7 @@ func admitOpsRequest(ctx context.Context, cli client.Client, res *OpsResource, b
 			}
 		}
 	}
-	if blocked {
+	if wait {
 		return false, nil
 	}
 	return node.checkPrerequisites(ctx, cli, res)
@@ -207,90 +210,97 @@ func (purpose dependencyPurpose) readPrerequisites(ctx context.Context, reader c
 }
 
 type queueDependencies struct {
-	op         *opsv1alpha1.OpsRequest
-	before     sets.Set[string] // transitive predecessors in this Cluster's queue
-	blocked    bool             // in a cycle or waiting for one
-	unfinished []*opsv1alpha1.OpsRequest
-	failed     *opsv1alpha1.OpsRequest
-	missing    error
+	op           *opsv1alpha1.OpsRequest
+	before       sets.Set[string] // transitive predecessors in this Cluster's queue
+	waitsOnCycle bool             // in a cycle or waiting for one
+	waiting      bool             // at least one unfinished direct prerequisite
+	failed       *opsv1alpha1.OpsRequest
+	missing      error
+}
+
+// One traversal per reconciliation. A nil node marks the active path.
+type dependencyGraph struct {
+	purpose dependencyPurpose
+	reader  client.Reader
+	res     *OpsResource
+	queue   []opsv1alpha1.OpsRecorder
+	nodes   map[string]*queueDependencies
+}
+
+func (purpose dependencyPurpose) graph(reader client.Reader, res *OpsResource, queue []opsv1alpha1.OpsRecorder) *dependencyGraph {
+	return &dependencyGraph{purpose: purpose, reader: reader, res: res, queue: queue, nodes: make(map[string]*queueDependencies)}
 }
 
 // A started operation still precedes its waiters, but no longer waits on
 // its own prerequisites. Follow Pending operations even outside the queue.
-func (purpose dependencyPurpose) pendingDependencies(ctx context.Context, reader client.Reader, res *OpsResource, queue []opsv1alpha1.OpsRecorder) (map[string]*queueDependencies, error) {
-	current := res.OpsRequest
-	nodes := make(map[string]*queueDependencies)
-	var path []string
-	var visit func(*opsv1alpha1.OpsRequest) (*queueDependencies, error)
-	visit = func(op *opsv1alpha1.OpsRequest) (*queueDependencies, error) {
-		name := op.Name
-		if node, seen := nodes[name]; seen {
-			if node == nil {
-				// A back edge to our root proves membership. A cycle farther
-				// upstream only blocks us, and its members report it themselves.
-				if name == current.Name && res.Recorder != nil {
-					res.Recorder.Eventf(current, corev1.EventTypeWarning, "CircularDependency",
-						"Circular dependency detected: %s -> %s", strings.Join(path, " -> "), name)
-				}
-				return &queueDependencies{blocked: true}, nil
+func (g *dependencyGraph) visit(ctx context.Context, op *opsv1alpha1.OpsRequest, path []string) (*queueDependencies, error) {
+	name := op.Name
+	if node, seen := g.nodes[name]; seen {
+		if node == nil {
+			// A back edge to our root proves membership. A cycle farther
+			// upstream only blocks us, and its members report it themselves.
+			if name == g.res.OpsRequest.Name && g.res.Recorder != nil {
+				g.res.Recorder.Eventf(g.res.OpsRequest, corev1.EventTypeWarning, "CircularDependency",
+					"Circular dependency detected: %s -> %s", strings.Join(path, " -> "), name)
 			}
-			return node, nil
+			return &queueDependencies{waitsOnCycle: true}, nil
 		}
-		node := &queueDependencies{op: op, before: sets.New[string]()}
-		nodes[name] = node
-		if op.Status.Phase != "" && op.Status.Phase != opsv1alpha1.OpsPendingPhase {
-			return node, nil
-		}
-		// Only the owner applies cancellation or validation errors after admission.
-		var err error
-		node.unfinished, node.failed, err = purpose.readPrerequisites(ctx, reader, op)
-		if err != nil {
-			node.missing = err
-			return node, client.IgnoreNotFound(err)
-		}
-		nodes[name] = nil // on the active path
-		path = append(path, name)
-		for _, dep := range node.unfinished {
-			parent, err := visit(dep)
-			if err != nil {
-				return nil, err
-			}
-			node.blocked = node.blocked || parent.blocked
-			if index, _ := GetOpsRecorderFromSlice(queue, dep.Name); index >= 0 {
-				node.before.Insert(dep.Name)
-			}
-			for ancestor := range parent.before {
-				node.before.Insert(ancestor)
-			}
-		}
-		path = path[:len(path)-1]
-		nodes[name] = node
 		return node, nil
 	}
-	// Visit the owner first so even intersecting cycles report the owner's path.
-	if _, err := visit(current); err != nil {
-		return nil, err
+	node := &queueDependencies{op: op, before: sets.New[string]()}
+	g.nodes[name] = node
+	if op.Status.Phase != "" && op.Status.Phase != opsv1alpha1.OpsPendingPhase {
+		return node, nil
 	}
-	for _, record := range queue {
-		if purpose == forAdmission && !record.InQueue && !bypassesQueue(current) {
+	// Only the owner applies cancellation or validation errors after admission.
+	unfinished, failed, err := g.purpose.readPrerequisites(ctx, g.reader, op)
+	node.failed = failed
+	node.waiting = len(unfinished) > 0
+	if err != nil {
+		node.missing = err
+		return node, client.IgnoreNotFound(err)
+	}
+	g.nodes[name] = nil
+	path = append(path, name)
+	for _, dep := range unfinished {
+		parent, err := g.visit(ctx, dep, path)
+		if err != nil {
+			return nil, err
+		}
+		node.waitsOnCycle = node.waitsOnCycle || parent.waitsOnCycle
+		if index, _ := GetOpsRecorderFromSlice(g.queue, dep.Name); index >= 0 {
+			node.before.Insert(dep.Name)
+		}
+		maps.Copy(node.before, parent.before)
+	}
+	g.nodes[name] = node
+	return node, nil
+}
+
+// Only admission needs the other waiters' ordering. Preemption follows the
+// dependencies of its candidates using the same traversal.
+func (g *dependencyGraph) loadQueue(ctx context.Context) error {
+	current := g.res.OpsRequest
+	for _, record := range g.queue {
+		if !record.InQueue && !bypassesQueue(current) {
 			continue
 		}
-		if _, seen := nodes[record.Name]; seen {
+		if _, seen := g.nodes[record.Name]; seen {
 			continue
 		}
 		op := &opsv1alpha1.OpsRequest{}
-		if err := reader.Get(ctx, client.ObjectKey{Namespace: current.Namespace, Name: record.Name}, op); err != nil {
+		if err := g.reader.Get(ctx, client.ObjectKey{Namespace: current.Namespace, Name: record.Name}, op); err != nil {
 			if !apierrors.IsNotFound(err) {
-				return nil, err
+				return err
 			}
-			nodes[record.Name] = &queueDependencies{before: sets.New[string]()}
+			g.nodes[record.Name] = &queueDependencies{before: sets.New[string]()}
 			continue
 		}
-		if _, err := visit(op); err != nil {
-			return nil, err
+		if _, err := g.visit(ctx, op, nil); err != nil {
+			return err
 		}
 	}
-	return nodes, nil
+	return nil
 }
 
 // Preserve the earliest waiter's priority first. For [A, B, C] where A
@@ -298,11 +308,11 @@ func (purpose dependencyPurpose) pendingDependencies(ctx context.Context, reader
 // edge nor the Stop/VolumeExpansion order may close a dependency cycle.
 func waitsForEarlierRequest(queue []opsv1alpha1.OpsRecorder, index int, deps map[string]*queueDependencies) bool {
 	for i, first := range queue[:index] {
-		if !first.InQueue || deps[first.Name].blocked {
+		if !first.InQueue || deps[first.Name].waitsOnCycle {
 			continue
 		}
 		for _, next := range queue[i+1:] {
-			if !next.InQueue || deps[next.Name].blocked || deps[first.Name].before.Has(next.Name) {
+			if !next.InQueue || deps[next.Name].waitsOnCycle || deps[first.Name].before.Has(next.Name) {
 				continue
 			}
 			ordinary := sameQueue(first, next) && !bypassesQueue(deps[next.Name].op)
@@ -328,9 +338,7 @@ func addQueuePrecedence(queue []opsv1alpha1.OpsRecorder, deps map[string]*queueD
 		before := deps[entry.Name].before
 		if entry.Name == next || before.Has(next) {
 			before.Insert(first)
-			for name := range deps[first].before {
-				before.Insert(name)
-			}
+			maps.Copy(before, deps[first].before)
 		}
 	}
 }

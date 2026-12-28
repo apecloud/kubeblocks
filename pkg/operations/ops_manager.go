@@ -22,8 +22,6 @@ package operations
 import (
 	"context"
 	"fmt"
-	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -231,25 +229,7 @@ func (node *queueDependencies) checkPrerequisites(ctx context.Context, cli clien
 		}
 		return false, PatchOpsStatus(ctx, cli, opsRes, opsv1alpha1.OpsCancelledPhase, condition)
 	}
-
-	// Register wake-ups only after ruling out cancellation or a missing prerequisite.
-	for _, ops := range node.unfinished {
-		var related []string
-		if names := ops.Annotations[constant.RelatedOpsAnnotationKey]; names != "" {
-			related = strings.Split(names, ",")
-		}
-		if slices.Contains(related, opsRes.OpsRequest.Name) {
-			continue
-		}
-		if ops.Annotations == nil {
-			ops.Annotations = map[string]string{}
-		}
-		ops.Annotations[constant.RelatedOpsAnnotationKey] = strings.Join(append(related, opsRes.OpsRequest.Name), ",")
-		if err := cli.Update(ctx, ops); err != nil {
-			return false, err
-		}
-	}
-	return len(node.unfinished) == 0, nil
+	return true, nil
 }
 
 // opsTimeout returns zero and false when the request has no deadline.

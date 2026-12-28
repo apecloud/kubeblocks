@@ -32,9 +32,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	testclocks "k8s.io/utils/clock/testing"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -42,6 +44,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	dpv1alpha1 "github.com/apecloud/kubeblocks/apis/dataprotection/v1alpha1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
@@ -833,4 +836,73 @@ func TestRestoreRejectsSerialBeforePreparingDependencies(t *testing.T) {
 			require.Empty(t, pvcs.Items)
 		})
 	}
+}
+
+func TestRestoreFromVolumeSnapshotReportsPVCErrors(t *testing.T) {
+	newObjects := func() (*dpv1alpha1.Backup, *dpv1alpha1.Restore) {
+		backup := &dpv1alpha1.Backup{
+			ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: "default"},
+			Status: dpv1alpha1.BackupStatus{
+				Phase:        dpv1alpha1.BackupPhaseCompleted,
+				BackupMethod: &dpv1alpha1.BackupMethod{Name: "snapshot", SnapshotVolumes: ptr.To(true)},
+				Target: &dpv1alpha1.BackupStatusTarget{BackupTarget: dpv1alpha1.BackupTarget{
+					PodSelector: &dpv1alpha1.PodSelector{Strategy: dpv1alpha1.PodSelectionStrategyAny},
+				}},
+				Actions: []dpv1alpha1.ActionStatus{{
+					VolumeSnapshots: []dpv1alpha1.VolumeSnapshotStatus{{Name: "snapshot-data", VolumeName: "data"}},
+				}},
+			},
+		}
+		restore := &dpv1alpha1.Restore{
+			ObjectMeta: metav1.ObjectMeta{Name: "restore", Namespace: "default", UID: "restore-uid", Finalizers: []string{dptypes.DataProtectionFinalizerName}},
+			Spec: dpv1alpha1.RestoreSpec{
+				Backup:             dpv1alpha1.BackupRef{Name: backup.Name, Namespace: backup.Namespace},
+				ServiceAccountName: "test-worker",
+				PrepareDataConfig: &dpv1alpha1.PrepareDataConfig{RestoreVolumeClaims: []dpv1alpha1.RestoreVolumeClaim{{
+					ObjectMeta:   metav1.ObjectMeta{Name: "data-0"},
+					VolumeConfig: dpv1alpha1.VolumeConfig{VolumeSource: "data"},
+				}}},
+			},
+			Status: dpv1alpha1.RestoreStatus{Phase: dpv1alpha1.RestorePhaseRunning, StartTimestamp: &metav1.Time{Time: time.Now()}},
+		}
+		return backup, restore
+	}
+	// reconcile twice, since the first pass only records the status and drops a retryable error.
+	reconcile := func(t *testing.T, backup *dpv1alpha1.Backup, restore *dpv1alpha1.Restore, createPVCErr error) error {
+		scheme := policyTestScheme(t)
+		cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(restore).WithObjects(backup, restore).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*corev1.PersistentVolumeClaim); ok && createPVCErr != nil {
+						return createPVCErr
+					}
+					return cli.Create(ctx, obj, opts...)
+				},
+			}).Build()
+		r := &RestoreReconciler{Client: cli, Scheme: scheme, Recorder: record.NewFakeRecorder(20)}
+		var err error
+		for range 2 {
+			_, err = r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(restore)})
+		}
+		require.NoError(t, cli.Get(context.Background(), client.ObjectKeyFromObject(restore), restore))
+		return err
+	}
+
+	t.Run("fail the restore when the backup has no snapshot", func(t *testing.T) {
+		backup, restore := newObjects()
+		backup.Status.Actions = nil
+		require.NoError(t, reconcile(t, backup, restore, nil))
+		require.Equal(t, dpv1alpha1.RestorePhaseFailed, restore.Status.Phase)
+		condition := meta.FindStatusCondition(restore.Status.Conditions, dprestore.ConditionTypeRestorePreparedData)
+		require.NotNil(t, condition)
+		require.Equal(t, dprestore.ReasonFailed, condition.Reason)
+		require.Contains(t, condition.Message, "can not found the volumeSnapshot")
+	})
+
+	t.Run("retry when the PVC creation is rejected", func(t *testing.T) {
+		backup, restore := newObjects()
+		createPVCErr := errors.New("exceeded quota")
+		require.ErrorIs(t, reconcile(t, backup, restore, createPVCErr), createPVCErr)
+		require.Equal(t, dpv1alpha1.RestorePhaseRunning, restore.Status.Phase)
+	})
 }

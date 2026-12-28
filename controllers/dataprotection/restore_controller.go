@@ -513,7 +513,7 @@ func (r *RestoreReconciler) handleBackupActionSet(reqCtx intctrlutil.RequestCtx,
 		if len(jobs) == 0 {
 			if backupSet.UseVolumeSnapshot {
 				if err = restoreMgr.RestorePVCFromSnapshot(reqCtx, r.Client, backupSet, target); err != nil {
-					return false, nil
+					return false, err
 				}
 			}
 			jobs, err = restoreMgr.BuildPrepareDataJobs(reqCtx, r.Client, backupSet, target, actionName)

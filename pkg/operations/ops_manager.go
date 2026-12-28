@@ -28,9 +28,11 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	opsv1alpha1 "github.com/apecloud/kubeblocks/apis/operations/v1alpha1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
@@ -93,10 +95,17 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 		return intctrlutil.ResultToP(intctrlutil.Reconciled())
 	}
 
-	if err = updateHAConfigIfNecessary(reqCtx, cli, opsRes.OpsRequest, "false"); err != nil {
-		return nil, err
+	stopped, err := checkOpsTargets(reqCtx, cli, opsRes)
+	if stopped != "" {
+		return &ctrl.Result{}, patchValidateErrorCondition(reqCtx.Ctx, cli, opsRes, stoppedTargetMessage(opsRequest, stopped))
 	}
-	if err = opsBehaviour.OpsHandler.Action(reqCtx, cli, opsRes); err != nil {
+	if err == nil {
+		if err = updateHAConfigIfNecessary(reqCtx, cli, opsRequest, "false"); err != nil {
+			return nil, err
+		}
+		err = opsBehaviour.OpsHandler.Action(reqCtx, cli, opsRes)
+	}
+	if err != nil {
 		// patch the status.phase to Failed when the error is Fatal, which means the operation is failed and there is no need to retry
 		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal) {
 			return &ctrl.Result{}, patchFatalFailErrorCondition(reqCtx.Ctx, cli, opsRes, err)
@@ -129,6 +138,11 @@ func (opsMgr *OpsManager) doPreConditionAndTransPhaseToCreating(reqCtx intctrlut
 	if err != nil || !pass {
 		return err
 	}
+	if stopped, err := checkOpsTargets(reqCtx, cli, opsRes); err != nil {
+		return err
+	} else if stopped != "" {
+		return intctrlutil.NewFatalError(stoppedTargetMessage(opsRes.OpsRequest, stopped))
+	}
 	if preConditionDeadlineSecondsIsSet(opsRes.OpsRequest) &&
 		opsRes.OpsRequest.Annotations[constant.QueueEndTimeAnnotationKey] == "" {
 		// set the queue end time for preConditionDeadline validation
@@ -149,6 +163,46 @@ func (opsMgr *OpsManager) doPreConditionAndTransPhaseToCreating(reqCtx intctrlut
 		}
 	}
 	return patchOpsRequestToCreating(reqCtx, cli, opsRes, opsBehaviour.OpsHandler)
+}
+
+// Check stop intent after queue and dependency waits, and again before dispatch.
+// Force can bypass cluster phase checks, but cannot make a stopped target run.
+func checkOpsTargets(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (string, error) {
+	spec := &opsRes.OpsRequest.Spec
+	switch spec.Type {
+	case opsv1alpha1.RestartType:
+		return stoppedTarget(opsRes.Cluster, spec.RestartList), nil
+	case opsv1alpha1.HorizontalScalingType:
+		return stoppedTarget(opsRes.Cluster, spec.HorizontalScalingList), nil
+	case opsv1alpha1.VerticalScalingType:
+		return stoppedTarget(opsRes.Cluster, spec.VerticalScalingList), nil
+	case opsv1alpha1.UpgradeType:
+		return stoppedTarget(opsRes.Cluster, spec.Upgrade.Components), nil
+	case opsv1alpha1.RebuildInstanceType:
+		return stoppedTarget(opsRes.Cluster, spec.RebuildFrom), nil
+	case opsv1alpha1.SwitchoverType:
+		return checkSwitchoverTargets(reqCtx, cli, opsRes)
+	}
+	return "", nil
+}
+
+func stoppedTarget[T ComponentOpsInterface](cluster *appsv1.Cluster, targets []T) string {
+	for _, target := range targets {
+		name := target.GetComponentName()
+		if isTargetStopped(cluster, name) {
+			return name
+		}
+	}
+	return ""
+}
+
+func isTargetStopped(cluster *appsv1.Cluster, name string) bool {
+	comp := getComponentSpecOrShardingTemplate(cluster, name)
+	return comp != nil && ptr.Deref(comp.Stop, false)
+}
+
+func stoppedTargetMessage(ops *opsv1alpha1.OpsRequest, name string) string {
+	return fmt.Sprintf("cannot execute %s on stopped component %q. Start it before retrying", ops.Spec.Type, name)
 }
 
 // Reconcile entry function when OpsRequest.status.phase is Running.

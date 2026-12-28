@@ -788,7 +788,6 @@ func collectExpansionStorageClasses(expansion VolumeExpansion, comp appsv1.Clust
 }
 
 // validateSwitchover validates switchover api when spec.type is Switchover.
-// more time consuming checks will be done in handler's Action() function.
 func (r *OpsRequest) validateSwitchover(cluster *appsv1.Cluster) error {
 	switchoverList := r.Spec.SwitchoverList
 	if len(switchoverList) == 0 {

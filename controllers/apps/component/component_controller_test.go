@@ -2564,6 +2564,42 @@ var _ = Describe("Component Controller", func() {
 			}
 			testImageUnchangedAfterNewReleasePublished(release)
 		})
+
+		It("syncs the pod management policy on an existing InstanceSet", func() {
+			createCompObj(defaultCompName, compDefObj.Name, nil)
+			initial := &workloads.InstanceSet{}
+			Expect(testCtx.Cli.Get(testCtx.Ctx, compKey, initial)).Should(Succeed())
+			Expect(initial.Spec.PodManagementPolicy).To(Equal(appsv1.OrderedReadyPodManagement))
+
+			By("reconciling the Component after changing only the definition's policy")
+			defKey := client.ObjectKeyFromObject(compDefObj)
+			Eventually(testapps.GetAndChangeObj(&testCtx, defKey, func(def *kbappsv1.ComponentDefinition) {
+				def.Spec.PodManagementPolicy = ptr.To(appsv1.ParallelPodManagement)
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, defKey, func(g Gomega, def *kbappsv1.ComponentDefinition) {
+				g.Expect(def.Status.ObservedGeneration).To(Equal(def.Generation))
+				g.Expect(def.Status.Phase).To(Equal(kbappsv1.AvailablePhase))
+			})).Should(Succeed())
+			Eventually(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+				comp.Annotations["reconcile"] = "after-definition-change"
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
+				g.Expect(its.UID).To(Equal(initial.UID))
+				g.Expect(its.Spec.PodManagementPolicy).To(Equal(appsv1.ParallelPodManagement))
+				g.Expect(its.Spec.Template).To(Equal(initial.Spec.Template))
+			})).Should(Succeed())
+
+			By("switching to a definition with the default policy")
+			next := testapps.NewComponentDefinitionFactory("ordered-cmpd").SetDefaultSpec().Create(&testCtx).GetObject()
+			Eventually(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+				comp.Spec.CompDef = next.Name
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
+				g.Expect(its.UID).To(Equal(initial.UID))
+				g.Expect(its.Spec.Template.Labels).To(HaveKeyWithValue(constant.AppComponentLabelKey, next.Name))
+				g.Expect(its.Spec.PodManagementPolicy).To(Equal(appsv1.OrderedReadyPodManagement))
+			})).Should(Succeed())
+		})
 	})
 
 	Context("registry config", func() {

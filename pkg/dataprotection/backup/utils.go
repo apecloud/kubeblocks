@@ -343,6 +343,13 @@ func StopStatefulSetsWhenFailed(ctx context.Context, cli client.Client, backup *
 	} else if err != nil {
 		return err
 	}
+	return stopBackupStatefulSet(ctx, cli, sts)
+}
+
+func stopBackupStatefulSet(ctx context.Context, cli client.Client, sts *appsv1.StatefulSet) error {
+	if sts.Spec.Replicas != nil && *sts.Spec.Replicas == 0 {
+		return nil
+	}
 	sts.Spec.Replicas = pointer.Int32(0)
 	return cli.Update(ctx, sts)
 }

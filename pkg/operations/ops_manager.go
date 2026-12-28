@@ -207,7 +207,7 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 		return 0, PatchOpsHandlerNotSupported(reqCtx.Ctx, cli, opsRes)
 	}
 	// ReconcileAction can dispatch new work. Keep cancellation's existing result ordering.
-	if _, expired := opsTimeout(opsRequest); opsRequest.Status.Phase == opsv1alpha1.OpsRunningPhase && expired && !hasSavedReconfigureFailure(opsRequest) {
+	if _, expired := opsTimeout(opsRequest); opsRequest.Status.Phase == opsv1alpha1.OpsRunningPhase && expired {
 		return 0, abortExpiredOpsBeforeDispatch(reqCtx, cli, opsRes)
 	}
 	if err = opsMgr.initRuntime(reqCtx, cli, opsRes); err != nil {
@@ -302,11 +302,7 @@ func abortExpiredOpsBeforeDispatch(reqCtx intctrlutil.RequestCtx, cli client.Cli
 	original := opsRes.OpsRequest
 	candidate := *opsRes
 	candidate.OpsRequest = original.DeepCopy()
-	message := opsTimeoutMessage
-	if original.Spec.Type == opsv1alpha1.ReconfiguringType && original.Status.Phase == opsv1alpha1.OpsRunningPhase {
-		message = markReconfigureRecoveryUnconfirmed(candidate.OpsRequest, message)
-	}
-	condition := opsv1alpha1.NewAbortedCondition(message)
+	condition := opsv1alpha1.NewAbortedCondition(opsTimeoutMessage)
 	candidate.OpsRequest.SetStatusCondition(*condition)
 	candidate.OpsRequest.Status.Phase = opsv1alpha1.OpsAbortedPhase
 	candidate.OpsRequest.Status.CompletionTimestamp = metav1.Now()
@@ -330,9 +326,6 @@ func (opsMgr *OpsManager) checkAndHandleOpsTimeout(reqCtx intctrlutil.RequestCtx
 	requeueAfter time.Duration) (time.Duration, error) {
 	remaining, expired := opsTimeout(opsRes.OpsRequest)
 	if expired {
-		if opsRes.OpsRequest.Spec.Type == opsv1alpha1.ReconfiguringType {
-			return 0, abortExpiredOpsBeforeDispatch(reqCtx, cli, opsRes)
-		}
 		return 0, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsAbortedPhase,
 			opsv1alpha1.NewAbortedCondition(opsTimeoutMessage))
 	}

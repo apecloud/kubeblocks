@@ -3770,6 +3770,56 @@ func TestReconfigureReloadResults(t *testing.T) {
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
 		g.Expect(db.Spec.Desired).To(BeNil())
 	})
+	for _, expired := range []bool{false, true} {
+		t.Run(fmt.Sprintf("terminal write retry after dequeue expired=%t", expired), func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			db := parameter("db", 1)
+			r, cluster, ops := pending(t, db)
+			reconcileOwnerTest(t, r, ops)
+			reconcileOwnerTest(t, r, ops)
+			reportReload(t, r.Client, db, "OutcomeUnknown")
+			base := r.Client.(client.WithWatch)
+			writeErr := errors.New("terminal write failed")
+			r.Client = interceptor.NewClient(base, interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, cli client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if request, ok := obj.(*opsv1alpha1.OpsRequest); ok && request.Status.Phase == opsv1alpha1.OpsFailedPhase {
+						return writeErr
+					}
+					return cli.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+				},
+			})
+			key := client.ObjectKeyFromObject(ops)
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			g.Expect(err).To(MatchError(writeErr))
+			r.Client = base
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+			g.Expect(r.Get(ctx, key, ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterOutcomeUnknown"))
+			g.Expect(meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)).To(BeNil())
+			if expired {
+				ops.Status.StartTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
+				g.Expect(r.Status().Update(ctx, ops)).To(Succeed())
+			}
+			reportReload(t, r.Client, db, "ActionFailed")
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(r.Get(ctx, key, ops)).To(Succeed())
+			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterOutcomeUnknown"))
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+			g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
+			failed := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)
+			if expired {
+				g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+				g.Expect(failed).To(BeNil())
+			} else {
+				g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+				g.Expect(failed).NotTo(BeNil())
+				g.Expect(failed.Message).To(ContainSubstring("reload OutcomeUnknown"))
+			}
+		})
+	}
 	t.Run("timeout during recovery preserves the original failure", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
@@ -3781,15 +3831,18 @@ func TestReconfigureReloadResults(t *testing.T) {
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
 		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterActionFailed"))
+		saved := ops.Status.Components["db"]
+		g.Expect(saved.Message).To(ContainSubstring("reload ActionFailed"))
 		ops.Status.StartTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
 		g.Expect(r.Status().Update(ctx, ops)).To(Succeed())
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
-		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterRollbackUnconfirmed"))
+		g.Expect(ops.Status.Components["db"]).To(Equal(saved))
 		condition := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeAborted)
 		g.Expect(condition).NotTo(BeNil())
-		g.Expect(condition.Message).To(And(ContainSubstring("timeoutSeconds"), ContainSubstring("reload ActionFailed")))
+		g.Expect(condition.Message).To(ContainSubstring("timeoutSeconds"))
+		g.Expect(condition.Message).NotTo(ContainSubstring("reload ActionFailed"))
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
 		g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
 	})

@@ -31,7 +31,6 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -131,12 +130,18 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 	if len(ops.Status.LastConfiguration.Components) == 0 {
 		return opsv1alpha1.OpsFailedPhase, 0, intctrlutil.NewFatalError("reconfigure failed: missing previous parameter settings")
 	}
-	// Preserve a saved failure decision across a terminal write retry.
-	if failed := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed); failed != nil && hasReloadOutcome(ops) {
-		if err := checkReconfigureVersion(reqCtx.Ctx, cli, ops); err != nil {
+	queue, err := opsutil.GetOpsRequestSliceFromCluster(resource.Cluster)
+	if err != nil {
+		return "", 0, err
+	}
+	index, _ := GetOpsRecorderFromSlice(queue, ops.Name)
+	// The manager can dequeue before its terminal status write succeeds.
+	// A successor may already have changed the configuration.
+	if index < 0 && hasReloadOutcome(ops) {
+		if err := PatchOpsStatus(reqCtx.Ctx, cli, resource, ops.Status.Phase); err != nil {
 			return "", 0, err
 		}
-		return opsv1alpha1.OpsFailedPhase, 0, intctrlutil.NewFatalError(failed.Message)
+		return opsv1alpha1.OpsFailedPhase, 0, reloadFailureSummary(ops)
 	}
 	names, targets, err := r.loadTargets(reqCtx.Ctx, cli, resource)
 	if err != nil {
@@ -152,11 +157,6 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 		}
 	}
 	// Process execution failures only after the submission results are saved.
-	queue, err := opsutil.GetOpsRequestSliceFromCluster(resource.Cluster)
-	if err != nil {
-		return "", 0, err
-	}
-	index, _ := GetOpsRecorderFromSlice(queue, ops.Name)
 	for _, name := range names {
 		target := targets[name]
 		cp := target.parameter
@@ -170,12 +170,6 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 			continue
 		}
 		if result.Reason == parameterActionFailed {
-			if index < 0 {
-				if err := finishReloadFailure(reqCtx.Ctx, cli, resource, name, parameterRollbackUnconfirmed, "rollback not confirmed after leaving the queue"); err != nil {
-					return "", 0, err
-				}
-				continue
-			}
 			if err := r.reconcileParameterRollback(reqCtx.Ctx, cli, resource, name, target, queue[index+1:]); err != nil {
 				return "", 0, err
 			}
@@ -224,23 +218,7 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 				return opsv1alpha1.OpsRunningPhase, 0, nil
 			}
 		}
-		var messages []string
-		for _, name := range names {
-			result := ops.Status.Components[name]
-			if isReloadOutcome(result.Reason) || result.Reason == reconfigureRejected || result.Reason == reconfigureBlocked || result.Reason == reconfigureAborted {
-				messages = append(messages, name+": "+result.Message)
-			}
-		}
-		failure := intctrlutil.NewFatalError(intctrlutil.TruncateConditionMessage("reconfigure failed: " + strings.Join(messages, "; ")))
-		if !beforeReconfigureDeadline(ops) {
-			return opsv1alpha1.OpsRunningPhase, 0, nil
-		}
-		before := ops.DeepCopy()
-		ops.SetStatusCondition(*opsv1alpha1.NewFailedCondition(ops, failure))
-		if err := PatchOpsStatusWithOpsDeepCopy(reqCtx.Ctx, cli, resource, before, ops.Status.Phase); err != nil {
-			return "", 0, err
-		}
-		return opsv1alpha1.OpsFailedPhase, 0, failure
+		return opsv1alpha1.OpsFailedPhase, 0, reloadFailureSummary(ops)
 	}
 	if phase == opsv1alpha1.OpsAbortedPhase {
 		return phase, 0, errors.New("reconfiguration aborted, see status.components for details")
@@ -764,24 +742,16 @@ func hasReloadOutcome(ops *opsv1alpha1.OpsRequest) bool {
 	return false
 }
 
-// A timeout cannot establish the outcome of an in-progress recovery.
-func markReconfigureRecoveryUnconfirmed(ops *opsv1alpha1.OpsRequest, timeout string) string {
+func reloadFailureSummary(ops *opsv1alpha1.OpsRequest) error {
 	var messages []string
-	for _, name := range slices.Sorted(maps.Keys(ops.Status.Components)) {
+	for _, name := range slices.Sorted(maps.Keys(ops.Status.LastConfiguration.Components)) {
 		result := ops.Status.Components[name]
-		if result.Reason == parameterActionFailed {
-			message := shortenReloadDiagnostic(result.Message, 2048) + "; rollback not confirmed before timeout"
-			setParameterResult(&ops.Status, name, parameterRollbackUnconfirmed, message)
-			result = ops.Status.Components[name]
-		}
-		if isReloadOutcome(result.Reason) {
+		if result.Reason == parameterActionFailed || isReloadOutcome(result.Reason) ||
+			result.Reason == reconfigureRejected || result.Reason == reconfigureBlocked || result.Reason == reconfigureAborted {
 			messages = append(messages, name+": "+result.Message)
 		}
 	}
-	if len(messages) == 0 {
-		return timeout
-	}
-	return intctrlutil.TruncateConditionMessage(timeout + ": " + strings.Join(messages, "; "))
+	return intctrlutil.NewFatalError(intctrlutil.TruncateConditionMessage("reconfigure failed: " + strings.Join(messages, "; ")))
 }
 
 func finishReloadFailure(ctx context.Context, cli client.Client, resource *OpsResource,
@@ -815,9 +785,6 @@ func (r *reconfigureAction) reconcileParameterRollback(ctx context.Context, cli 
 	name string, target reconfigureTarget, later []opsv1alpha1.OpsRecorder) error {
 	ops := resource.OpsRequest
 	before := ops.Status.LastConfiguration.Components[name].Parameters
-	if !beforeReconfigureDeadline(ops) {
-		return nil
-	}
 	if before == nil {
 		return finishReloadFailure(ctx, cli, resource, name, parameterRollbackUnconfirmed,
 			"rollback skipped because previous parameter settings are missing")
@@ -860,9 +827,6 @@ func (r *reconfigureAction) reconcileParameterRollback(ctx context.Context, cli 
 		if overlap {
 			return finishReloadFailure(ctx, cli, resource, name, parameterRollbackUnconfirmed,
 				"rollback skipped because a later request targets the same parameters")
-		}
-		if !beforeReconfigureDeadline(ops) {
-			return nil
 		}
 		// All requested keys still match. Restore them together so interleaved
 		// unchanged Remove entries retain their original order.
@@ -908,11 +872,6 @@ func (r *reconfigureAction) laterReconfigureOverlaps(ctx context.Context, cli cl
 	return false, nil
 }
 
-func beforeReconfigureDeadline(ops *opsv1alpha1.OpsRequest) bool {
-	_, expired := opsTimeout(ops)
-	return !expired
-}
-
 func saveParameterResult(ctx context.Context, cli client.Client, resource *OpsResource, name, reason, message string) error {
 	ops := resource.OpsRequest
 	before := ops.DeepCopy()
@@ -927,12 +886,3 @@ const (
 	parameterRollbackFailed      = "ParameterRollbackFailed"
 	parameterRollbackUnconfirmed = "ParameterRollbackUnconfirmed"
 )
-
-func checkReconfigureVersion(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest) error {
-	patch := client.MergeFromWithOptions(ops.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	return cli.Status().Patch(ctx, ops, patch)
-}
-
-func hasSavedReconfigureFailure(ops *opsv1alpha1.OpsRequest) bool {
-	return ops.Spec.Type == opsv1alpha1.ReconfiguringType && meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed) != nil && hasReloadOutcome(ops)
-}

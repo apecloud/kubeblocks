@@ -21,6 +21,8 @@ package dataprotection
 
 import (
 	"fmt"
+	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -29,19 +31,25 @@ import (
 	. "github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	testclocks "k8s.io/utils/clock/testing"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/rest"
+	restfake "k8s.io/client-go/rest/fake"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	dpv1alpha1 "github.com/apecloud/kubeblocks/apis/dataprotection/v1alpha1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
@@ -799,6 +807,129 @@ func policyTestScheme(t *testing.T) *runtime.Scheme {
 	return scheme
 }
 
+func TestRestoreFailedJobMessage(t *testing.T) {
+	const collected = dptypes.LogCollectorOutput + ": original failure"
+	for _, tc := range []struct {
+		name    string
+		stage   dpv1alpha1.RestoreStage
+		overlap bool
+		log     string
+		want    string
+	}{
+		{"postReady concurrent collection", dpv1alpha1.PostReady, true, "original failure", collected},
+		{"prepareData concurrent collection", dpv1alpha1.PrepareData, true, "original failure", collected},
+		{"already collected", dpv1alpha1.PostReady, false, "original failure", collected},
+		{"no logs", dpv1alpha1.PostReady, false, "", "BackoffLimitExceeded:retries exhausted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			cli, restore, job := newFailedRestoreJob(t, tc.stage)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(restore)}
+			readAction := func() dpv1alpha1.RestoreStatusAction {
+				require.NoError(t, cli.Get(ctx, req.NamespacedName, restore))
+				actions := restore.Status.Actions.PostReady
+				if tc.stage == dpv1alpha1.PrepareData {
+					actions = restore.Status.Actions.PrepareData
+				}
+				require.Len(t, actions, 1)
+				return actions[0]
+			}
+			collect := func() {
+				httpClient := restfake.CreateHTTPClient(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.log))}, nil
+				})
+				collector := LogCollectionReconciler{
+					Client:     cli,
+					RestConfig: &rest.Config{Host: "https://example.test", Transport: httpClient.Transport},
+				}
+				_, err := collector.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(job)})
+				require.NoError(t, err)
+				if tc.log != "" {
+					require.Equal(t, collected, readAction().Message)
+				}
+			}
+			r := RestoreReconciler{Client: cli, Scheme: cli.Scheme(), Recorder: record.NewFakeRecorder(20)}
+			if tc.overlap {
+				// Persist the log after Restore has been read, before the failed Job is processed.
+				r.Client = interceptor.NewClient(cli, interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*dpv1alpha1.Backup); ok {
+							collect()
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+				_, err := r.Reconcile(ctx, req)
+				action := readAction()
+				require.Equal(t, collected, action.Message)
+				require.Equal(t, dpv1alpha1.RestoreActionProcessing, action.Status)
+				require.Equal(t, dpv1alpha1.RestorePhaseRunning, restore.Status.Phase)
+				require.True(t, apierrors.IsConflict(err), "expected a conflict, got %v", err)
+				r.Client = cli
+			} else {
+				collect()
+			}
+			for range 2 {
+				_, err := r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				action := readAction()
+				require.Equal(t, dpv1alpha1.RestorePhaseFailed, restore.Status.Phase)
+				require.Equal(t, dpv1alpha1.RestoreActionFailed, action.Status)
+				require.Equal(t, tc.want, action.Message)
+			}
+		})
+	}
+}
+
+func newFailedRestoreJob(t *testing.T, stage dpv1alpha1.RestoreStage) (client.WithWatch, *dpv1alpha1.Restore, *batchv1.Job) {
+	t.Helper()
+	scheme := policyTestScheme(t)
+	backup := &dpv1alpha1.Backup{ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: "default"}}
+	backup.Status.Phase = dpv1alpha1.BackupPhaseCompleted
+	testdp.MockBackupStatusTarget(backup, dpv1alpha1.PodSelectionStrategyAny)
+	testdp.MockBackupStatusMethod(backup, "method", "data", "actions")
+	as := &dpv1alpha1.ActionSet{ObjectMeta: metav1.ObjectMeta{Name: "actions"}}
+	as.Spec.BackupType = dpv1alpha1.BackupTypeFull
+	jobAction := &dpv1alpha1.JobActionSpec{
+		BaseJobActionSpec: dpv1alpha1.BaseJobActionSpec{Image: "test", Command: []string{"restore"}},
+	}
+	factory := testdp.NewRestoreFactory(backup.Namespace, "restore").SetBackup(backup.Name, backup.Namespace).
+		SetUID("restore-uid").AddFinalizers([]string{dptypes.DataProtectionFinalizerName})
+	restore := factory.Get()
+	actions := &restore.Status.Actions.PostReady
+	if stage == dpv1alpha1.PrepareData {
+		factory.AddVolumeClaim("data", "data", "/data", "test")
+		as.Spec.Restore = &dpv1alpha1.RestoreActionSpec{PrepareData: jobAction}
+		actions = &restore.Status.Actions.PrepareData
+	} else {
+		factory.SetJobActionConfig(map[string]string{"app": "target"})
+		as.Spec.Restore = &dpv1alpha1.RestoreActionSpec{PostReady: []dpv1alpha1.ActionSpec{{Job: jobAction}}}
+	}
+	restore.Spec.ServiceAccountName = "worker"
+	restore.Status.Phase = dpv1alpha1.RestorePhaseRunning
+	restore.Status.StartTimestamp = ptr.To(metav1.Now())
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+		Name: "task", Namespace: restore.Namespace, UID: "job-uid",
+		Labels: dprestore.BuildRestoreLabels(restore.Name),
+	}}
+	require.NoError(t, ctrl.SetControllerReference(restore, job, scheme))
+	job.Spec.Template.Spec.Containers = []corev1.Container{{Name: "restore", Image: "test"}}
+	job.Status.Conditions = []batchv1.JobCondition{{
+		Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "BackoffLimitExceeded", Message: "retries exhausted",
+	}}
+	dprestore.SetRestoreStatusAction(actions, dpv1alpha1.RestoreStatusAction{
+		Name: string(stage) + "-0", BackupName: backup.Name, ObjectKey: dprestore.BuildJobKeyForActionStatus(job.Name),
+		Status: dpv1alpha1.RestoreActionProcessing,
+	})
+	pod := testapps.NewPodFactory(job.Namespace, "task-pod").AddLabels("job-name", job.Name).
+		AddContainer(job.Spec.Template.Spec.Containers[0]).
+		SetOwnerReferences("batch/v1", constant.JobKind, job).Get()
+	pod.Status.Phase = corev1.PodFailed
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(restore).
+		WithObjects(backup, as, restore, job, pod).Build()
+	return cli, restore, job
+}
+
 func serialRestore() *dpv1alpha1.Restore {
 	return &dpv1alpha1.Restore{
 		ObjectMeta: metav1.ObjectMeta{Name: "restore", Namespace: "default", UID: "restore-uid", Finalizers: []string{dptypes.DataProtectionFinalizerName}},
@@ -833,4 +964,73 @@ func TestRestoreRejectsSerialBeforePreparingDependencies(t *testing.T) {
 			require.Empty(t, pvcs.Items)
 		})
 	}
+}
+
+func TestRestoreFromVolumeSnapshotReportsPVCErrors(t *testing.T) {
+	newObjects := func() (*dpv1alpha1.Backup, *dpv1alpha1.Restore) {
+		backup := &dpv1alpha1.Backup{
+			ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: "default"},
+			Status: dpv1alpha1.BackupStatus{
+				Phase:        dpv1alpha1.BackupPhaseCompleted,
+				BackupMethod: &dpv1alpha1.BackupMethod{Name: "snapshot", SnapshotVolumes: ptr.To(true)},
+				Target: &dpv1alpha1.BackupStatusTarget{BackupTarget: dpv1alpha1.BackupTarget{
+					PodSelector: &dpv1alpha1.PodSelector{Strategy: dpv1alpha1.PodSelectionStrategyAny},
+				}},
+				Actions: []dpv1alpha1.ActionStatus{{
+					VolumeSnapshots: []dpv1alpha1.VolumeSnapshotStatus{{Name: "snapshot-data", VolumeName: "data"}},
+				}},
+			},
+		}
+		restore := &dpv1alpha1.Restore{
+			ObjectMeta: metav1.ObjectMeta{Name: "restore", Namespace: "default", UID: "restore-uid", Finalizers: []string{dptypes.DataProtectionFinalizerName}},
+			Spec: dpv1alpha1.RestoreSpec{
+				Backup:             dpv1alpha1.BackupRef{Name: backup.Name, Namespace: backup.Namespace},
+				ServiceAccountName: "test-worker",
+				PrepareDataConfig: &dpv1alpha1.PrepareDataConfig{RestoreVolumeClaims: []dpv1alpha1.RestoreVolumeClaim{{
+					ObjectMeta:   metav1.ObjectMeta{Name: "data-0"},
+					VolumeConfig: dpv1alpha1.VolumeConfig{VolumeSource: "data"},
+				}}},
+			},
+			Status: dpv1alpha1.RestoreStatus{Phase: dpv1alpha1.RestorePhaseRunning, StartTimestamp: &metav1.Time{Time: time.Now()}},
+		}
+		return backup, restore
+	}
+	// reconcile twice, since the first pass only records the status and drops a retryable error.
+	reconcile := func(t *testing.T, backup *dpv1alpha1.Backup, restore *dpv1alpha1.Restore, createPVCErr error) error {
+		scheme := policyTestScheme(t)
+		cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(restore).WithObjects(backup, restore).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*corev1.PersistentVolumeClaim); ok && createPVCErr != nil {
+						return createPVCErr
+					}
+					return cli.Create(ctx, obj, opts...)
+				},
+			}).Build()
+		r := &RestoreReconciler{Client: cli, Scheme: scheme, Recorder: record.NewFakeRecorder(20)}
+		var err error
+		for range 2 {
+			_, err = r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(restore)})
+		}
+		require.NoError(t, cli.Get(context.Background(), client.ObjectKeyFromObject(restore), restore))
+		return err
+	}
+
+	t.Run("fail the restore when the backup has no snapshot", func(t *testing.T) {
+		backup, restore := newObjects()
+		backup.Status.Actions = nil
+		require.NoError(t, reconcile(t, backup, restore, nil))
+		require.Equal(t, dpv1alpha1.RestorePhaseFailed, restore.Status.Phase)
+		condition := meta.FindStatusCondition(restore.Status.Conditions, dprestore.ConditionTypeRestorePreparedData)
+		require.NotNil(t, condition)
+		require.Equal(t, dprestore.ReasonFailed, condition.Reason)
+		require.Contains(t, condition.Message, "can not found the volumeSnapshot")
+	})
+
+	t.Run("retry when the PVC creation is rejected", func(t *testing.T) {
+		backup, restore := newObjects()
+		createPVCErr := errors.New("exceeded quota")
+		require.ErrorIs(t, reconcile(t, backup, restore, createPVCErr), createPVCErr)
+		require.Equal(t, dpv1alpha1.RestorePhaseRunning, restore.Status.Phase)
+	})
 }

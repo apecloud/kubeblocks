@@ -24,7 +24,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"strings"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -36,11 +35,14 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	parametersv1alpha1 "github.com/apecloud/kubeblocks/apis/parameters/v1alpha1"
@@ -95,8 +97,26 @@ func (r *OpsRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *OpsRequestReconciler) SetupWithManager(mgr ctrl.Manager, multiClusterMgr multicluster.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &opsv1alpha1.OpsRequest{}, dependencyIndex, indexPendingDependencies); err != nil {
+		return err
+	}
 	b := intctrlutil.NewControllerManagedBy(mgr).
 		For(&opsv1alpha1.OpsRequest{}).
+		Watches(&opsv1alpha1.OpsRequest{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+			// Wake-ups only need the informer snapshot. Admission reads the current Cluster.
+			return dependentRequests(ctx, mgr.GetCache(), obj)
+		}),
+			builder.WithPredicates(predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+				old, next := e.ObjectOld.(*opsv1alpha1.OpsRequest), e.ObjectNew.(*opsv1alpha1.OpsRequest)
+				return old.Status.Phase != next.Status.Phase ||
+					old.Spec.EnqueueOnForce != next.Spec.EnqueueOnForce ||
+					old.Annotations[constant.DisableHAAnnotationKey] != next.Annotations[constant.DisableHAAnnotationKey] ||
+					old.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] != next.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey]
+			}})).
+		Watches(&appsv1.Cluster{}, handler.EnqueueRequestsFromMapFunc(queuedRequests),
+			builder.WithPredicates(predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+				return e.ObjectOld.GetAnnotations()[constant.OpsRequestAnnotationKey] != e.ObjectNew.GetAnnotations()[constant.OpsRequestAnnotationKey]
+			}})).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: viper.GetInt(constant.CfgKBReconcileWorkers) / 2,
 		}).
@@ -259,9 +279,6 @@ func (r *OpsRequestReconciler) handleCancelSignal(reqCtx intctrlutil.RequestCtx,
 
 // handleSucceedOpsRequest the opsRequest will be deleted after one hour when status.phase is Succeed
 func (r *OpsRequestReconciler) handleSucceedOpsRequest(reqCtx intctrlutil.RequestCtx, opsRequest *opsv1alpha1.OpsRequest) (*ctrl.Result, error) {
-	if err := r.annotateRelatedOps(reqCtx, opsRequest); err != nil {
-		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
-	}
 	if opsRequest.Spec.Type == opsv1alpha1.CustomType {
 		if err := customops.DeleteJobs(reqCtx.Ctx, r.Client, opsRequest); err != nil {
 			return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
@@ -283,9 +300,6 @@ func (r *OpsRequestReconciler) handleSucceedOpsRequest(reqCtx intctrlutil.Reques
 
 func (r *OpsRequestReconciler) handleUnsuccessfulCompletionOpsRequest(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
 	opsRequest := opsRes.OpsRequest
-	if err := r.annotateRelatedOps(reqCtx, opsRes.OpsRequest); err != nil {
-		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
-	}
 	if err := r.cleanupQueue(reqCtx, opsRes.Cluster); err != nil {
 		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
 	}
@@ -415,6 +429,78 @@ func (r *OpsRequestReconciler) cleanupQueue(reqCtx intctrlutil.RequestCtx, clust
 	return err
 }
 
+const dependencyIndex = "opsRequest.successfulDependency"
+
+func indexPendingDependencies(obj client.Object) []string {
+	op := obj.(*opsv1alpha1.OpsRequest)
+	if op.Status.Phase != opsv1alpha1.OpsPendingPhase {
+		return nil
+	}
+	return operations.SuccessfulOpsDependencies(op)
+}
+
+// A dependency edit can change the order through several non-queued requests
+// without changing any intermediate object's phase. Follow the reverse edges
+// in the informer cache and enqueue each affected Pending request once.
+func dependentRequests(ctx context.Context, cache client.Reader, obj client.Object) []reconcile.Request {
+	root := client.ObjectKeyFromObject(obj)
+	clusters := map[string]bool{}
+	trackQueue := func(op *opsv1alpha1.OpsRequest) {
+		if op.Status.Phase == opsv1alpha1.OpsPendingPhase || op.Annotations[constant.DisableHAAnnotationKey] != "" {
+			clusters[op.Spec.ClusterName] = true
+		}
+	}
+	trackQueue(obj.(*opsv1alpha1.OpsRequest))
+	seen := map[string]bool{root.Name: true}
+	work := []reconcile.Request{{NamespacedName: root}}
+	for i := 0; i < len(work); i++ {
+		var dependents opsv1alpha1.OpsRequestList
+		if err := cache.List(ctx, &dependents, client.InNamespace(root.Namespace), client.MatchingFields{dependencyIndex: work[i].Name}); err != nil {
+			log.FromContext(ctx).Error(err, "Cannot read OpsRequest dependency index", "request", work[i])
+			continue
+		}
+		for j := range dependents.Items {
+			op := &dependents.Items[j]
+			if !seen[op.Name] {
+				seen[op.Name] = true
+				trackQueue(op)
+				work = append(work, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(op)})
+			}
+		}
+	}
+	// An edit can change the order of other waiters without writing the queue.
+	for name := range clusters {
+		cluster := &appsv1.Cluster{}
+		if err := cache.Get(ctx, client.ObjectKey{Namespace: root.Namespace, Name: name}, cluster); err != nil {
+			if !apierrors.IsNotFound(err) {
+				log.FromContext(ctx).Error(err, "Cannot read OpsRequest queue", "cluster", name)
+			}
+			continue
+		}
+		for _, req := range queuedRequests(ctx, cluster) {
+			if !seen[req.Name] {
+				seen[req.Name] = true
+				work = append(work, req)
+			}
+		}
+	}
+	return work[1:]
+}
+
+// A queue update can unblock more than one scope, including forced
+// requests behind the head. Ordinary workload events keep their narrow fanout.
+func queuedRequests(_ context.Context, obj client.Object) []reconcile.Request {
+	queue, err := opsutil.GetOpsRequestSliceFromCluster(obj.(*appsv1.Cluster))
+	if err != nil {
+		return nil
+	}
+	var requests []reconcile.Request
+	for _, record := range queue {
+		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: record.Name}})
+	}
+	return requests
+}
+
 func (r *OpsRequestReconciler) getRunningOpsRequestsFromCluster(cluster *appsv1.Cluster) []reconcile.Request {
 	var (
 		opsRequestSlice []opsv1alpha1.OpsRecorder
@@ -540,39 +626,6 @@ func (r *OpsRequestReconciler) parseBackupOpsRequest(ctx context.Context, object
 		})
 	}
 	return requests
-}
-
-// annotateRelatedOps annotates the related opsRequests to reconcile.
-func (r *OpsRequestReconciler) annotateRelatedOps(reqCtx intctrlutil.RequestCtx, opsRequest *opsv1alpha1.OpsRequest) error {
-	relatedOpsStr := opsRequest.Annotations[constant.RelatedOpsAnnotationKey]
-	if relatedOpsStr == "" {
-		return nil
-	}
-	relatedOpsNames := strings.Split(relatedOpsStr, ",")
-	for _, opsName := range relatedOpsNames {
-		relatedOps := &opsv1alpha1.OpsRequest{}
-		if err := r.Client.Get(reqCtx.Ctx, client.ObjectKey{Name: opsName, Namespace: opsRequest.Namespace}, relatedOps); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			return err
-		}
-		// Old registrations can point both ways after a dependency change.
-		if relatedOps.IsComplete() {
-			continue
-		}
-		if relatedOps.Annotations[constant.ReconcileAnnotationKey] == opsRequest.ResourceVersion {
-			continue
-		}
-		if relatedOps.Annotations == nil {
-			relatedOps.Annotations = map[string]string{}
-		}
-		relatedOps.Annotations[constant.ReconcileAnnotationKey] = opsRequest.ResourceVersion
-		if err := r.Client.Update(reqCtx.Ctx, relatedOps); err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
-	}
-	return nil
 }
 
 type opsRequestStep func(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error)

@@ -241,8 +241,10 @@ func abortEarlierOpsRequestWithSameKind(reqCtx intctrlutil.RequestCtx,
 	if err != nil {
 		return err
 	}
-	// get the running opsRequest before this opsRequest to running.
-	var earlierRunningOpsSlice []opsv1alpha1.OpsRecorder
+	// Keep the handler's original scan boundary. Start and Stop target other
+	// kinds, so they also consider matching requests after their own record.
+	current, _ := GetOpsRecorderFromSlice(opsRequestSlice, opsRes.OpsRequest.Name)
+	var candidates []opsv1alpha1.OpsRecorder
 	for i := range opsRequestSlice {
 		if !slices.Contains(sameKinds, opsRequestSlice[i].Type) {
 			continue
@@ -250,12 +252,18 @@ func abortEarlierOpsRequestWithSameKind(reqCtx intctrlutil.RequestCtx,
 		if opsRequestSlice[i].Name == opsRes.OpsRequest.Name {
 			break
 		}
-		earlierRunningOpsSlice = append(earlierRunningOpsSlice, opsRequestSlice[i])
+		// Passing a waiter to satisfy a dependency does not authorize an
+		// ordinary prerequisite to abort that waiter.
+		if i < current && opsRequestSlice[i].InQueue && !bypassesQueue(opsRes.OpsRequest) {
+			continue
+		}
+		candidates = append(candidates, opsRequestSlice[i])
 	}
-	if len(earlierRunningOpsSlice) == 0 {
+	if len(candidates) == 0 {
 		return nil
 	}
-	for _, v := range earlierRunningOpsSlice {
+	deps := forPreemption.graph(cli, opsRes, opsRequestSlice)
+	for _, v := range candidates {
 		earlierOps := &opsv1alpha1.OpsRequest{}
 		err = cli.Get(reqCtx.Ctx, client.ObjectKey{Name: v.Name, Namespace: opsRes.OpsRequest.Namespace}, earlierOps)
 		if err != nil {
@@ -268,25 +276,36 @@ func abortEarlierOpsRequestWithSameKind(reqCtx intctrlutil.RequestCtx,
 			opsv1alpha1.OpsCancelledPhase}, earlierOps.Status.Phase) {
 			continue
 		}
-		needAborted, err := matchAbortCondition(earlierOps)
+		matched, err := matchAbortCondition(earlierOps)
 		if err != nil {
 			return err
 		}
-		if needAborted {
-			// abort the opsRequest that matches the abort condition.
-			patch := client.MergeFrom(earlierOps.DeepCopy())
-			earlierOps.Status.Phase = opsv1alpha1.OpsAbortedPhase
-			abortedCondition := opsv1alpha1.NewAbortedCondition(fmt.Sprintf(`Aborted as a result of the latest opsRequest "%s" being overridden`, earlierOps.Name))
-			earlierOps.SetStatusCondition(*abortedCondition)
-			earlierOps.Status.CompletionTimestamp = metav1.Time{Time: time.Now()}
-			if err = cli.Status().Patch(reqCtx.Ctx, earlierOps, patch); err != nil {
+		if !matched {
+			continue
+		}
+		if earlierOps.Status.Phase == opsv1alpha1.OpsPendingPhase && earlierOps.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] != "" {
+			// An earlier queue entry can be a successor of this Action.
+			// Leave it and isolated cycles to evaluate their own dependencies.
+			node, err := deps.visit(reqCtx.Ctx, earlierOps, nil)
+			if err != nil {
 				return err
 			}
-			opsRes.Recorder.Event(earlierOps, corev1.EventTypeNormal, abortedCondition.Type, abortedCondition.Message)
-			index, _ := GetOpsRecorderFromSlice(opsRequestSlice, earlierOps.Name)
-			if index != -1 {
-				opsRequestSlice = slices.Delete(opsRequestSlice, index, index+1)
+			if node.waitsOnCycle || node.before.Has(opsRes.OpsRequest.Name) {
+				continue
 			}
+		}
+		patch := client.MergeFrom(earlierOps.DeepCopy())
+		earlierOps.Status.Phase = opsv1alpha1.OpsAbortedPhase
+		abortedCondition := opsv1alpha1.NewAbortedCondition(fmt.Sprintf(`Aborted as a result of the latest opsRequest "%s" being overridden`, earlierOps.Name))
+		earlierOps.SetStatusCondition(*abortedCondition)
+		earlierOps.Status.CompletionTimestamp = metav1.Time{Time: time.Now()}
+		if err = cli.Status().Patch(reqCtx.Ctx, earlierOps, patch); err != nil {
+			return err
+		}
+		opsRes.Recorder.Event(earlierOps, corev1.EventTypeNormal, abortedCondition.Type, abortedCondition.Message)
+		index, _ := GetOpsRecorderFromSlice(opsRequestSlice, earlierOps.Name)
+		if index != -1 {
+			opsRequestSlice = slices.Delete(opsRequestSlice, index, index+1)
 		}
 	}
 	return opsutil.UpdateClusterOpsAnnotations(reqCtx.Ctx, cli, opsRes.Cluster, opsRequestSlice)

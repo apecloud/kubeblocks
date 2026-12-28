@@ -22,18 +22,22 @@ package operations
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	opsv1alpha1 "github.com/apecloud/kubeblocks/apis/operations/v1alpha1"
@@ -156,7 +160,7 @@ parameter: {
 			configMap.Data = map[string]string{testparameters.MysqlConfigFile: template.Data[testparameters.MysqlConfigFile]}
 			Expect(testCtx.CreateObj(ctx, configMap)).Should(Succeed())
 
-			By("create Start opsRequest")
+			By("create a reconfigure OpsRequest")
 			ops := testops.NewOpsRequestObj("start-ops-"+randomStr, testCtx.DefaultNamespace,
 				clusterName, opsv1alpha1.ReconfiguringType)
 			ops.Spec.Reconfigures = []opsv1alpha1.Reconfigure{
@@ -174,19 +178,18 @@ parameter: {
 			}
 			opsRes.OpsRequest = testops.CreateOpsRequest(ctx, testCtx, ops)
 
-			By("test start action and reconcile function")
+			By("submit the parameter changes")
 			Expect(opsutil.UpdateClusterOpsAnnotations(ctx, k8sClient, opsRes.Cluster, nil)).Should(Succeed())
 
 			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsPendingPhase
 			_, err := GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
-			// do start action
+			before := opsRes.OpsRequest.DeepCopy()
 			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			_, err = GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
-			Expect(err).ShouldNot(HaveOccurred())
-
+			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
+			Expect(k8sClient.Status().Patch(ctx, opsRes.OpsRequest, client.MergeFrom(before))).To(Succeed())
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsRunningPhase))
 			Expect(testCtx.Cli.Get(ctx, client.ObjectKeyFromObject(opsRes.OpsRequest), opsRes.OpsRequest)).Should(Succeed())
 
@@ -223,6 +226,13 @@ parameter: {
 				SetCompName(defaultCompName).
 				GetObject()
 			Expect(testCtx.CreateObj(ctx, componentParameter)).Should(Succeed())
+			Expect(testapps.GetAndChangeObjStatus(&testCtx, client.ObjectKeyFromObject(componentParameter), func(cp *parametersv1alpha1.ComponentParameter) {
+				cp.Status.ObservedGeneration = cp.Generation
+				cp.Status.Phase = parametersv1alpha1.CFinishedPhase
+				cp.Status.ConfigurationItemStatus = []parametersv1alpha1.ConfigTemplateItemDetailStatus{{
+					Name: "mysql-config", Phase: parametersv1alpha1.CFinishedPhase,
+				}}
+			})()).Should(Succeed())
 
 			By("create a reconfigure opsRequest")
 			ops := testops.NewOpsRequestObj("failed-reconfigure-"+randomStr, testCtx.DefaultNamespace,
@@ -247,8 +257,11 @@ parameter: {
 			_, err := GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
+			before := opsRes.OpsRequest.DeepCopy()
 			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
+			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
+			Expect(k8sClient.Status().Patch(ctx, opsRes.OpsRequest, client.MergeFrom(before))).To(Succeed())
 			Eventually(testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(componentParameter), func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
 				g.Expect(cp.Spec.Desired).ShouldNot(BeNil())
 				g.Expect(cp.Spec.Desired.Assignments).Should(HaveKeyWithValue("maxmemory-samples", pointer.String("0")))
@@ -271,7 +284,9 @@ parameter: {
 				g.Expect(fetched.Status.Phase).Should(Equal(opsv1alpha1.OpsFailedPhase))
 				condition := meta.FindStatusCondition(fetched.Status.Conditions, opsv1alpha1.ConditionTypeFailed)
 				g.Expect(condition).ShouldNot(BeNil())
-				g.Expect(condition.Message).Should(ContainSubstring("maxmemory-samples"))
+				g.Expect(condition.Message).Should(Equal(opsv1alpha1.NewFailedCondition(fetched, nil).Message))
+				g.Expect(fetched.Status.Components[defaultCompName].Reason).To(Equal(opsv1alpha1.ReasonReconfigureFailed))
+				g.Expect(fetched.Status.Components[defaultCompName].Message).To(ContainSubstring("maxmemory-samples"))
 			})).Should(Succeed())
 		})
 	})
@@ -354,15 +369,14 @@ func TestReconfigurePersistsSetRemoveAndReset(t *testing.T) {
 				Spec:       parametersv1alpha1.ComponentParameterSpec{ClusterName: "cluster", ComponentName: "component", Desired: tt.initial},
 			}
 			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cp).Build()
-			cluster := &appsv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: "default"}}
-			action := &reconfigureAction{}
 			reconfigure := opsv1alpha1.Reconfigure{Parameters: tt.pairs, Updates: tt.updates}
 			if err := validateReconfigure(reconfigure); err != nil {
 				t.Fatal(err)
 			}
-			assignments, resetKeys := reconfigureParameterInputs(reconfigure)
+			target := reconfigureParameterInputs(reconfigure)
 			for range 2 {
-				if err := action.applyReconfigureToParameters(intctrlutil.RequestCtx{Ctx: context.Background()}, cli, cluster, "component", assignments, resetKeys); err != nil {
+				desired := target.applyTo(cp.Spec.Desired)
+				if err := patchReconfigureDesired(context.Background(), cli, cp, desired); err != nil {
 					t.Fatal(err)
 				}
 				if err := cli.Get(context.Background(), client.ObjectKeyFromObject(cp), cp); err != nil {
@@ -371,6 +385,322 @@ func TestReconfigurePersistsSetRemoveAndReset(t *testing.T) {
 				if !reflect.DeepEqual(cp.Spec.Desired, tt.want) {
 					t.Fatalf("persisted desired = %#v, want %#v", cp.Spec.Desired, tt.want)
 				}
+			}
+		})
+	}
+}
+
+func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{opsv1alpha1.AddToScheme, parametersv1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cluster := &appsv1.Cluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: "default"},
+		Spec:       appsv1.ClusterSpec{ComponentSpecs: []appsv1.ClusterComponentSpec{{Name: "mysql"}}},
+	}
+	ops := &opsv1alpha1.OpsRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "reconfigure", Namespace: cluster.Namespace},
+		Spec: opsv1alpha1.OpsRequestSpec{
+			ClusterName: cluster.Name,
+			Type:        opsv1alpha1.ReconfiguringType,
+			SpecificOpsRequest: opsv1alpha1.SpecificOpsRequest{
+				Reconfigures: []opsv1alpha1.Reconfigure{{
+					ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "mysql"},
+					Parameters: []opsv1alpha1.ParameterPair{
+						{Key: "max_connections", Value: ptr.To("0")},
+						{Key: "general_log", Value: ptr.To("1")},
+					},
+				}},
+			},
+		},
+		Status: opsv1alpha1.OpsRequestStatus{
+			Phase:      opsv1alpha1.OpsRunningPhase,
+			Components: map[string]opsv1alpha1.OpsRequestComponentStatus{"mysql": {Reason: reconfigureSubmitted}},
+			LastConfiguration: opsv1alpha1.LastConfiguration{
+				Components: map[string]opsv1alpha1.LastComponentConfiguration{"mysql": {Parameters: &opsv1alpha1.LastParameters{
+					Assignments: map[string]*string{
+						"max_connections": ptr.To("500"), "general_log": ptr.To("0"),
+					},
+				}}},
+			},
+		},
+	}
+	cp := &parametersv1alpha1.ComponentParameter{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      parameterscore.GenerateComponentConfigurationName(cluster.Name, "mysql"),
+			Namespace: cluster.Namespace, Generation: 11,
+		},
+		Spec: parametersv1alpha1.ComponentParameterSpec{Desired: &parametersv1alpha1.ParameterInputs{
+			Assignments: map[string]*string{"max_connections": ptr.To("0"), "general_log": ptr.To("2")},
+		}},
+		Status: parametersv1alpha1.ComponentParameterStatus{
+			ObservedGeneration: 11,
+			Phase:              parametersv1alpha1.CMergeFailedPhase,
+			Validation: &parametersv1alpha1.ParameterValidationStatus{
+				ObservedGeneration: 11,
+				Errors: []parametersv1alpha1.ParameterValidationError{{
+					Parameter: "max_connections", Reason: parametersv1alpha1.ParameterValidationReasonInvalidValue, Message: "max_connections is invalid: " + strings.Repeat("\u754c", 15000),
+				}},
+			},
+		},
+	}
+	t.Run("a reset stays applied when validation rejects the same key", func(t *testing.T) {
+		reset := ops.DeepCopy()
+		reset.Spec.Reconfigures[0].Parameters = []opsv1alpha1.ParameterPair{{Key: "max_connections"}}
+		afterReset := cp.DeepCopy()
+		afterReset.Status.Message = "max_connections must be positive"
+		afterReset.Spec.Initial = &parametersv1alpha1.ParameterInputs{
+			Assignments: map[string]*string{"max_connections": ptr.To("0")},
+		}
+		delete(afterReset.Spec.Desired.Assignments, "max_connections")
+		cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(reset, afterReset).WithStatusSubresource(reset, afterReset).Build()
+		resource := &OpsResource{OpsRequest: reset, Cluster: cluster}
+		phase, _, err := (&reconfigureAction{}).ReconcileAction(intctrlutil.RequestCtx{Ctx: ctx}, cli, resource)
+		if phase != opsv1alpha1.OpsFailedPhase || err != nil {
+			t.Fatalf("phase = %q, error = %v", phase, err)
+		}
+		result := reset.Status.Components["mysql"]
+		if result.Reason != opsv1alpha1.ReasonReconfigureFailed || result.Message != afterReset.Status.Message {
+			t.Fatalf("unexpected reset result: %s", result.Reason)
+		}
+		if err := cli.Get(ctx, client.ObjectKeyFromObject(afterReset), afterReset); err != nil {
+			t.Fatal(err)
+		}
+		if _, restored := afterReset.Spec.Desired.Assignments["max_connections"]; restored {
+			t.Fatal("the reset override was restored")
+		}
+	})
+
+	var wroteConcurrently bool
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ops, cp).WithStatusSubresource(ops, cp).
+		WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if !wroteConcurrently {
+				wroteConcurrently = true
+				latest := &parametersv1alpha1.ComponentParameter{}
+				if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), latest); err != nil {
+					return err
+				}
+				latest.Spec.Desired.Assignments["report_host"] = ptr.To("external")
+				latest.Generation++
+				if err := cli.Update(ctx, latest); err != nil {
+					return err
+				}
+			}
+			return cli.Patch(ctx, obj, patch, opts...)
+		}}).Build()
+	resource := &OpsResource{OpsRequest: ops, Cluster: cluster}
+	reqCtx := intctrlutil.RequestCtx{Ctx: ctx}
+	if _, _, err := (&reconfigureAction{}).ReconcileAction(reqCtx, cli, resource); !apierrors.IsConflict(err) {
+		t.Fatalf("rollback error = %v, want conflict", err)
+	}
+	restarted := &opsv1alpha1.OpsRequest{}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(ops), restarted); err != nil {
+		t.Fatal(err)
+	}
+	resource.OpsRequest = restarted
+	phase, _, err := (&reconfigureAction{}).ReconcileAction(reqCtx, cli, resource)
+	if phase != opsv1alpha1.OpsRunningPhase || err != nil {
+		t.Fatalf("phase before current validation = %q, error = %v", phase, err)
+	}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
+		t.Fatal(err)
+	}
+	if actual := ptr.Deref(cp.Spec.Desired.Assignments["max_connections"], ""); actual != "0" {
+		t.Fatalf("max_connections = %q before current validation, want rejected value 0", actual)
+	}
+	cp.Status.ObservedGeneration = cp.Generation
+	cp.Status.Validation.ObservedGeneration = cp.Generation
+	if err := cli.Status().Update(ctx, cp); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		restarted := &opsv1alpha1.OpsRequest{}
+		if err := cli.Get(ctx, client.ObjectKeyFromObject(ops), restarted); err != nil {
+			t.Fatal(err)
+		}
+		resource.OpsRequest = restarted
+		phase, _, err := (&reconfigureAction{}).ReconcileAction(reqCtx, cli, resource)
+		if phase != opsv1alpha1.OpsFailedPhase || err != nil {
+			t.Fatalf("phase = %q, error = %v", phase, err)
+		}
+		result := restarted.Status.Components["mysql"]
+		if result.Reason != reconfigureRejected || !strings.Contains(result.Message, "max_connections is invalid") {
+			t.Fatalf("unexpected rollback result: %s", result.Reason)
+		}
+		if len(result.Message) > 32768 {
+			t.Fatal("reconfiguration diagnosis exceeds the status message limit")
+		}
+	}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
+		t.Fatal(err)
+	}
+	for key, expected := range map[string]string{"max_connections": "500", "general_log": "2", "report_host": "external"} {
+		if actual := ptr.Deref(cp.Spec.Desired.Assignments[key], ""); actual != expected {
+			t.Errorf("parameter %s = %q, want %q", key, actual, expected)
+		}
+	}
+}
+
+func TestReconfigureSubmissionPreconditions(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{opsv1alpha1.AddToScheme, parametersv1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cluster := &appsv1.Cluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: "default"},
+		Spec:       appsv1.ClusterSpec{ComponentSpecs: []appsv1.ClusterComponentSpec{{Name: "db"}, {Name: "mysql"}}},
+	}
+	ops := &opsv1alpha1.OpsRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "reconfigure", Namespace: cluster.Namespace},
+		Spec: opsv1alpha1.OpsRequestSpec{ClusterName: cluster.Name, Type: opsv1alpha1.ReconfiguringType, SpecificOpsRequest: opsv1alpha1.SpecificOpsRequest{
+			Reconfigures: []opsv1alpha1.Reconfigure{{
+				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "mysql"},
+				Parameters: []opsv1alpha1.ParameterPair{
+					{Key: "max_connections", Value: ptr.To("600")},
+					{Key: "general_log", Value: ptr.To("1")},
+				},
+			}, {
+				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "db"},
+				Parameters:   []opsv1alpha1.ParameterPair{{Key: "general_log", Value: ptr.To("1")}},
+			}},
+		}},
+	}
+	cp := &parametersv1alpha1.ComponentParameter{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      parameterscore.GenerateComponentConfigurationName(cluster.Name, "mysql"),
+			Namespace: cluster.Namespace, Generation: 2,
+		},
+		Spec: parametersv1alpha1.ComponentParameterSpec{Desired: &parametersv1alpha1.ParameterInputs{
+			Assignments: map[string]*string{"max_connections": ptr.To("0")},
+		}},
+		Status: parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: 1, Phase: parametersv1alpha1.CFinishedPhase},
+	}
+	db := &parametersv1alpha1.ComponentParameter{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: parameterscore.GenerateComponentConfigurationName(cluster.Name, "db"), Namespace: cluster.Namespace, Generation: 1,
+		},
+		Status: parametersv1alpha1.ComponentParameterStatus{ObservedGeneration: 1, Phase: parametersv1alpha1.CFinishedPhase},
+	}
+	before := cp.Spec.Desired.DeepCopy()
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ops, cp, db).WithStatusSubresource(ops, cp).Build()
+	resource := &OpsResource{OpsRequest: ops, Cluster: cluster, Recorder: record.NewFakeRecorder(10)}
+	reqCtx := intctrlutil.RequestCtx{Ctx: ctx}
+	action := &reconfigureAction{}
+	start := func(t *testing.T, resource *OpsResource) {
+		t.Helper()
+		if err := patchOpsRequestToCreating(reqCtx, cli, resource, action); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start(t, resource)
+	if err := action.Action(reqCtx, cli, resource); !intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeNeedWaiting) {
+		t.Fatalf("expected to wait for current settings, got %v", err)
+	}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(db), db); err != nil {
+		t.Fatal(err)
+	}
+	if db.Spec.Desired != nil {
+		t.Fatalf("submitted db before all targets were observed: %#v", db.Spec.Desired)
+	}
+
+	// A previous write may already be visible, or another writer may have changed the key.
+	// Neither result should be recorded while mysql is still waiting.
+	for _, value := range []string{"0", "1"} {
+		db.Spec.Desired = &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{"general_log": ptr.To(value)}}
+		if err := cli.Update(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		previous := ops.Status.DeepCopy()
+		if err := action.Action(reqCtx, cli, resource); !intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeNeedWaiting) {
+			t.Fatalf("general_log=%s: expected to wait, got %v", value, err)
+		}
+		if !reflect.DeepEqual(*previous, ops.Status) {
+			t.Fatalf("general_log=%s: waiting changed component results: %#v", value, ops.Status.Components)
+		}
+	}
+
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
+		t.Fatal(err)
+	}
+	cp.Status.ObservedGeneration = cp.Generation
+	cp.Status.Phase = parametersv1alpha1.CMergeFailedPhase
+	cp.Status.Message = "max_connections is invalid"
+	cp.Status.Validation = &parametersv1alpha1.ParameterValidationStatus{
+		ObservedGeneration: cp.Generation,
+		Errors: []parametersv1alpha1.ParameterValidationError{{
+			Parameter: "max_connections", Reason: parametersv1alpha1.ParameterValidationReasonInvalidValue, Message: "max_connections is invalid",
+		}},
+	}
+	if err := cli.Status().Update(ctx, cp); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := action.Action(reqCtx, cli, resource); err != nil {
+		t.Fatal(err)
+	}
+	if got := ops.Status.Components["db"].Reason; got != reconfigureSubmitted {
+		t.Fatalf("db submission after waiting: got %q, want %q", got, reconfigureSubmitted)
+	}
+	if result := ops.Status.Components["mysql"]; result.Reason != reconfigureBlocked || !strings.Contains(result.Message, cp.Status.Message) {
+		t.Fatalf("unexpected submission result: %+v", result)
+	}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cp.Spec.Desired, before) {
+		t.Fatalf("blocked submission changed desired: got %#v, want %#v", cp.Spec.Desired, before)
+	}
+
+	cp.Status.Validation = nil
+	if err := cli.Status().Update(ctx, cp); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name  string
+		value *string
+	}{
+		{name: "block-set-on-merge-failure", value: ptr.To("600")},
+		{name: "allow-reset-on-merge-failure"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := &opsv1alpha1.OpsRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: test.name, Namespace: cluster.Namespace},
+				Spec: opsv1alpha1.OpsRequestSpec{ClusterName: cluster.Name, Type: opsv1alpha1.ReconfiguringType, SpecificOpsRequest: opsv1alpha1.SpecificOpsRequest{
+					Reconfigures: []opsv1alpha1.Reconfigure{{
+						ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "mysql"},
+						Parameters:   []opsv1alpha1.ParameterPair{{Key: "max_connections", Value: test.value}},
+					}},
+				}},
+			}
+			if err := cli.Create(ctx, request); err != nil {
+				t.Fatal(err)
+			}
+			resource := &OpsResource{OpsRequest: request, Cluster: cluster, Recorder: record.NewFakeRecorder(10)}
+			start(t, resource)
+			if err := action.Action(reqCtx, cli, resource); err != nil {
+				t.Fatal(err)
+			}
+			if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
+				t.Fatal(err)
+			}
+			if test.value == nil {
+				if desired := cp.Spec.Desired; desired != nil && (len(desired.Assignments) != 0 || len(desired.Updates) != 0) {
+					t.Fatalf("reset retained desired overrides: %#v", desired)
+				}
+				return
+			}
+			if result := request.Status.Components["mysql"]; result.Reason != reconfigureBlocked || !strings.Contains(result.Message, cp.Status.Message) {
+				t.Fatalf("unexpected submission result: %+v", result)
+			}
+			if !reflect.DeepEqual(cp.Spec.Desired, before) {
+				t.Fatalf("blocked submission changed desired: got %#v, want %#v", cp.Spec.Desired, before)
 			}
 		})
 	}

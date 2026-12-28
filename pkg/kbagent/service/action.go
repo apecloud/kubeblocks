@@ -36,6 +36,30 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
 )
 
+type actionErrorHandler struct {
+	match  func(*proto.Action) bool
+	handle func(error) error
+}
+
+// Registered during package initialization and read-only while serving requests.
+var actionErrorHandlers []actionErrorHandler
+
+func registerActionErrorHandler(match func(*proto.Action) bool, handle func(error) error) {
+	actionErrorHandlers = append(actionErrorHandlers, actionErrorHandler{match: match, handle: handle})
+}
+
+func handleActionError(action *proto.Action, err error) error {
+	if action == nil {
+		return err
+	}
+	for _, handler := range actionErrorHandlers {
+		if handler.match(action) {
+			return handler.handle(err)
+		}
+	}
+	return err
+}
+
 func newActionService(logger logr.Logger, actions []proto.Action) (*actionService, error) {
 	sa := &actionService{
 		logger:  logger,
@@ -86,6 +110,7 @@ func (s *actionService) HandleRequest(ctx context.Context, payload []byte) ([]by
 	resp, err := s.handleRequest(ctx, req)
 	result := string(resp)
 	if err != nil {
+		err = handleActionError(s.actions[req.Action], err)
 		result = err.Error()
 	}
 	s.logger.Info("Action Executed", "action", req.Action, "result", result)
@@ -245,7 +270,12 @@ func startNonBlockingActionCall(ctx context.Context, action *proto.Action, param
 		stdout, err := callActionWithRetryCap(
 			actionCtx, action, parameters, arguments, &noAttemptTimeout, retryPolicy, false)
 		if err != nil && errors.Is(actionCtx.Err(), context.DeadlineExceeded) {
-			err = proto.ErrTimedOut
+			var failure *execError
+			if errors.As(err, &failure) {
+				err = &execError{error: proto.ErrTimedOut, stderr: failure.stderr}
+			} else {
+				err = proto.ErrTimedOut
+			}
 		}
 		resultChan <- &asyncResult{
 			err:    err,

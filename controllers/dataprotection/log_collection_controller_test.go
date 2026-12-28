@@ -20,15 +20,29 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package dataprotection
 
 import (
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
+	restfake "k8s.io/client-go/rest/fake"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	dpv1alpha1 "github.com/apecloud/kubeblocks/apis/dataprotection/v1alpha1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	dpbackup "github.com/apecloud/kubeblocks/pkg/dataprotection/backup"
+	dprestore "github.com/apecloud/kubeblocks/pkg/dataprotection/restore"
+	dptypes "github.com/apecloud/kubeblocks/pkg/dataprotection/types"
 	"github.com/apecloud/kubeblocks/pkg/generics"
 	testapps "github.com/apecloud/kubeblocks/pkg/testutil/apps"
 	testdp "github.com/apecloud/kubeblocks/pkg/testutil/dataprotection"
@@ -127,3 +141,85 @@ var _ = Describe("Log Collection Controller", func() {
 		})
 	})
 })
+
+func TestLogCollectionUsesOldestPod(t *testing.T) {
+	const want = dptypes.LogCollectorOutput + ": original failure"
+	owner := metav1.ObjectMeta{Name: "owner", Namespace: "default", UID: "owner-uid"}
+
+	t.Run("backup", func(t *testing.T) {
+		backup := &dpv1alpha1.Backup{ObjectMeta: owner}
+		backup.Status.Actions = []dpv1alpha1.ActionStatus{{
+			ObjectRef: &corev1.ObjectReference{Kind: constant.JobKind, Name: "task"},
+			Phase:     dpv1alpha1.ActionPhaseFailed,
+		}}
+		reconcileFailedJobLogs(t, backup, true)
+		require.Equal(t, want, backup.Status.Actions[0].FailureReason)
+	})
+
+	for _, tc := range []struct {
+		name  string
+		stage dpv1alpha1.RestoreStage
+		retry bool
+	}{
+		{"prepareData", dpv1alpha1.PrepareData, true},
+		{"postReady", dpv1alpha1.PostReady, true},
+		{"single pod", dpv1alpha1.PostReady, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := &dpv1alpha1.Restore{ObjectMeta: owner}
+			actions := &restore.Status.Actions.PostReady
+			if tc.stage == dpv1alpha1.PrepareData {
+				actions = &restore.Status.Actions.PrepareData
+			}
+			*actions = []dpv1alpha1.RestoreStatusAction{{
+				ObjectKey: dprestore.BuildJobKeyForActionStatus("task"),
+				Status:    dpv1alpha1.RestoreActionFailed,
+			}}
+			reconcileFailedJobLogs(t, restore, tc.retry)
+			require.Equal(t, want, (*actions)[0].Message)
+		})
+	}
+}
+
+func reconcileFailedJobLogs(t *testing.T, owner client.Object, retry bool) {
+	t.Helper()
+	scheme := policyTestScheme(t)
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "task", Namespace: owner.GetNamespace(), UID: "job-uid"}}
+	require.NoError(t, ctrl.SetControllerReference(owner, job, scheme))
+	job.Spec.Template.Spec.Containers = []corev1.Container{{Name: "worker"}}
+	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+
+	first := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "task-x5tcv", Namespace: job.Namespace, Labels: map[string]string{"job-name": job.Name},
+		CreationTimestamp: metav1.NewTime(time.Unix(1000, 0)),
+	}}
+	first.Status.Phase = corev1.PodFailed
+	require.NoError(t, ctrl.SetControllerReference(job, first, scheme))
+	builder := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(owner).WithObjects(owner, job, first)
+	if retry {
+		last := first.DeepCopy()
+		last.Name = "task-jvtft"
+		last.CreationTimestamp = metav1.NewTime(first.CreationTimestamp.Add(time.Minute))
+		builder.WithObjects(last)
+	}
+
+	var requests int
+	httpClient := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+		requests++
+		message := "retry failure"
+		if req.URL.Path == "/api/v1/namespaces/default/pods/task-x5tcv/log" {
+			message = "original failure"
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(message))}, nil
+	})
+	r := &LogCollectionReconciler{
+		Client:     builder.Build(),
+		RestConfig: &rest.Config{Host: "https://example.test", Transport: httpClient.Transport},
+	}
+	for range 2 {
+		_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(job)})
+		require.NoError(t, err)
+	}
+	require.Equal(t, 1, requests)
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(owner), owner))
+}

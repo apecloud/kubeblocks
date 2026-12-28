@@ -321,6 +321,9 @@ var _ = Describe("OpsUtil functions", func() {
 			_, _ = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsFailedPhase))
 
+			By("release the failed request after observing its result")
+			Expect(RemoveFromQueue(ctx, k8sClient, opsRes.Cluster, opsRes.OpsRequest.Name)).To(Succeed())
+
 			By("Test EnqueueOnForce=true")
 			opsRes.OpsRequest = createHorizontalScaling(clusterName, opsv1alpha1.HorizontalScaling{
 				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: defaultCompName},

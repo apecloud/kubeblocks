@@ -114,9 +114,14 @@ func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Cli
 	if err := PatchOpsStatus(reqCtx.Ctx, cli, resource, ops.Status.Phase); err != nil {
 		return err
 	}
+	before := ops.Status.DeepCopy()
 	ready := prepareSubmissions(ops, names, targets)
 	for _, name := range ready {
 		if err := targets[name].submit(reqCtx.Ctx, cli, ops, name); err != nil {
+			// Keep completed submissions when a later target needs a retry.
+			if patchErr := PatchOpsProgress(reqCtx.Ctx, cli, ops, before); patchErr != nil {
+				return patchErr
+			}
 			return err
 		}
 	}

@@ -23,7 +23,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"strings"
 	"text/template"
 	"time"
@@ -76,7 +75,7 @@ func (c CustomOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Clien
 // the Reconcile function for stop opsRequest.
 func (c CustomOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error) {
 	var (
-		oldOpsRequest        = opsRes.OpsRequest.DeepCopy()
+		oldOpsRequestStatus  = opsRes.OpsRequest.Status.DeepCopy()
 		opsRequestPhase      = opsRes.OpsRequest.Status.Phase
 		customSpec           = opsRes.OpsRequest.Spec.CustomOps
 		workflowContext      = NewWorkflowContext(reqCtx, cli, opsRes)
@@ -111,10 +110,8 @@ func (c CustomOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli cli
 		completedActionCount += workflowStatus.CompletedCount
 	}
 	opsRes.OpsRequest.Status.Progress = fmt.Sprintf("%d/%d", completedActionCount, compCount*len(opsRes.OpsDef.Spec.Actions))
-	if !reflect.DeepEqual(opsRes.OpsRequest.Status, oldOpsRequest.Status) {
-		if err := cli.Status().Patch(reqCtx.Ctx, opsRes.OpsRequest, client.MergeFrom(oldOpsRequest)); err != nil {
-			return opsRequestPhase, 0, err
-		}
+	if err := PatchOpsProgress(reqCtx.Ctx, cli, opsRes.OpsRequest, oldOpsRequestStatus); err != nil {
+		return opsRequestPhase, 0, err
 	}
 	// check if the ops has been finished.
 	if compCompleteCount != compCount {

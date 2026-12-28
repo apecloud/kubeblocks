@@ -671,7 +671,9 @@ var _ = Describe("OpsUtil functions", func() {
 			By("init operations resources ")
 			opsRes := prepareOpsRes("", true)
 			its := testapps.MockInstanceSetComponent(&testCtx, clusterName, defaultCompName)
-			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
+			Expect(testapps.ChangeObjStatus(&testCtx, opsRes.OpsRequest, func() {
+				opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
+			})).Should(Succeed())
 			reqCtx := intctrlutil.RequestCtx{Ctx: testCtx.Ctx}
 			matchingLabels := client.MatchingLabels{
 				constant.OpsRequestNameLabelKey:      opsRes.OpsRequest.Name,
@@ -844,7 +846,9 @@ var _ = Describe("OpsUtil functions", func() {
 					request.Annotations[ignoreRoleCheckAnnotationKey] = "true"
 				})).Should(Succeed())
 			}
-			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
+			Expect(testapps.ChangeObjStatus(&testCtx, opsRes.OpsRequest, func() {
+				opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
+			})).Should(Succeed())
 			reqCtx := intctrlutil.RequestCtx{Ctx: testCtx.Ctx}
 
 			By("expect for the prepareData Restore CR has been created.")
@@ -936,14 +940,27 @@ var _ = Describe("OpsUtil functions", func() {
 			Expect(testapps.ChangeObjStatus(&testCtx, podList[0], func() {
 				testk8s.MockPodAvailable(podList[0], metav1.Now())
 			})).Should(Succeed())
-			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsCreatingPhase
-			_, _ = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
+			By("release the failed request and admit a new rebuild")
+			Expect(RemoveFromQueue(ctx, k8sClient, opsRes.Cluster, opsRes.OpsRequest.Name)).To(Succeed())
+			opsRes.OpsRequest = createRebuildInstanceOps("", false, podList[1].Name, podList[2].Name)
+			for range 2 {
+				_, err := GetOpsManager().Do(reqCtx, k8sClient, opsRes)
+				Expect(err).ShouldNot(HaveOccurred())
+			}
 			Expect(opsRes.OpsRequest.Status.Phase).Should(Equal(opsv1alpha1.OpsCreatingPhase))
+			Expect(testapps.ChangeObjStatus(&testCtx, opsRes.OpsRequest, func() {
+				opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
+			})).Should(Succeed())
 
-			By("expect to scale out two replicas ")
-			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
-			_, _ = GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
+			By("preserve the replacement mapping across a concurrent metadata edit")
+			updated := opsRes.OpsRequest.DeepCopy()
+			Expect(k8sClient.Patch(ctx, updated, client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":{"owner":"db"}}}`)))).To(Succeed())
+			_, err := GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
+			Expect(err).ShouldNot(HaveOccurred())
 			Expect(opsRes.Cluster.Spec.GetComponentByName(defaultCompName).Replicas).Should(BeEquivalentTo(5))
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(updated), updated)).To(Succeed())
+			Expect(updated.Status.Components[defaultCompName].ProgressDetails).To(HaveLen(2))
+			opsRes.OpsRequest = updated
 
 			By("its have expected nodeSelector")
 			podPrefix := constant.GenerateWorkloadNamePattern(clusterName, defaultCompName)

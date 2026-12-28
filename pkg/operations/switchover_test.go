@@ -31,6 +31,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -189,12 +190,19 @@ var _ = Describe("", func() {
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
 
 			By("do switchover action")
+			before := opsRes.OpsRequest.Status.DeepCopy()
 			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(meta.FindStatusCondition(opsRes.OpsRequest.Status.Conditions, opsv1alpha1.ConditionTypeFailed)).Should(BeNil())
 
+			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
+			Expect(PatchOpsProgress(ctx, k8sClient, opsRes.OpsRequest, before)).To(Succeed())
+
 			testapps.MockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
 				recorder.Action(gomock.Any(), gomock.Any()).Times(1).DoAndReturn(func(ctx context.Context, req kbagentproto.ActionRequest) (kbagentproto.ActionResponse, error) {
+					// An unrelated label edit during the call must not cause a second switchover.
+					updated := opsRes.OpsRequest.DeepCopy()
+					Expect(k8sClient.Patch(ctx, updated, client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":{"owner":"db"}}}`)))).To(Succeed())
 					GinkgoWriter.Printf("ActionRequest: %#v\n", req)
 					Expect(req.Parameters["KB_SWITCHOVER_CURRENT_NAME"]).Should(Equal(instanceName))
 					rsp := kbagentproto.ActionResponse{Message: "mock success"}
@@ -216,7 +224,7 @@ var _ = Describe("", func() {
 				Expect(detail.Status).Should(Equal(detailStatus))
 				opsRes.OpsRequest = persisted
 			}
-			checkProgress(opsv1alpha1.OpsCreatingPhase, "0/1", opsv1alpha1.ProcessingProgressStatus)
+			checkProgress(opsv1alpha1.OpsRunningPhase, "0/1", opsv1alpha1.ProcessingProgressStatus)
 
 			its := &workloads.InstanceSet{}
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: compObj.Name, Namespace: clusterObj.Namespace}, its)).Should(Succeed())
@@ -230,14 +238,14 @@ var _ = Describe("", func() {
 			})).Should(Succeed())
 			_, err = GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			checkProgress(opsv1alpha1.OpsCreatingPhase, "0/1", opsv1alpha1.ProcessingProgressStatus)
+			checkProgress(opsv1alpha1.OpsRunningPhase, "0/1", opsv1alpha1.ProcessingProgressStatus)
 
 			Expect(testapps.ChangeObjStatus(&testCtx, its, func() {
 				its.Status.InstanceStatus[1].Role = testapps.Leader
 			})).Should(Succeed())
 			_, err = GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			checkProgress(opsv1alpha1.OpsCreatingPhase, "0/1", opsv1alpha1.ProcessingProgressStatus)
+			checkProgress(opsv1alpha1.OpsRunningPhase, "0/1", opsv1alpha1.ProcessingProgressStatus)
 
 			Expect(testapps.ChangeObjStatus(&testCtx, its, func() {
 				its.Status.InstanceStatus[0].Role = testapps.Follower

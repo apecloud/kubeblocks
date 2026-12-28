@@ -358,6 +358,10 @@ var _ = Describe("CustomOps", func() {
 				compObj.Status.Phase = appsv1.RunningComponentPhase
 			})).Should(Succeed())
 
+			Expect(testapps.ChangeObjStatus(&testCtx, ops, func() {
+				ops.Status.Phase = opsv1alpha1.OpsRunningPhase
+			})).Should(Succeed())
+
 			By("job should be created successfully")
 			_, err := GetOpsManager().Reconcile(reqCtx, k8sClient, opsResource)
 			Expect(err).ShouldNot(HaveOccurred())

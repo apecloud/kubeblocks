@@ -288,7 +288,7 @@ parameter: {
 					Expect(cp.Generation).To(Equal(failedGeneration))
 					Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("300")))
 				} else {
-					Expect(resource.OpsRequest.Status.Components[defaultCompName].ParameterFailureGeneration).To(Equal(failedGeneration))
+					Expect(resource.OpsRequest.Status.Components[defaultCompName].Reason).To(Equal("ParameterActionFailed"))
 					Expect(cp.Spec.Desired).To(Equal(before))
 					Expect(cp.Generation).To(BeNumerically(">", failedGeneration))
 					reconcile()

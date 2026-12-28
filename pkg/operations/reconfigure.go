@@ -152,31 +152,31 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 		}
 	}
 	// Process execution failures only after the submission results are saved.
-	inQueue, err := hasReconfigureQueueEntry(resource)
+	queue, err := opsutil.GetOpsRequestSliceFromCluster(resource.Cluster)
 	if err != nil {
 		return "", 0, err
 	}
+	index, _ := GetOpsRecorderFromSlice(queue, ops.Name)
 	for _, name := range names {
 		target := targets[name]
 		cp := target.parameter
 		result := ops.Status.Components[name]
 		if cp == nil {
 			if result.Reason == parameterActionFailed {
-				if _, _, err := finishReloadFailure(reqCtx.Ctx, cli, resource, name, parameterRollbackUnconfirmed, "rollback not confirmed because the configuration was removed"); err != nil {
+				if err := finishReloadFailure(reqCtx.Ctx, cli, resource, name, parameterRollbackUnconfirmed, "rollback not confirmed because the configuration was removed"); err != nil {
 					return "", 0, err
 				}
 			}
 			continue
 		}
 		if result.Reason == parameterActionFailed {
-			if !inQueue {
-				if _, _, err := finishReloadFailure(reqCtx.Ctx, cli, resource, name, parameterRollbackUnconfirmed, "rollback not confirmed after leaving the queue"); err != nil {
+			if index < 0 {
+				if err := finishReloadFailure(reqCtx.Ctx, cli, resource, name, parameterRollbackUnconfirmed, "rollback not confirmed after leaving the queue"); err != nil {
 					return "", 0, err
 				}
 				continue
 			}
-			_, _, err := reconcileParameterRollback(reqCtx.Ctx, cli, resource, name, cp, target.values(cp.Spec.Desired), target.submittedValues(), target.keys)
-			if err != nil {
+			if err := r.reconcileParameterRollback(reqCtx.Ctx, cli, resource, name, target, queue[index+1:]); err != nil {
 				return "", 0, err
 			}
 			continue
@@ -184,7 +184,7 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 		if isReloadOutcome(result.Reason) {
 			continue
 		}
-		if result.Reason != reconfigureSubmitted || !inQueue || cp.Status.Validation != nil || cp.Generation != cp.Status.ObservedGeneration {
+		if result.Reason != reconfigureSubmitted || index < 0 || cp.Status.Validation != nil || cp.Generation != cp.Status.ObservedGeneration {
 			continue
 		}
 		current := target.values(cp.Spec.Desired)
@@ -196,20 +196,14 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 		reason, message := reloadFailure(cp)
 		switch reason {
 		case parameterOutcomeUnknown:
-			if _, _, err := finishReloadFailure(reqCtx.Ctx, cli, resource, name, reason, message); err != nil {
+			if err := finishReloadFailure(reqCtx.Ctx, cli, resource, name, reason, message); err != nil {
 				return "", 0, err
 			}
 		case parameterActionFailed:
-			before := ops.DeepCopy()
-			setParameterResult(&ops.Status, name, reason, message)
-			component := ops.Status.Components[name]
-			component.ParameterFailureGeneration = cp.Generation
-			ops.Status.Components[name] = component
-			if err := PatchOpsStatusWithOpsDeepCopy(reqCtx.Ctx, cli, resource, before, ops.Status.Phase); err != nil {
+			if err := saveParameterResult(reqCtx.Ctx, cli, resource, name, reason, message); err != nil {
 				return "", 0, err
 			}
-			_, _, err := reconcileParameterRollback(reqCtx.Ctx, cli, resource, name, cp, current, expected, target.keys)
-			if err != nil {
+			if err := r.reconcileParameterRollback(reqCtx.Ctx, cli, resource, name, target, queue[index+1:]); err != nil {
 				return "", 0, err
 			}
 		}
@@ -276,7 +270,7 @@ func evaluateReconfigureTargets(status *opsv1alpha1.OpsRequestStatus, names []st
 			aborted = true
 			continue
 		}
-		if previous.Reason == reconfigureSubmitted && target.parameter != nil {
+		if previous.Reason == reconfigureSubmitted && target.parameter != nil && status.LastConfiguration.Components[name].Parameters != nil {
 			cp := target.parameter
 			reason, _ := reloadFailure(cp)
 			current := target.values(cp.Spec.Desired)
@@ -791,7 +785,7 @@ func markReconfigureRecoveryUnconfirmed(ops *opsv1alpha1.OpsRequest, timeout str
 }
 
 func finishReloadFailure(ctx context.Context, cli client.Client, resource *OpsResource,
-	name, reason, message string) (reconfigureTargetState, string, error) {
+	name, reason, message string) error {
 	ops := resource.OpsRequest
 	// Share 30 KiB of the condition across components, leaving room for names
 	// and the condition prefix. Keep at least 2 KiB per component in status
@@ -806,8 +800,7 @@ func finishReloadFailure(ctx context.Context, cli client.Client, resource *OpsRe
 	} else {
 		message = shortenReloadDiagnostic(message, budget)
 	}
-	err := saveParameterResult(ctx, cli, resource, name, reason, message)
-	return targetFailed, message, err
+	return saveParameterResult(ctx, cli, resource, name, reason, message)
 }
 
 func shortenReloadDiagnostic(message string, limit int) string {
@@ -818,70 +811,108 @@ func shortenReloadDiagnostic(message string, limit int) string {
 	return strings.ToValidUTF8(message[:limit-len(marker)], "") + marker
 }
 
-func reconcileParameterRollback(ctx context.Context, cli client.Client, resource *OpsResource, name string,
-	cp *parametersv1alpha1.ComponentParameter, current, expected *opsv1alpha1.LastParameters, keys map[string]bool) (reconfigureTargetState, string, error) {
+func (r *reconfigureAction) reconcileParameterRollback(ctx context.Context, cli client.Client, resource *OpsResource,
+	name string, target reconfigureTarget, later []opsv1alpha1.OpsRecorder) error {
 	ops := resource.OpsRequest
 	before := ops.Status.LastConfiguration.Components[name].Parameters
-	failedGeneration := ops.Status.Components[name].ParameterFailureGeneration
-	if !beforeReconfigureDeadline(ops) || cp.Generation < failedGeneration {
-		return targetWaiting, "", nil
+	if !beforeReconfigureDeadline(ops) {
+		return nil
 	}
-	// Only the failed generation may be written. After a lost patch response
-	// even identical submitted values can belong to a subsequent writer.
-	if failedGeneration > 0 && cp.Generation == failedGeneration && reflect.DeepEqual(current, expected) {
-		// A status-only update can conflict with the restore without changing
-		// generation. Recheck the execution result before retrying the write.
-		reason, message := reloadFailure(cp)
-		if reason == parameterOutcomeUnknown {
-			return finishReloadFailure(ctx, cli, resource, name, reason, message)
-		}
-		if reason != parameterActionFailed {
-			return finishReloadFailure(ctx, cli, resource, name, parameterRollbackUnconfirmed,
-				"rollback skipped because the reload result changed")
-		}
-		// All requested keys still match. Restore them together so interleaved
-		// unchanged Remove entries retain their original order.
-		return targetWaiting, "", restoreParameterValues(ctx, cli, cp, before, keys)
+	if before == nil {
+		return finishReloadFailure(ctx, cli, resource, name, parameterRollbackUnconfirmed,
+			"rollback skipped because previous parameter settings are missing")
 	}
-	if failedGeneration == 0 || !reflect.DeepEqual(current, before) {
+	cp := target.parameter
+	current := target.values(cp.Spec.Desired)
+	submitted := reflect.DeepEqual(current, target.submittedValues())
+	if !submitted && !reflect.DeepEqual(current, before) {
 		return finishReloadFailure(ctx, cli, resource, name, parameterRollbackUnconfirmed,
 			"rollback not confirmed because the parameter inputs changed")
 	}
-	// Parameters can advance generation again while applying restored inputs.
-	if cp.Generation != cp.Status.ObservedGeneration || cp.Generation == failedGeneration {
-		return targetWaiting, "", nil
+	// A conflicting write may have changed unrelated keys. Wait for the
+	// current configuration to settle before retrying or reporting recovery.
+	if cp.Generation != cp.Status.ObservedGeneration {
+		return nil
 	}
 	switch cp.Status.Phase {
 	case parametersv1alpha1.CFinishedPhase:
-		return finishReloadFailure(ctx, cli, resource, name, parameterRollbackSucceeded, "previous parameter overrides restored")
+		if !submitted {
+			return finishReloadFailure(ctx, cli, resource, name, parameterRollbackSucceeded, "previous parameter overrides restored")
+		}
 	case parametersv1alpha1.CMergeFailedPhase, parametersv1alpha1.CFailedAndPausePhase:
-		reason, message := reloadFailure(cp)
-		if reason == parameterOutcomeUnknown {
-			return finishReloadFailure(ctx, cli, resource, name, parameterRollbackUnconfirmed, "rollback unconfirmed: "+message)
-		}
-		if message == "" {
-			// A general CP error can contain internal details or parameter values.
-			message = "configuration phase " + string(cp.Status.Phase)
-		}
-		return finishReloadFailure(ctx, cli, resource, name, parameterRollbackFailed, "rollback failed, check manually: "+message)
+		// The failure can belong to the submission or to the restored inputs.
 	default:
-		return targetWaiting, "", nil
+		return nil
 	}
+	reason, message := reloadFailure(cp)
+	if submitted {
+		if reason == parameterOutcomeUnknown {
+			return finishReloadFailure(ctx, cli, resource, name, reason, message)
+		}
+		if reason != parameterActionFailed || cp.Status.Validation != nil {
+			return finishReloadFailure(ctx, cli, resource, name, parameterRollbackUnconfirmed,
+				"rollback skipped because the reload result changed")
+		}
+		overlap, err := r.laterReconfigureOverlaps(ctx, cli, resource.Cluster, later, name, target.keys)
+		if err != nil {
+			return err
+		}
+		if overlap {
+			return finishReloadFailure(ctx, cli, resource, name, parameterRollbackUnconfirmed,
+				"rollback skipped because a later request targets the same parameters")
+		}
+		if !beforeReconfigureDeadline(ops) {
+			return nil
+		}
+		// All requested keys still match. Restore them together so interleaved
+		// unchanged Remove entries retain their original order.
+		return restoreParameterValues(ctx, cli, cp, before, target.keys)
+	}
+	if reason == parameterOutcomeUnknown {
+		return finishReloadFailure(ctx, cli, resource, name, parameterRollbackUnconfirmed, "rollback unconfirmed: "+message)
+	}
+	if message == "" {
+		// A general CP error can contain internal details or parameter values.
+		message = "configuration phase " + string(cp.Status.Phase)
+	}
+	return finishReloadFailure(ctx, cli, resource, name, parameterRollbackFailed, "rollback failed, check manually: "+message)
 }
 
-func hasReconfigureQueueEntry(resource *OpsResource) (bool, error) {
-	queue, err := opsutil.GetOpsRequestSliceFromCluster(resource.Cluster)
-	if err != nil {
-		return false, err
+// A forced Reconfigure can submit the same values while an earlier restore retries.
+func (r *reconfigureAction) laterReconfigureOverlaps(ctx context.Context, cli client.Reader, cluster *appsv1.Cluster,
+	later []opsv1alpha1.OpsRecorder, name string, keys map[string]bool) (bool, error) {
+	for _, entry := range later {
+		if entry.InQueue || entry.Type != opsv1alpha1.ReconfiguringType {
+			continue
+		}
+		op := &opsv1alpha1.OpsRequest{}
+		if err := cli.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: entry.Name}, op); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return false, err
+		}
+		if op.Status.LastConfiguration.Components[name].Parameters == nil {
+			continue
+		}
+		targets, _, err := r.resolveTargets(ctx, cli, &OpsResource{Cluster: cluster, OpsRequest: op})
+		if err != nil {
+			return false, err
+		}
+		for key := range targets[name].keys {
+			if keys[key] {
+				return true, nil
+			}
+		}
 	}
-	index, _ := GetOpsRecorderFromSlice(queue, resource.OpsRequest.Name)
-	return index >= 0, nil
+	return false, nil
 }
 
 func beforeReconfigureDeadline(ops *opsv1alpha1.OpsRequest) bool {
 	_, expired := opsTimeout(ops)
 	return !expired
 }
+
 func saveParameterResult(ctx context.Context, cli client.Client, resource *OpsResource, name, reason, message string) error {
 	ops := resource.OpsRequest
 	before := ops.DeepCopy()
@@ -896,11 +927,6 @@ const (
 	parameterRollbackFailed      = "ParameterRollbackFailed"
 	parameterRollbackUnconfirmed = "ParameterRollbackUnconfirmed"
 )
-
-type reconfigureTargetState string
-
-const targetWaiting reconfigureTargetState = "Waiting"
-const targetFailed reconfigureTargetState = "Failed"
 
 func checkReconfigureVersion(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest) error {
 	patch := client.MergeFromWithOptions(ops.DeepCopy(), client.MergeFromWithOptimisticLock{})

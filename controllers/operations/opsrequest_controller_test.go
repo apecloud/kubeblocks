@@ -3675,6 +3675,101 @@ func TestReconfigureReloadResults(t *testing.T) {
 			g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
 		})
 	}
+	for _, retryResult := range []string{"ActionFailed", "OutcomeUnknown"} {
+		t.Run("retry a conflicting restore with "+retryResult, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			db := parameter("db", 1)
+			r, _, ops := pending(t, db)
+			reconcileOwnerTest(t, r, ops)
+			reconcileOwnerTest(t, r, ops)
+			reportReload(t, r.Client, db, "ActionFailed")
+
+			// Change an unrelated key between the read and the optimistic restore.
+			base := r.Client.(client.WithWatch)
+			r.Client = interceptor.NewClient(base, interceptor.Funcs{
+				Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if obj.GetName() == db.Name {
+						db.Spec.Desired.Assignments["general_log"] = ptr.To("1")
+						db.Generation++
+						g.Expect(cli.Update(ctx, db)).To(Succeed())
+					}
+					return cli.Patch(ctx, obj, patch, opts...)
+				},
+			})
+			key := client.ObjectKeyFromObject(ops)
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+			r.Client = base
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(r.Get(ctx, key, ops)).To(Succeed())
+			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterActionFailed"))
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+			g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
+
+			db.Status.ObservedGeneration = db.Generation
+			db.Status.Phase = parametersv1alpha1.CUpgradingPhase
+			g.Expect(r.Status().Update(ctx, db)).To(Succeed())
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(r.Get(ctx, key, ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+
+			reportReload(t, r.Client, db, retryResult)
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+			g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", ptr.To("1")))
+			want := "ParameterOutcomeUnknown"
+			if retryResult == "ActionFailed" {
+				g.Expect(db.Spec.Desired.Assignments).NotTo(HaveKey("max_connections"))
+				reportReload(t, r.Client, db, "None")
+				reconcileOwnerTest(t, r, ops)
+				want = "ParameterRollbackSucceeded"
+			} else {
+				g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
+			}
+			g.Expect(r.Get(ctx, key, ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+			g.Expect(ops.Status.Components["db"].Reason).To(Equal(want))
+			g.Expect(ops.Status.Components["db"].Message).To(ContainSubstring("reload ActionFailed"))
+		})
+	}
+	t.Run("a retry cannot restore parameters submitted by a later forced request", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db := parameter("db", 1)
+		r, _, a := pending(t, db)
+		b := a.DeepCopy()
+		b.Name = "forced"
+		b.UID = "forced"
+		b.ResourceVersion = ""
+		b.Spec.Force = true
+		b.Spec.Reconfigures[0].Parameters = append(b.Spec.Reconfigures[0].Parameters, opsv1alpha1.ParameterPair{Key: "general_log", Value: ptr.To("1")})
+		reconcileOwnerTest(t, r, a)
+		reconcileOwnerTest(t, r, a)
+		reportReload(t, r.Client, db, "ActionFailed")
+		reconcileOwnerTest(t, r, a)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired).To(BeNil())
+		reportReload(t, r.Client, db, "None")
+		g.Expect(r.Create(ctx, b)).To(Succeed())
+		b.Status.Phase = opsv1alpha1.OpsPendingPhase
+		g.Expect(r.Status().Update(ctx, b)).To(Succeed())
+		reconcileOwnerTest(t, r, b)
+		reconcileOwnerTest(t, r, b)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(b), b)).To(Succeed())
+		g.Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		reportReload(t, r.Client, db, "ActionFailed")
+		g.Expect(db.Spec.Desired.Assignments).To(HaveLen(2))
+		reconcileOwnerTest(t, r, a)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
+		g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", ptr.To("1")))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(a), a)).To(Succeed())
+		g.Expect(a.Status.Components["db"].Reason).To(Equal("ParameterRollbackUnconfirmed"))
+		reconcileOwnerTest(t, r, b)
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired).To(BeNil())
+	})
 	t.Run("timeout during recovery preserves the original failure", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()

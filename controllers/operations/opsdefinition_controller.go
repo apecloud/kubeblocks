@@ -81,7 +81,7 @@ func (r *OpsDefinitionReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return r.updateStatusUnavailable(reqCtx, opsDef, err)
 		}
 	}
-	if opsDef.Spec.ParametersSchema != nil {
+	if opsDef.Spec.ParametersSchema != nil && opsDef.Spec.ParametersSchema.OpenAPIV3Schema != nil {
 		out := &apiextensions.JSONSchemaProps{}
 		if err = apiextensionsv1.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(opsDef.Spec.ParametersSchema.OpenAPIV3Schema, out, nil); err != nil {
 			return r.updateStatusUnavailable(reqCtx, opsDef, err)

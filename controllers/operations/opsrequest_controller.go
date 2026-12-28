@@ -110,6 +110,8 @@ func (r *OpsRequestReconciler) SetupWithManager(mgr ctrl.Manager, multiClusterMg
 				old, next := e.ObjectOld.(*opsv1alpha1.OpsRequest), e.ObjectNew.(*opsv1alpha1.OpsRequest)
 				return old.Status.Phase != next.Status.Phase ||
 					old.Spec.EnqueueOnForce != next.Spec.EnqueueOnForce ||
+					old.Spec.Cancel != next.Spec.Cancel ||
+					old.DeletionTimestamp.IsZero() != next.DeletionTimestamp.IsZero() ||
 					old.Annotations[constant.DisableHAAnnotationKey] != next.Annotations[constant.DisableHAAnnotationKey] ||
 					old.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] != next.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey]
 			}})).
@@ -424,7 +426,7 @@ func dependentRequests(ctx context.Context, cache client.Reader, obj client.Obje
 	root := client.ObjectKeyFromObject(obj)
 	clusters := map[string]bool{}
 	trackQueue := func(op *opsv1alpha1.OpsRequest) {
-		if op.Status.Phase == opsv1alpha1.OpsPendingPhase || op.Annotations[constant.DisableHAAnnotationKey] != "" {
+		if op.Status.Phase == opsv1alpha1.OpsPendingPhase || op.Status.Phase == opsv1alpha1.OpsCreatingPhase || op.Annotations[constant.DisableHAAnnotationKey] != "" {
 			clusters[op.Spec.ClusterName] = true
 		}
 	}

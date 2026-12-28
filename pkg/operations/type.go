@@ -86,6 +86,7 @@ type OpsResource struct {
 	Recorder       record.EventRecorder
 	ToClusterPhase appsv1.ClusterPhase
 	Runtimes       map[string]OpsRuntime
+	preempted      bool // Observe existing work without dispatching new actions.
 }
 
 type OpsManager struct {

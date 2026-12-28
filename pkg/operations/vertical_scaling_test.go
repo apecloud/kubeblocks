@@ -355,12 +355,13 @@ var _ = Describe("VerticalScaling OpsRequest", func() {
 			Expect(err).ShouldNot(HaveOccurred())
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
 
-			By("mock the next reconcile")
-			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
+			By("waiting for the running request to observe preemption")
+			result, err := GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			Expect(testapps.ChangeObjStatus(&testCtx, ops, func() {
-				ops.Status.Phase = opsv1alpha1.OpsRunningPhase
-			})).Should(Succeed())
+			Expect(result).NotTo(BeNil())
+			opsRes.OpsRequest = firstOpsRequest
+			_, err = GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
+			Expect(err).ShouldNot(HaveOccurred())
 
 			By("the first operations request is expected to be aborted.")
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(firstOpsRequest))).Should(Equal(opsv1alpha1.OpsAbortedPhase))

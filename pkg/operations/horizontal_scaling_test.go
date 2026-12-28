@@ -854,6 +854,8 @@ var _ = Describe("HorizontalScaling OpsRequest", func() {
 				g.Expect(pobj.Status.Phase).Should(Equal(opsv1alpha1.OpsSucceedPhase))
 			})).Should(Succeed())
 
+			Expect(RemoveFromQueue(ctx, k8sClient, opsRes.Cluster, opsRes.OpsRequest.Name)).To(Succeed())
+
 			By("delete one shard by set shards to 4")
 			reqCtx = intctrlutil.RequestCtx{Ctx: ctx}
 			_ = createOpsAndToCreatingPhase(reqCtx, opsRes, opsv1alpha1.HorizontalScaling{
@@ -864,7 +866,7 @@ var _ = Describe("HorizontalScaling OpsRequest", func() {
 				g.Expect(*ops.Status.LastConfiguration.Components[secondaryCompName].Shards).Should(BeEquivalentTo(5))
 			})).Should(Succeed())
 
-			By("expect component shards to 5")
+			By("expect component shards to 4")
 			Eventually(testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(opsRes.Cluster), func(g Gomega, cluster *appsv1.Cluster) {
 				g.Expect(cluster.Spec.Shardings[0].Shards).Should(BeEquivalentTo(4))
 			})).Should(Succeed())
@@ -1777,7 +1779,8 @@ func TestHorizontalScalingMixedBackupConflicts(t *testing.T) {
 					t.Fatal(err)
 				}
 				f.res.Cluster.Annotations = map[string]string{constant.OpsRequestAnnotationKey: fmt.Sprintf(`[{"name":"earlier","type":%q},{"name":"scale","type":%q}]`, opsv1alpha1.HorizontalScalingType, opsv1alpha1.HorizontalScalingType)}
-				err := (horizontalScalingOpsHandler{}).Action(f.req, f.cli, f.res)
+				f.res.OpsRequest.Status.Phase = opsv1alpha1.OpsCreatingPhase
+				_, _, err := preemption(f.req.Ctx, f.cli, f.res)
 				if !intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal) || !strings.Contains(err.Error(), `instance "demo-db-1" cannot be taken offline`) {
 					t.Fatalf("expected conflict with earlier request, got %v", err)
 				}
@@ -2567,9 +2570,12 @@ func TestHorizontalScalingCancellationCompletesAfterForwardTimeout(t *testing.T)
 	}
 }
 
-func TestHorizontalScalingTimeoutDoesNotDispatchBackupWork(t *testing.T) {
-	for _, started := range []bool{false, true} {
-		t.Run(fmt.Sprintf("restore-started-%t", started), func(t *testing.T) {
+func TestHorizontalScalingAbortDoesNotDispatchBackupWork(t *testing.T) {
+	for _, tc := range []struct{ preempt, started bool }{
+		{false, false}, {false, true}, {true, false}, {true, true},
+	} {
+		preempt, started := tc.preempt, tc.started
+		t.Run(fmt.Sprintf("preempt-%t/restore-started-%t", preempt, started), func(t *testing.T) {
 			f := newHorizontalScalingFixture(t, scaleOutRequest("db", true))
 			f.addBackup(t)
 			if err := (horizontalScalingOpsHandler{}).Action(f.req, f.cli, f.res); err != nil {
@@ -2588,13 +2594,25 @@ func TestHorizontalScalingTimeoutDoesNotDispatchBackupWork(t *testing.T) {
 					}
 				}
 			}
-			f.res.OpsRequest.Spec.TimeoutSeconds = ptr.To[int32](1)
-			if err := f.cli.Update(f.req.Ctx, f.res.OpsRequest); err != nil {
-				t.Fatal(err)
-			}
-			f.res.OpsRequest.Status.StartTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
-			if err := f.cli.Status().Update(f.req.Ctx, f.res.OpsRequest); err != nil {
-				t.Fatal(err)
+			if preempt {
+				stop := &opsv1alpha1.OpsRequest{ObjectMeta: metav1.ObjectMeta{Name: "stop", Namespace: f.res.Cluster.Namespace},
+					Spec:   opsv1alpha1.OpsRequestSpec{ClusterName: f.res.Cluster.Name, Type: opsv1alpha1.StopType, Force: true},
+					Status: opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsCreatingPhase}}
+				if err := f.cli.Create(f.req.Ctx, stop); err != nil {
+					t.Fatal(err)
+				}
+				opsutil.SetOpsRequestToCluster(f.res.Cluster, []opsv1alpha1.OpsRecorder{
+					{Name: f.res.OpsRequest.Name, Type: f.res.OpsRequest.Spec.Type}, {Name: stop.Name, Type: stop.Spec.Type},
+				})
+			} else {
+				f.res.OpsRequest.Spec.TimeoutSeconds = ptr.To[int32](1)
+				if err := f.cli.Update(f.req.Ctx, f.res.OpsRequest); err != nil {
+					t.Fatal(err)
+				}
+				f.res.OpsRequest.Status.StartTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
+				if err := f.cli.Status().Update(f.req.Ctx, f.res.OpsRequest); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if _, err := GetOpsManager().Reconcile(f.req, f.cli, f.res); err != nil {
 				t.Fatal(err)
@@ -2608,7 +2626,7 @@ func TestHorizontalScalingTimeoutDoesNotDispatchBackupWork(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !started && len(restores.Items) != 0 || f.clusterWrites != 1 {
-				t.Fatal("expired request dispatched new backup work or topology")
+				t.Fatal("aborted request dispatched new backup work or topology")
 			}
 		})
 	}

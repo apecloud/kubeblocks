@@ -68,6 +68,24 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 	if err = opsMgr.initRuntime(reqCtx, cli, opsRes); err != nil {
 		return nil, err
 	}
+	by, wait, err := preemption(reqCtx.Ctx, cli, opsRes)
+	if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal) {
+		return &ctrl.Result{}, patchFatalFailErrorCondition(reqCtx.Ctx, cli, opsRes, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if by != "" {
+		return &ctrl.Result{}, abortPreemptedOps(reqCtx, cli, opsRes, by)
+	}
+	if wait {
+		// Queue and OpsRequest changes wake us. A deadline also needs its own wake-up.
+		remaining, expired := opsTimeout(opsRequest)
+		if expired {
+			return &ctrl.Result{}, abortExpiredOps(reqCtx, cli, opsRes)
+		}
+		return &ctrl.Result{RequeueAfter: remaining}, nil
+	}
 
 	if opsRequest.Spec.Type == opsv1alpha1.CustomType {
 		err = initOpsDefAndValidate(reqCtx, cli, opsRes)
@@ -225,6 +243,14 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 			return requeueAfter, err
 		}
 	}
+	var by string
+	if opsRequest.Status.Phase == opsv1alpha1.OpsRunningPhase {
+		by, _, err = preemption(reqCtx.Ctx, cli, opsRes)
+		if err != nil {
+			return 0, err
+		}
+	}
+	opsRes.preempted = by != ""
 	opsRequestPhase, requeueAfter, err = opsBehaviour.OpsHandler.ReconcileAction(reqCtx, cli, opsRes)
 	if err != nil && opsRequestPhase != opsv1alpha1.OpsFailedPhase && opsRequestPhase != opsv1alpha1.OpsAbortedPhase {
 		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal) {
@@ -254,6 +280,9 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 		}
 		return 0, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsRequestPhase, opsv1alpha1.NewAbortedCondition(message))
 	default:
+		if by != "" {
+			return 0, abortPreemptedOps(reqCtx, cli, opsRes, by)
+		}
 		return opsMgr.checkAndHandleOpsTimeout(reqCtx, cli, opsRes, requeueAfter)
 	}
 }
@@ -301,6 +330,13 @@ func opsTimeout(ops *opsv1alpha1.OpsRequest) (remaining time.Duration, expired b
 }
 
 const opsTimeoutMessage = "Aborted due to exceeding the specified timeout period (timeoutSeconds)"
+
+func abortPreemptedOps(reqCtx intctrlutil.RequestCtx, cli client.Client, res *OpsResource, by string) error {
+	// Preemption does not own the HA switch. A Creating request may never
+	// have touched it, and another operation may still be using it.
+	return PatchOpsStatus(reqCtx.Ctx, cli, res, opsv1alpha1.OpsAbortedPhase,
+		opsv1alpha1.NewAbortedCondition(fmt.Sprintf("Preempted by OpsRequest %q", by)))
+}
 
 func abortExpiredOps(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
 	return PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsAbortedPhase,

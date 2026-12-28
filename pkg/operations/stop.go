@@ -20,7 +20,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package operations
 
 import (
-	"slices"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -56,7 +55,7 @@ func (stop StopOpsHandler) ActionStartedCondition(reqCtx intctrlutil.RequestCtx,
 	return opsv1alpha1.NewStopCondition(opsRes.OpsRequest), nil
 }
 
-// Admission and Stop.Action must agree on which operations Stop can supersede.
+// Admission and preemption must agree on which operations Stop can supersede.
 func stopCanAbort(targets componentOpsHelper, other *opsv1alpha1.OpsRequest) bool {
 	all := len(targets.componentOpsSet) == 0
 	switch other.Spec.Type {
@@ -72,6 +71,10 @@ func stopCanAbort(targets componentOpsHelper, other *opsv1alpha1.OpsRequest) boo
 	return false
 }
 
+func stoppedOrStopping(cluster *appsv1.Cluster) bool {
+	return cluster.Status.Phase == appsv1.StoppedClusterPhase || cluster.Status.Phase == appsv1.StoppingClusterPhase
+}
+
 // Action sets stop on the requested component specs and sharding templates.
 func (stop StopOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
 	var (
@@ -80,19 +83,10 @@ func (stop StopOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Clie
 	)
 
 	// if the cluster is already stopping or stopped, return
-	if slices.Contains([]appsv1.ClusterPhase{appsv1.StoppedClusterPhase,
-		appsv1.StoppingClusterPhase}, opsRes.Cluster.Status.Phase) {
+	if stoppedOrStopping(cluster) {
 		return nil
 	}
 	compOpsHelper := newComponentOpsHelper(stopList)
-	// abort earlier running opsRequests.
-	if err := abortEarlierOpsRequestWithSameKind(reqCtx, cli, opsRes, []opsv1alpha1.OpsType{opsv1alpha1.HorizontalScalingType,
-		opsv1alpha1.StartType, opsv1alpha1.RestartType, opsv1alpha1.VerticalScalingType},
-		func(earlierOps *opsv1alpha1.OpsRequest) (bool, error) {
-			return stopCanAbort(compOpsHelper, earlierOps), nil
-		}); err != nil {
-		return err
-	}
 
 	stopComp := func(compSpec *appsv1.ClusterComponentSpec, clusterCompName string) {
 		if len(stopList) > 0 {

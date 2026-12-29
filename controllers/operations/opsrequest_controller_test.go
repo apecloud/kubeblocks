@@ -3676,6 +3676,9 @@ func TestReconfigureReloadResults(t *testing.T) {
 			g.Expect(peer.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", ptr.To("1")))
 			g.Expect(ops.Status.Components["db"].Reason).To(Equal(tc.reason))
 			g.Expect(ops.Status.Components["db"].Message).To(ContainSubstring("reload " + tc.original))
+			failed := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)
+			g.Expect(failed).NotTo(BeNil())
+			g.Expect(failed.Message).To(Equal("reconfigure failed: db: " + ops.Status.Components["db"].Message))
 			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
 			g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
 		})
@@ -3898,7 +3901,7 @@ func TestReconfigureReloadResults(t *testing.T) {
 			} else {
 				g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
 				g.Expect(failed).NotTo(BeNil())
-				g.Expect(failed.Message).To(ContainSubstring("reload OutcomeUnknown"))
+				g.Expect(failed.Message).To(Equal("reconfigure failed: db: " + saved.Message))
 			}
 		})
 	}

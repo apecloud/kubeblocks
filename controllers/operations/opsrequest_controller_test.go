@@ -3651,14 +3651,15 @@ func TestReconfigureReloadResults(t *testing.T) {
 		t.Run(tc.reason, func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
-			db := parameter("db", 1)
-			r, cluster, ops := pending(t, db)
+			db, peer := parameter("db", 1), parameter("peer", 1)
+			r, cluster, ops := pending(t, db, peer)
 			reconcileOwnerTest(t, r, ops)
 			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
 			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
 			reconcileOwnerTest(t, r, ops)
 			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
 			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			reportReload(t, r.Client, peer, "None")
 			reportReload(t, r.Client, db, tc.original)
 			reconcileOwnerTest(t, r, ops)
 			if tc.recovery != "" {
@@ -3669,6 +3670,9 @@ func TestReconfigureReloadResults(t *testing.T) {
 			}
 			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
 			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+			g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureSucceeded"))
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
+			g.Expect(peer.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", ptr.To("1")))
 			g.Expect(ops.Status.Components["db"].Reason).To(Equal(tc.reason))
 			g.Expect(ops.Status.Components["db"].Message).To(ContainSubstring("reload " + tc.original))
 			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
@@ -3733,45 +3737,8 @@ func TestReconfigureReloadResults(t *testing.T) {
 			g.Expect(ops.Status.Components["db"].Message).To(ContainSubstring("reload ActionFailed"))
 		})
 	}
-	t.Run("a retry cannot restore parameters submitted by a later forced request", func(t *testing.T) {
-		g := NewWithT(t)
-		ctx := t.Context()
-		db := parameter("db", 1)
-		r, _, a := pending(t, db)
-		b := a.DeepCopy()
-		b.Name = "forced"
-		b.UID = "forced"
-		b.ResourceVersion = ""
-		b.Spec.Force = true
-		b.Spec.Reconfigures[0].Parameters = append(b.Spec.Reconfigures[0].Parameters, opsv1alpha1.ParameterPair{Key: "general_log", Value: ptr.To("1")})
-		reconcileOwnerTest(t, r, a)
-		reconcileOwnerTest(t, r, a)
-		reportReload(t, r.Client, db, "ActionFailed")
-		reconcileOwnerTest(t, r, a)
-		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
-		g.Expect(db.Spec.Desired).To(BeNil())
-		reportReload(t, r.Client, db, "None")
-		g.Expect(r.Create(ctx, b)).To(Succeed())
-		b.Status.Phase = opsv1alpha1.OpsPendingPhase
-		g.Expect(r.Status().Update(ctx, b)).To(Succeed())
-		reconcileOwnerTest(t, r, b)
-		reconcileOwnerTest(t, r, b)
-		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(b), b)).To(Succeed())
-		g.Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-		reportReload(t, r.Client, db, "ActionFailed")
-		g.Expect(db.Spec.Desired.Assignments).To(HaveLen(2))
-		reconcileOwnerTest(t, r, a)
-		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
-		g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
-		g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", ptr.To("1")))
-		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(a), a)).To(Succeed())
-		g.Expect(a.Status.Components["db"].Reason).To(Equal("ParameterRollbackUnconfirmed"))
-		reconcileOwnerTest(t, r, b)
-		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
-		g.Expect(db.Spec.Desired).To(BeNil())
-	})
 	for _, expired := range []bool{false, true} {
-		t.Run(fmt.Sprintf("terminal write retry after dequeue expired=%t", expired), func(t *testing.T) {
+		t.Run(fmt.Sprintf("preserve unknown outcome on terminal write retry expired=%t", expired), func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
 			db := parameter("db", 1)

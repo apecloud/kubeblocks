@@ -40,7 +40,6 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	"github.com/apecloud/kubeblocks/pkg/controller/sharding"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
-	opsutil "github.com/apecloud/kubeblocks/pkg/operations/util"
 	"github.com/apecloud/kubeblocks/pkg/parameters"
 	parameterscore "github.com/apecloud/kubeblocks/pkg/parameters/core"
 )
@@ -130,19 +129,6 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 	if len(ops.Status.LastConfiguration.Components) == 0 {
 		return opsv1alpha1.OpsFailedPhase, 0, intctrlutil.NewFatalError("reconfigure failed: missing previous parameter settings")
 	}
-	queue, err := opsutil.GetOpsRequestSliceFromCluster(resource.Cluster)
-	if err != nil {
-		return "", 0, err
-	}
-	index, _ := GetOpsRecorderFromSlice(queue, ops.Name)
-	// The manager can dequeue before its terminal status write succeeds.
-	// A successor may already have changed the configuration.
-	if index < 0 && hasReloadOutcome(ops) {
-		if err := PatchOpsStatus(reqCtx.Ctx, cli, resource, ops.Status.Phase); err != nil {
-			return "", 0, err
-		}
-		return opsv1alpha1.OpsFailedPhase, 0, reloadFailureSummary(ops)
-	}
 	names, targets, err := r.loadTargets(reqCtx.Ctx, cli, resource)
 	if err != nil {
 		return "", 0, err
@@ -170,15 +156,12 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 			continue
 		}
 		if result.Reason == parameterActionFailed {
-			if err := r.reconcileParameterRollback(reqCtx.Ctx, cli, resource, name, target, queue[index+1:]); err != nil {
+			if err := reconcileParameterRollback(reqCtx.Ctx, cli, resource, name, target); err != nil {
 				return "", 0, err
 			}
 			continue
 		}
-		if isReloadOutcome(result.Reason) {
-			continue
-		}
-		if result.Reason != reconfigureSubmitted || index < 0 || cp.Status.Validation != nil || cp.Generation != cp.Status.ObservedGeneration {
+		if result.Reason != reconfigureSubmitted || cp.Status.Validation != nil || cp.Generation != cp.Status.ObservedGeneration {
 			continue
 		}
 		current := target.values(cp.Spec.Desired)
@@ -197,7 +180,7 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 			if err := saveParameterResult(reqCtx.Ctx, cli, resource, name, reason, message); err != nil {
 				return "", 0, err
 			}
-			if err := r.reconcileParameterRollback(reqCtx.Ctx, cli, resource, name, target, queue[index+1:]); err != nil {
+			if err := reconcileParameterRollback(reqCtx.Ctx, cli, resource, name, target); err != nil {
 				return "", 0, err
 			}
 		}
@@ -218,7 +201,7 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 				return opsv1alpha1.OpsRunningPhase, 0, nil
 			}
 		}
-		return opsv1alpha1.OpsFailedPhase, 0, reloadFailureSummary(ops)
+		return opsv1alpha1.OpsFailedPhase, 0, reloadFailureSummary(ops, names)
 	}
 	if phase == opsv1alpha1.OpsAbortedPhase {
 		return phase, 0, errors.New("reconfiguration aborted, see status.components for details")
@@ -742,9 +725,9 @@ func hasReloadOutcome(ops *opsv1alpha1.OpsRequest) bool {
 	return false
 }
 
-func reloadFailureSummary(ops *opsv1alpha1.OpsRequest) error {
+func reloadFailureSummary(ops *opsv1alpha1.OpsRequest, names []string) error {
 	var messages []string
-	for _, name := range slices.Sorted(maps.Keys(ops.Status.LastConfiguration.Components)) {
+	for _, name := range names {
 		result := ops.Status.Components[name]
 		if result.Reason == parameterActionFailed || isReloadOutcome(result.Reason) ||
 			result.Reason == reconfigureRejected || result.Reason == reconfigureBlocked || result.Reason == reconfigureAborted {
@@ -781,8 +764,8 @@ func shortenReloadDiagnostic(message string, limit int) string {
 	return strings.ToValidUTF8(message[:limit-len(marker)], "") + marker
 }
 
-func (r *reconfigureAction) reconcileParameterRollback(ctx context.Context, cli client.Client, resource *OpsResource,
-	name string, target reconfigureTarget, later []opsv1alpha1.OpsRecorder) error {
+func reconcileParameterRollback(ctx context.Context, cli client.Client, resource *OpsResource,
+	name string, target reconfigureTarget) error {
 	ops := resource.OpsRequest
 	before := ops.Status.LastConfiguration.Components[name].Parameters
 	if before == nil {
@@ -820,14 +803,6 @@ func (r *reconfigureAction) reconcileParameterRollback(ctx context.Context, cli 
 			return finishReloadFailure(ctx, cli, resource, name, parameterRollbackUnconfirmed,
 				"rollback skipped because the reload result changed")
 		}
-		overlap, err := r.laterReconfigureOverlaps(ctx, cli, resource.Cluster, later, name, target.keys)
-		if err != nil {
-			return err
-		}
-		if overlap {
-			return finishReloadFailure(ctx, cli, resource, name, parameterRollbackUnconfirmed,
-				"rollback skipped because a later request targets the same parameters")
-		}
 		// All requested keys still match. Restore them together so interleaved
 		// unchanged Remove entries retain their original order.
 		return restoreParameterValues(ctx, cli, cp, before, target.keys)
@@ -840,36 +815,6 @@ func (r *reconfigureAction) reconcileParameterRollback(ctx context.Context, cli 
 		message = "configuration phase " + string(cp.Status.Phase)
 	}
 	return finishReloadFailure(ctx, cli, resource, name, parameterRollbackFailed, "rollback failed, check manually: "+message)
-}
-
-// A forced Reconfigure can submit the same values while an earlier restore retries.
-func (r *reconfigureAction) laterReconfigureOverlaps(ctx context.Context, cli client.Reader, cluster *appsv1.Cluster,
-	later []opsv1alpha1.OpsRecorder, name string, keys map[string]bool) (bool, error) {
-	for _, entry := range later {
-		if entry.InQueue || entry.Type != opsv1alpha1.ReconfiguringType {
-			continue
-		}
-		op := &opsv1alpha1.OpsRequest{}
-		if err := cli.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: entry.Name}, op); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			return false, err
-		}
-		if op.Status.LastConfiguration.Components[name].Parameters == nil {
-			continue
-		}
-		targets, _, err := r.resolveTargets(ctx, cli, &OpsResource{Cluster: cluster, OpsRequest: op})
-		if err != nil {
-			return false, err
-		}
-		for key := range targets[name].keys {
-			if keys[key] {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
 }
 
 func saveParameterResult(ctx context.Context, cli client.Client, resource *OpsResource, name, reason, message string) error {

@@ -378,13 +378,11 @@ func (purpose dependencyPurpose) readPrerequisites(ctx context.Context, reader c
 			}
 			return nil, nil, err
 		}
-		if dep.Status.Phase == opsv1alpha1.OpsSucceedPhase || (purpose == forPreemption && dep.IsComplete()) {
-			continue
-		}
-		if dep.IsComplete() {
+		if !dep.IsComplete() {
+			unfinished = append(unfinished, dep)
+		} else if purpose == forAdmission && dep.Status.Phase != opsv1alpha1.OpsSucceedPhase {
 			return nil, dep, nil
 		}
-		unfinished = append(unfinished, dep)
 	}
 	return unfinished, nil, nil
 }

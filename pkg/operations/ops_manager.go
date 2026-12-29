@@ -110,11 +110,8 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 	if err == nil {
 		if decision.wait {
 			// Queue and OpsRequest changes wake us. A deadline also needs its own wake-up.
-			remaining, expired := opsTimeout(opsRequest)
-			if expired {
-				return &ctrl.Result{}, abortExpiredOps(reqCtx, cli, opsRes)
-			}
-			return &ctrl.Result{RequeueAfter: remaining}, nil
+			remaining, err := opsMgr.checkAndHandleOpsTimeout(reqCtx, cli, opsRes, 0)
+			return &ctrl.Result{RequeueAfter: remaining}, err
 		}
 		if err = updateHAConfigIfNecessary(reqCtx, cli, opsRequest, "false"); err != nil {
 			return nil, err

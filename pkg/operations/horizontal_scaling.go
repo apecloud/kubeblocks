@@ -21,6 +21,7 @@ package operations
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -105,9 +106,20 @@ func (hs horizontalScalingOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli 
 	return cli.Update(reqCtx.Ctx, opsRes.Cluster)
 }
 
-// ReconcileAction will be performed when action is done and loops till OpsRequest.status.phase is Succeed/Failed.
-// the Reconcile function for horizontal scaling opsRequest.
 func (hs horizontalScalingOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error) {
+	if rollingActionGenerationPending(opsRes) {
+		return opsv1alpha1.OpsRunningPhase, time.Second, nil
+	}
+	// Check every target before a completed Restore can write the Cluster or
+	// observations of a replacement allocation can advance this request.
+	match, err := hs.replicaTargetsMatch(opsRes)
+	if err != nil {
+		return opsv1alpha1.OpsRunningPhase, 0, err
+	}
+	if !match {
+		return opsv1alpha1.OpsAbortedPhase, 0, nil
+	}
+
 	opsRequest := opsRes.OpsRequest
 	oldOpsRequest := opsRequest.DeepCopy()
 	if opsRequest.Status.Components == nil {
@@ -152,6 +164,50 @@ func (hs horizontalScalingOpsHandler) ReconcileAction(reqCtx intctrlutil.Request
 		return opsv1alpha1.OpsFailedPhase, 0, failureErr
 	}
 	return opsv1alpha1.OpsSucceedPhase, 0, nil
+}
+
+func (hs horizontalScalingOpsHandler) replicaTargetsMatch(opsRes *OpsResource) (bool, error) {
+	ops := opsRes.OpsRequest
+	for _, target := range ops.Spec.HorizontalScalingList {
+		if target.Shards != nil {
+			continue
+		}
+		name := target.ComponentName
+		current := getComponentSpecOrShardingTemplate(opsRes.Cluster, name)
+		last := ops.Status.LastConfiguration.Components[name]
+		if current == nil || last.Replicas == nil {
+			return false, nil
+		}
+		if ops.Status.Phase == opsv1alpha1.OpsCancellingPhase {
+			if !matchesReplicaTarget(current, *last.Replicas, last.InstanceTemplates, last.OfflineInstances) {
+				return false, nil
+			}
+			continue
+		}
+		// Before Restore completion the original allocation is expected. The
+		// target may also have been written before its status patch succeeded.
+		if isBackupScaling(target) && ops.Status.Components[name].Message != "Restore Data Completed" &&
+			matchesReplicaTarget(current, *last.Replicas, last.InstanceTemplates, last.OfflineInstances) {
+			continue
+		}
+		replicas, templates, offline, err := hs.getExpectedCompValues(opsRes, last, target)
+		if err != nil {
+			return false, err
+		}
+		if !matchesReplicaTarget(current, replicas, templates, offline) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func matchesReplicaTarget(current *appsv1.ClusterComponentSpec, replicas int32, templates []appsv1.InstanceTemplate, offline []string) bool {
+	if current.Replicas != replicas || !sets.New(current.OfflineInstances...).Equal(sets.New(offline...)) {
+		return false
+	}
+	actual, valid := expectedTemplateReplicas(current)
+	expected, ok := expectedTemplateReplicas(&appsv1.ClusterComponentSpec{Replicas: replicas, Instances: templates})
+	return valid && ok && maps.Equal(actual, expected)
 }
 
 func (hs horizontalScalingOpsHandler) reconcileScalingTarget(reqCtx intctrlutil.RequestCtx, cli client.Client,
@@ -442,21 +498,26 @@ func (hs horizontalScalingOpsHandler) Cancel(reqCtx intctrlutil.RequestCtx, cli 
 	if changesShardCount(opsRes.OpsRequest) {
 		return intctrlutil.NewErrorf(intctrlutil.ErrorIgnoreCancel, "does not support cancellation of shard count changes during horizontal scaling.")
 	}
-	compOpsHelper := newComponentOpsHelper(opsRes.OpsRequest.Spec.HorizontalScalingList)
-	if err := compOpsHelper.cancelComponentOps(reqCtx.Ctx, cli, opsRes, func(lastConfig *opsv1alpha1.LastComponentConfiguration, comp *appsv1.ClusterComponentSpec) {
-		comp.Replicas = *lastConfig.Replicas
-		comp.Instances = lastConfig.InstanceTemplates
-		comp.OfflineInstances = lastConfig.OfflineInstances
-	}); err != nil {
-		return err
-	}
 	for name, status := range opsRes.OpsRequest.Status.Components {
 		if status.Reason == horizontalScalingFailedReason {
 			status.Reason, status.Message = "", ""
 			opsRes.OpsRequest.Status.Components[name] = status
 		}
 	}
-	return nil
+	if opsRes.OpsRequest.Status.Phase == opsv1alpha1.OpsRunningPhase {
+		// A retry may see the rollback already applied or a later edit. Leave
+		// both untouched and let Cancelling verify the saved configuration.
+		match, err := hs.replicaTargetsMatch(opsRes)
+		if err != nil || !match {
+			return err
+		}
+	}
+	compOpsHelper := newComponentOpsHelper(opsRes.OpsRequest.Spec.HorizontalScalingList)
+	return compOpsHelper.cancelComponentOps(reqCtx.Ctx, cli, opsRes, func(lastConfig *opsv1alpha1.LastComponentConfiguration, comp *appsv1.ClusterComponentSpec) {
+		comp.Replicas = *lastConfig.Replicas
+		comp.Instances = lastConfig.InstanceTemplates
+		comp.OfflineInstances = lastConfig.OfflineInstances
+	})
 }
 
 // Keep the original target order. A replica conflict can reject a request

@@ -22,7 +22,6 @@ package operations
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"time"
 
 	"github.com/pkg/errors"
@@ -68,12 +67,11 @@ func (r switchoverOpsHandler) ActionStartedCondition(reqCtx intctrlutil.RequestC
 	return opsv1alpha1.NewSwitchoveringCondition(opsRes.Cluster.Generation, ""), nil
 }
 
+// Action has no work after target validation. ReconcileAction dispatches the switch.
 func (r switchoverOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
-	return switchoverPreCheck(reqCtx, cli, opsRes, opsRes.OpsRequest.Spec.SwitchoverList)
+	return nil
 }
 
-// ReconcileAction will be performed when action is done and loops till OpsRequest.status.phase is Succeed/Failed.
-// the Reconcile function for switchover opsRequest.
 func (r switchoverOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error) {
 	var (
 		opsRequestPhase = opsv1alpha1.OpsRunningPhase
@@ -94,24 +92,49 @@ func (r switchoverOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli
 	return opsRequestPhase, 5 * time.Second, nil
 }
 
-// SaveLastConfiguration this operation only restart the pods of the component, no changes for Cluster.spec.
-// empty implementation here.
+// Switchover does not change Cluster.spec.
 func (r switchoverOpsHandler) SaveLastConfiguration(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
 	return nil
 }
 
-// switchoverPreCheck checks whether the component need switchover.
-func switchoverPreCheck(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource, switchoverList []opsv1alpha1.Switchover) error {
+func checkSwitchoverTargets(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (string, error) {
+	ops := opsRes.OpsRequest
+	var names []string
+	var lookupErr error
+	for _, sw := range ops.Spec.SwitchoverList {
+		name, err := getSwitchoverClusterComponentName(reqCtx.Ctx, cli, opsRes.Cluster, sw)
+		if err != nil {
+			if lookupErr == nil {
+				lookupErr = err
+			}
+			continue
+		}
+		if isTargetStopped(opsRes.Cluster, name) {
+			return name, nil
+		}
+		// Keep scanning for stopped targets, but precheck only the resolved prefix.
+		if lookupErr == nil {
+			names = append(names, name)
+		}
+	}
+	if ops.Status.Phase != opsv1alpha1.OpsCreatingPhase {
+		return "", nil
+	}
+	if err := switchoverPreCheck(reqCtx, cli, opsRes, names); err != nil {
+		return "", err
+	}
+	return "", lookupErr
+}
+
+// Check targets in request order before the manager disables HA.
+func switchoverPreCheck(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource, names []string) error {
 	opsRequest := opsRes.OpsRequest
-	if opsRequest.Status.Components == nil {
+	if len(names) > 0 && opsRequest.Status.Components == nil {
 		opsRequest.Status.Components = make(map[string]opsv1alpha1.OpsRequestComponentStatus)
 	}
 
-	for _, switchover := range switchoverList {
-		compName, err := getSwitchoverClusterComponentName(reqCtx.Ctx, cli, opsRes.Cluster, switchover)
-		if err != nil {
-			return err
-		}
+	for i, compName := range names {
+		switchover := opsRequest.Spec.SwitchoverList[i]
 		synthesizedComp, err := buildSynthesizedComp(reqCtx.Ctx, cli, opsRes, switchover)
 		if err != nil {
 			return err
@@ -176,7 +199,6 @@ func handleSwitchovers(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes 
 
 	opsRequest := opsRes.OpsRequest
 	oldOpsRequestStatus := opsRequest.Status.DeepCopy()
-	patch := client.MergeFrom(opsRequest.DeepCopy())
 
 	for _, switchover := range opsRequest.Spec.SwitchoverList {
 		if err := handleSwitchover(reqCtx, cli, opsRes, &switchover, opsRequest, &completedCount, &failedCount); err != nil {
@@ -185,10 +207,8 @@ func handleSwitchovers(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes 
 	}
 
 	opsRequest.Status.Progress = fmt.Sprintf("%d/%d", completedCount, expectCount)
-	if !reflect.DeepEqual(*oldOpsRequestStatus, opsRequest.Status) {
-		if err := cli.Status().Patch(reqCtx.Ctx, opsRequest, patch); err != nil {
-			return expectCount, completedCount, failedCount, err
-		}
+	if err := PatchOpsProgress(reqCtx.Ctx, cli, opsRequest, oldOpsRequestStatus); err != nil {
+		return expectCount, completedCount, failedCount, err
 	}
 
 	return expectCount, completedCount, failedCount, nil

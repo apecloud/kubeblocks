@@ -3680,6 +3680,64 @@ func TestReconfigureReloadResults(t *testing.T) {
 			g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
 		})
 	}
+	for _, reload := range []string{"None", "OutcomeUnknown"} {
+		t.Run("aggregate rejection, abort and configuration failure with "+reload, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			db, blocked := parameter("db", 1), parameter("blocked", 1)
+			removed, invalid := parameter("removed", 1), parameter("invalid", 1)
+			rejected := parameter("rejected", 1)
+			blocked.Status.Phase = parametersv1alpha1.CMergeFailedPhase
+			blocked.Status.Message = "internal client error"
+			r, _, ops := pending(t, db, blocked, removed, invalid, rejected)
+			reconcileOwnerTest(t, r, ops)
+			reconcileOwnerTest(t, r, ops)
+			reportReload(t, r.Client, db, reload)
+			g.Expect(r.Delete(ctx, removed)).To(Succeed())
+			for _, cp := range []*parametersv1alpha1.ComponentParameter{invalid, rejected} {
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+				cp.Generation++
+				g.Expect(r.Update(ctx, cp)).To(Succeed())
+				cp.Status.ObservedGeneration = cp.Generation
+				cp.Status.Phase = parametersv1alpha1.CMergeFailedPhase
+			}
+			invalid.Status.Message = "internal merge details"
+			g.Expect(r.Status().Update(ctx, invalid)).To(Succeed())
+			rejected.Status.Validation = &parametersv1alpha1.ParameterValidationStatus{
+				ObservedGeneration: rejected.Generation,
+				Errors: []parametersv1alpha1.ParameterValidationError{{
+					Parameter: "general_log", Reason: parametersv1alpha1.ParameterValidationReasonInvalidValue,
+					Message: `parameter general_log value "1" is invalid`,
+				}},
+			}
+			g.Expect(r.Status().Update(ctx, rejected)).To(Succeed())
+
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+			g.Expect(ops.Status.Components["blocked"].Reason).To(Equal("ReconfigureBlocked"))
+			g.Expect(ops.Status.Components["blocked"].Message).To(ContainSubstring("internal client error"))
+			g.Expect(ops.Status.Components["rejected"].Reason).To(Equal("ReconfigureRejected"))
+			g.Expect(ops.Status.Components["rejected"].Message).To(ContainSubstring(`value "1"`))
+			g.Expect(ops.Status.Components["removed"].Reason).To(Equal("ReconfigureAborted"))
+			g.Expect(ops.Status.Components["invalid"].Reason).To(Equal("ReconfigureFailed"))
+			g.Expect(ops.Status.Components["invalid"].Message).To(Equal("internal merge details"))
+			failed := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)
+			g.Expect(failed).NotTo(BeNil())
+			g.Expect(failed.Message).NotTo(ContainSubstring("internal merge details"))
+			g.Expect(failed.Message).NotTo(ContainSubstring("internal client error"))
+			g.Expect(failed.Message).NotTo(ContainSubstring(`value "1"`))
+			if reload == "None" {
+				g.Expect(failed.Message).To(Equal(opsv1alpha1.NewFailedCondition(ops, nil).Message))
+			} else {
+				g.Expect(failed.Message).To(ContainSubstring("blocked: parameter changes not applied"))
+				g.Expect(failed.Message).To(ContainSubstring("rejected: parameter changes not applied"))
+				for _, name := range []string{"db", "removed"} {
+					g.Expect(failed.Message).To(ContainSubstring(name + ": " + ops.Status.Components[name].Message))
+				}
+			}
+		})
+	}
 	t.Run("keep both diagnostics when the original and rollback errors are long", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()

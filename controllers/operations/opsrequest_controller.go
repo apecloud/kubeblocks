@@ -153,10 +153,12 @@ func (r *OpsRequestReconciler) fetchOpsRequest(reqCtx intctrlutil.RequestCtx, op
 func (r *OpsRequestReconciler) handleDeletion(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
 	cluster := opsRes.Cluster
 	if cluster != nil {
-		if opsRes.OpsRequest.Status.Phase == opsv1alpha1.OpsRunningPhase && !cluster.IsDeleting() {
+		// A creation request reports loss of its target through its own handler.
+		deleteWithCluster := cluster.IsDeleting() && !operations.GetOpsManager().OpsMap[opsRes.OpsRequest.Spec.Type].IsClusterCreation
+		if opsRes.OpsRequest.Status.Phase == opsv1alpha1.OpsRunningPhase && !deleteWithCluster {
 			return nil, nil
 		}
-		if cluster.IsDeleting() && opsRes.OpsRequest.DeletionTimestamp.IsZero() {
+		if deleteWithCluster && opsRes.OpsRequest.DeletionTimestamp.IsZero() {
 			// Temporary pods created by the request may prevent the Cluster's PVCs from being deleted.
 			if err := r.Client.Delete(reqCtx.Ctx, opsRes.OpsRequest); err != nil {
 				return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
@@ -182,18 +184,17 @@ func (r *OpsRequestReconciler) fetchCluster(reqCtx intctrlutil.RequestCtx, opsRe
 	if (!ok || opsBehaviour.OpsHandler == nil) && !opsRes.OpsRequest.IsComplete() && opsRes.OpsRequest.DeletionTimestamp.IsZero() {
 		return &ctrl.Result{}, operations.PatchOpsHandlerNotSupported(reqCtx.Ctx, r.Client, opsRes)
 	}
-	if opsBehaviour.IsClusterCreation {
-		// check if the cluster already exists
-		cluster.Name = opsRes.OpsRequest.Spec.GetClusterName()
-		cluster.Namespace = opsRes.OpsRequest.GetNamespace()
-		opsRes.Cluster = cluster
-		return nil, nil
-	}
-	if err := r.Client.Get(reqCtx.Ctx, client.ObjectKey{
+	key := client.ObjectKey{
 		Namespace: opsRes.OpsRequest.GetNamespace(),
 		Name:      opsRes.OpsRequest.Spec.GetClusterName(),
-	}, cluster); err != nil {
+	}
+	if err := r.Client.Get(reqCtx.Ctx, key, cluster); err != nil {
 		if apierrors.IsNotFound(err) {
+			if opsBehaviour.IsClusterCreation {
+				cluster.Namespace, cluster.Name = key.Namespace, key.Name
+				opsRes.Cluster = cluster
+				return nil, nil
+			}
 			if opsRes.OpsRequest.IsComplete() || !opsRes.OpsRequest.DeletionTimestamp.IsZero() {
 				return nil, nil
 			}
@@ -313,9 +314,7 @@ func (r *OpsRequestReconciler) reconcileStatusDuringRunningOrCanceling(reqCtx in
 
 // addClusterLabelAndSetOwnerReference adds the cluster label and set the owner reference of the OpsRequest.
 func (r *OpsRequestReconciler) addClusterLabelAndSetOwnerReference(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
-	// if the opsBehaviour will create cluster, the cluster don't exist now
-	// so don't add label and set owner reference in here
-	// it should be done in this opsRequest action
+	// Creation requests manage their own labels and are not owned by the target.
 	opsBehaviour := operations.GetOpsManager().OpsMap[opsRes.OpsRequest.Spec.Type]
 	if opsBehaviour.IsClusterCreation {
 		return nil, nil

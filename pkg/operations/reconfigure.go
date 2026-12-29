@@ -32,6 +32,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
@@ -151,16 +152,15 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 	return phase, 0, resultErr
 }
 
-// Ordered by batch precedence. Any pending target keeps the request running.
 type reconfigureOutcome uint8
 
 const (
 	targetSucceeded reconfigureOutcome = iota
+	targetWaiting
 	targetAborted
 	targetConfigFailed
 	targetRejected
 	targetReloadFailed
-	targetWaiting
 )
 
 type reconfigureResult struct {
@@ -190,7 +190,7 @@ func evaluateReconfigureTargets(status *opsv1alpha1.OpsRequestStatus, names []st
 	targets map[string]reconfigureTarget) (opsv1alpha1.OpsPhase, []parameterRollback, error) {
 	var rollbacks []parameterRollback
 	var messages []string
-	outcome := targetSucceeded
+	outcomes := sets.New[reconfigureOutcome]()
 	// Leave room for names and the condition prefix. Keep at least 2 KiB
 	// per component even when the full summary cannot fit in one condition.
 	budget := max(2*1024, 30*1024/max(1, len(names)))
@@ -201,20 +201,20 @@ func evaluateReconfigureTargets(status *opsv1alpha1.OpsRequestStatus, names []st
 		if len(result.rollbackKeys) > 0 {
 			rollbacks = append(rollbacks, parameterRollback{name: name, keys: result.rollbackKeys})
 		}
-		outcome = max(outcome, result.outcome)
+		outcomes.Insert(result.outcome)
 		if summary := result.reloadSummary(); summary != "" {
 			messages = append(messages, name+": "+summary)
 		}
 	}
-	switch outcome {
-	case targetWaiting:
+	switch {
+	case outcomes.Has(targetWaiting):
 		return opsv1alpha1.OpsRunningPhase, rollbacks, nil
-	case targetReloadFailed:
+	case outcomes.Has(targetReloadFailed):
 		message := intctrlutil.TruncateConditionMessage("reconfigure failed: " + strings.Join(messages, "; "))
 		return opsv1alpha1.OpsFailedPhase, rollbacks, intctrlutil.NewFatalError(message)
-	case targetConfigFailed, targetRejected:
+	case outcomes.HasAny(targetConfigFailed, targetRejected):
 		return opsv1alpha1.OpsFailedPhase, rollbacks, nil
-	case targetAborted:
+	case outcomes.Has(targetAborted):
 		return opsv1alpha1.OpsAbortedPhase, rollbacks, errors.New("reconfiguration aborted, see status.components for details")
 	default:
 		return opsv1alpha1.OpsSucceedPhase, rollbacks, nil

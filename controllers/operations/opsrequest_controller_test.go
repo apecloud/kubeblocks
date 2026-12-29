@@ -3680,11 +3680,16 @@ func TestReconfigureReloadResults(t *testing.T) {
 			g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
 		})
 	}
-	for _, reload := range []string{"None", "OutcomeUnknown"} {
-		t.Run("aggregate rejection, abort and configuration failure with "+reload, func(t *testing.T) {
+	// Targets are evaluated by name. Exercise a reload failure both before and after other outcomes.
+	for _, tc := range []struct{ name, reload string }{
+		{"db", "None"},
+		{"a-db", "OutcomeUnknown"},
+		{"z-db", "OutcomeUnknown"},
+	} {
+		t.Run("aggregate rejection, abort and configuration failure with "+tc.reload+" on "+tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
-			db, blocked := parameter("db", 1), parameter("blocked", 1)
+			db, blocked := parameter(tc.name, 1), parameter("blocked", 1)
 			removed, invalid := parameter("removed", 1), parameter("invalid", 1)
 			rejected := parameter("rejected", 1)
 			blocked.Status.Phase = parametersv1alpha1.CMergeFailedPhase
@@ -3692,7 +3697,7 @@ func TestReconfigureReloadResults(t *testing.T) {
 			r, _, ops := pending(t, db, blocked, removed, invalid, rejected)
 			reconcileOwnerTest(t, r, ops)
 			reconcileOwnerTest(t, r, ops)
-			reportReload(t, r.Client, db, reload)
+			reportReload(t, r.Client, db, tc.reload)
 			g.Expect(r.Delete(ctx, removed)).To(Succeed())
 			for _, cp := range []*parametersv1alpha1.ComponentParameter{invalid, rejected} {
 				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
@@ -3727,12 +3732,12 @@ func TestReconfigureReloadResults(t *testing.T) {
 			g.Expect(failed.Message).NotTo(ContainSubstring("internal merge details"))
 			g.Expect(failed.Message).NotTo(ContainSubstring("internal client error"))
 			g.Expect(failed.Message).NotTo(ContainSubstring(`value "1"`))
-			if reload == "None" {
+			if tc.reload == "None" {
 				g.Expect(failed.Message).To(Equal(opsv1alpha1.NewFailedCondition(ops, nil).Message))
 			} else {
 				g.Expect(failed.Message).To(ContainSubstring("blocked: parameter changes not applied"))
 				g.Expect(failed.Message).To(ContainSubstring("rejected: parameter changes not applied"))
-				for _, name := range []string{"db", "removed"} {
+				for _, name := range []string{tc.name, "removed"} {
 					g.Expect(failed.Message).To(ContainSubstring(name + ": " + ops.Status.Components[name].Message))
 				}
 			}

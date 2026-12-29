@@ -2584,15 +2584,31 @@ func (f *horizontalScalingFixture) forceStop(t *testing.T) {
 }
 
 func TestForceStopDuringBackupScalingRollback(t *testing.T) {
-	for _, complete := range []bool{false, true} {
-		t.Run(fmt.Sprintf("complete-%t", complete), func(t *testing.T) {
-			f := newHorizontalScalingFixture(t, scaleOutRequest("db", true))
+	for _, scenario := range []string{
+		"pending", "complete", "replicas changed", "template changed", "offline instances changed",
+		"changed after restore", "ordinary component changed",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newHorizontalScalingFixture(t, scaleOutRequest("db", true), scaleOutRequest("aux", false))
 			f.addBackup(t)
 			hs := horizontalScalingOpsHandler{}
 			if err := hs.Action(f.req, f.cli, f.res); err != nil {
 				t.Fatal(err)
 			}
 			f.reconcile(t, opsv1alpha1.OpsRunningPhase)
+			if scenario == "changed after restore" {
+				restores := &dpv1alpha1.RestoreList{}
+				if err := f.cli.List(f.req.Ctx, restores); err != nil || len(restores.Items) != 1 {
+					t.Fatalf("expected one restore: %v", err)
+				}
+				restore := &restores.Items[0]
+				restore.Status.Phase = dpv1alpha1.RestorePhaseCompleted
+				if err := f.cli.Status().Update(f.req.Ctx, restore); err != nil {
+					t.Fatal(err)
+				}
+				f.reconcile(t, opsv1alpha1.OpsRunningPhase)
+				f.replicas(t, "db", 2)
+			}
 			op := f.res.OpsRequest
 			op.Spec.Cancel = true
 			if err := f.cli.Update(f.req.Ctx, op); err != nil {
@@ -2606,17 +2622,36 @@ func TestForceStopDuringBackupScalingRollback(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := opsv1alpha1.OpsAbortedPhase
-			if complete {
-				publishHorizontalScalingResult(t, f)
+			spec := &f.res.Cluster.Spec.ComponentSpecs[0]
+			switch scenario {
+			case "complete":
 				want = opsv1alpha1.OpsCancelledPhase
+			case "replicas changed", "changed after restore":
+				spec.Replicas = 3
+			case "ordinary component changed":
+				f.res.Cluster.Spec.ComponentSpecs[1].Replicas = 3
+			case "template changed":
+				spec.Instances = []appsv1.InstanceTemplate{{Name: "blue", Replicas: ptr.To(int32(1))}}
+			case "offline instances changed":
+				spec.OfflineInstances = []string{"demo-db-0"}
+			}
+			if scenario != "pending" {
+				if err := f.cli.Update(f.req.Ctx, f.res.Cluster); err != nil {
+					t.Fatal(err)
+				}
+				publishHorizontalScalingResult(t, f)
 			}
 			f.forceStop(t)
+			before := op.Status.Progress
 			writes := f.clusterWrites
 			if _, err := GetOpsManager().Reconcile(f.req, f.cli, f.res); err != nil {
 				t.Fatal(err)
 			}
 			if op.Status.Phase != want || f.clusterWrites != writes {
 				t.Fatalf("phase=%s, want %s, extra cluster writes=%d", op.Status.Phase, want, f.clusterWrites-writes)
+			}
+			if scenario != "pending" && scenario != "complete" && op.Status.Progress != before {
+				t.Fatalf("replacement progress attributed to rollback: %s -> %s", before, op.Status.Progress)
 			}
 		})
 	}

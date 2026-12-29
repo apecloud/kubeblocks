@@ -162,7 +162,7 @@ func canRunWithLaterHolder(op, holder *opsv1alpha1.OpsRequest) bool {
 // targets still occupy the queue. Only the request itself acts on this decision.
 func preemption(ctx context.Context, cli client.Reader, res *OpsResource) (string, bool, error) {
 	op := res.OpsRequest
-	if !participatesInPreemption(op.Spec.Type) {
+	if !ParticipatesInPreemption(op.Spec.Type) {
 		return "", false, nil
 	}
 	queue, err := opsutil.GetOpsRequestSliceFromCluster(res.Cluster)
@@ -179,7 +179,7 @@ func preemption(ctx context.Context, cli client.Reader, res *OpsResource) (strin
 			requests[i] = op
 			continue
 		}
-		if !participatesInPreemption(record.Type) {
+		if !ParticipatesInPreemption(record.Type) {
 			continue
 		}
 		other := &opsv1alpha1.OpsRequest{}
@@ -257,7 +257,8 @@ func canPreempt(cluster *appsv1.Cluster, source *opsv1alpha1.OpsRequest, current
 	return true
 }
 
-func participatesInPreemption(kind opsv1alpha1.OpsType) bool {
+// ParticipatesInPreemption reports whether a request of this type can preempt or be preempted.
+func ParticipatesInPreemption(kind opsv1alpha1.OpsType) bool {
 	switch kind {
 	case opsv1alpha1.StartType, opsv1alpha1.StopType, opsv1alpha1.RestartType,
 		opsv1alpha1.VerticalScalingType, opsv1alpha1.HorizontalScalingType, opsv1alpha1.UpgradeType:

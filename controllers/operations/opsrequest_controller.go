@@ -33,7 +33,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -402,10 +401,9 @@ func (r *OpsRequestReconciler) cleanupQueue(reqCtx intctrlutil.RequestCtx, clust
 
 func opsRequestAffectsQueue(e event.UpdateEvent) bool {
 	old, next := e.ObjectOld.(*opsv1alpha1.OpsRequest), e.ObjectNew.(*opsv1alpha1.OpsRequest)
-	return old.Status.Phase != next.Status.Phase ||
-		old.Spec.EnqueueOnForce != next.Spec.EnqueueOnForce ||
-		old.Spec.Cancel != next.Spec.Cancel ||
-		(next.Status.Phase == opsv1alpha1.OpsCreatingPhase && ptr.Deref(old.Spec.TimeoutSeconds, 0) != ptr.Deref(next.Spec.TimeoutSeconds, 0)) ||
+	// A spec edit on either side can create or remove a preemption conflict.
+	return old.Generation != next.Generation ||
+		old.Status.Phase != next.Status.Phase ||
 		old.DeletionTimestamp.IsZero() != next.DeletionTimestamp.IsZero() ||
 		old.Annotations[constant.DisableHAAnnotationKey] != next.Annotations[constant.DisableHAAnnotationKey] ||
 		old.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] != next.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey]
@@ -435,7 +433,8 @@ func dependentRequests(ctx context.Context, cache client.Reader, obj client.Obje
 	root := client.ObjectKeyFromObject(obj)
 	clusters := map[string]bool{}
 	trackQueue := func(op *opsv1alpha1.OpsRequest) {
-		if op.Status.Phase == opsv1alpha1.OpsPendingPhase || op.Status.Phase == opsv1alpha1.OpsCreatingPhase || op.Annotations[constant.DisableHAAnnotationKey] != "" {
+		if op.Status.Phase == opsv1alpha1.OpsPendingPhase || op.Annotations[constant.DisableHAAnnotationKey] != "" ||
+			(!op.IsComplete() && operations.ParticipatesInPreemption(op.Spec.Type)) {
 			clusters[op.Spec.ClusterName] = true
 		}
 	}

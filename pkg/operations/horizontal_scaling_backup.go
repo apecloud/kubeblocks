@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -105,6 +106,22 @@ func (hs horizontalScalingOpsHandler) createRestore(reqCtx intctrlutil.RequestCt
 	}
 	reqCtx.Recorder.Eventf(opsRes.OpsRequest, corev1.EventTypeNormal, "RestoreCreated", "Restore %s created", restore.Name)
 	return nil
+}
+
+// Compare the fields restored by Cancel. Templates are keyed by name and offline instances form a set.
+func matchesBackupRollback(spec *appsv1.ClusterComponentSpec, last opsv1alpha1.LastComponentConfiguration) bool {
+	if spec == nil || last.Replicas == nil || spec.Replicas != *last.Replicas || len(spec.Instances) != len(last.InstanceTemplates) ||
+		!sets.New(spec.OfflineInstances...).Equal(sets.New(last.OfflineInstances...)) {
+		return false
+	}
+	for i := range last.InstanceTemplates {
+		previous := &last.InstanceTemplates[i]
+		current, found := findInstanceTemplate(spec, previous.Name)
+		if !found || !equality.Semantic.DeepEqual(current, previous) {
+			return false
+		}
+	}
+	return true
 }
 
 func (hs horizontalScalingOpsHandler) restoreDataFromBackup(reqCtx intctrlutil.RequestCtx,

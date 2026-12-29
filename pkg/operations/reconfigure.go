@@ -157,25 +157,27 @@ type reconfigureResult struct {
 	reason, message string
 	rollbackKeys    map[string]bool
 
-	// Only summary may be included in the failure condition and its event.
-	summary      string
-	reloadFailed bool
+	// A reload summary can stand alone. Related details only accompany a summary.
+	summary string
+	related string
 }
 
 type reconfigureDiagnostics struct {
-	hasReloadFailure bool
-	messages         []string
+	hasSummary bool
+	messages   []string
 }
 
-func (d *reconfigureDiagnostics) add(name, summary string, reloadFailed bool) {
-	d.hasReloadFailure = d.hasReloadFailure || reloadFailed
+func (d *reconfigureDiagnostics) add(name, summary, related string) {
 	if summary != "" {
+		d.hasSummary = true
 		d.messages = append(d.messages, name+": "+summary)
+	} else if related != "" {
+		d.messages = append(d.messages, name+": "+related)
 	}
 }
 
 func (d *reconfigureDiagnostics) failure() error {
-	if !d.hasReloadFailure {
+	if !d.hasSummary {
 		return nil // Use the standard Ops failure condition.
 	}
 	message := intctrlutil.TruncateConditionMessage("reconfigure failed: " + strings.Join(d.messages, "; "))
@@ -203,7 +205,7 @@ func evaluateReconfigureTargets(status *opsv1alpha1.OpsRequestStatus, names []st
 			rollbacks = append(rollbacks, parameterRollback{name: name, keys: result.rollbackKeys})
 		}
 		phases.Insert(result.phase)
-		diagnostics.add(name, result.summary, result.reloadFailed)
+		diagnostics.add(name, result.summary, result.related)
 	}
 	switch {
 	case phases.Has(opsv1alpha1.OpsRunningPhase):
@@ -338,14 +340,14 @@ func (t reconfigureTarget) canReset(validation *parametersv1alpha1.ParameterVali
 }
 
 func abortedReconfigure(message string) reconfigureResult {
-	return reconfigureResult{phase: opsv1alpha1.OpsAbortedPhase, reason: reconfigureAborted, message: message, summary: message}
+	return reconfigureResult{phase: opsv1alpha1.OpsAbortedPhase, reason: reconfigureAborted, message: message, related: message}
 }
 
 func rejectedReconfigure(reason, message string, keys map[string]bool) reconfigureResult {
 	// Raw configuration errors and rejected values stay in component status.
 	return reconfigureResult{
 		phase: opsv1alpha1.OpsFailedPhase, reason: reason, message: message, rollbackKeys: keys,
-		summary: "parameter changes not applied, see status.components for details",
+		related: "parameter changes not applied, see status.components for details",
 	}
 }
 
@@ -353,7 +355,7 @@ func rejectedReconfigure(reason, message string, keys map[string]bool) reconfigu
 func failedReload(reason, message string) reconfigureResult {
 	return reconfigureResult{
 		phase: opsv1alpha1.OpsFailedPhase, reason: reason, message: message,
-		summary: message, reloadFailed: true,
+		summary: message,
 	}
 }
 
@@ -376,8 +378,8 @@ func (t reconfigureTarget) result(snapshot *opsv1alpha1.LastParameters,
 	default:
 		result = t.submissionResult(snapshot, previous)
 	}
-	if result.reloadFailed {
-		result.message = reloadDiagnostic(previous.Message, result.message, budget)
+	if result.summary != "" {
+		result.message = reloadDiagnostic(previous.Message, result.summary, budget)
 		result.summary = result.message
 	}
 	return result

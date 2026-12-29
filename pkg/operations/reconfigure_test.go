@@ -597,9 +597,13 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 		t.Fatal(err)
 	}
 	resource.OpsRequest = restarted
+	rejected := restarted.Status.Components["mysql"]
 	phase, _, err := (&reconfigureAction{}).ReconcileAction(reqCtx, cli, resource)
 	if phase != opsv1alpha1.OpsRunningPhase || err != nil {
 		t.Fatalf("phase before current validation = %q, error = %v", phase, err)
+	}
+	if rejected.Reason != reconfigureRejected || !reflect.DeepEqual(restarted.Status.Components["mysql"], rejected) {
+		t.Fatal("waiting for current validation must preserve the recorded rejection")
 	}
 	if err := cli.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
 		t.Fatal(err)

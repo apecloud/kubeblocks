@@ -161,44 +161,25 @@ func evaluateReconfigureTargets(status *opsv1alpha1.OpsRequestStatus, names []st
 	var rollbacks []parameterRollback
 	var messages []string
 	var waiting, failed, aborted, reloadFailed bool
+	// Leave room for names and the condition prefix. Keep at least 2 KiB
+	// per component even when the full summary cannot fit in one condition.
+	budget := max(2*1024, 30*1024/max(1, len(names)))
 	for _, name := range names {
-		previous := status.Components[name]
 		snapshot := status.LastConfiguration.Components[name].Parameters
-		target, found := targets[name]
-		var reason, message string
-		var keys map[string]bool
-		switch {
-		case isReloadOutcome(previous.Reason):
-			// Preserve the recorded outcome on a terminal status retry.
-			reason, message = previous.Reason, previous.Message
-		case previous.Reason == parameterActionFailed:
-			reason, message, keys = target.rollbackResult(snapshot, previous.Message)
-		case !found:
-			reason, message = reconfigureAborted, componentNoLongerTargeted
-		default:
-			reason, message, keys = target.result(snapshot, previous)
+		reason, message, keys := targets[name].result(snapshot, status.Components[name], budget)
+		if reason != "" {
+			setParameterResult(status, name, reason, message)
 		}
-
 		switch reason {
-		case reconfigureSubmitted, parameterActionFailed:
+		case "", reconfigureSubmitted, parameterActionFailed:
 			waiting = true
-			// A previous rollback may be waiting for an up-to-date observation after a conflict.
-			if previous.Reason == reconfigureRejected {
-				continue
-			}
 		case reconfigureRejected, reconfigureBlocked, opsv1alpha1.ReasonReconfigureFailed:
 			failed = true
 		case reconfigureAborted:
 			aborted = true
 		}
 		reloadOutcome := isReloadOutcome(reason)
-		if reloadOutcome {
-			reloadFailed = true
-			if reason != previous.Reason {
-				message = reloadDiagnostic(previous.Message, message, len(names))
-			}
-		}
-		setParameterResult(status, name, reason, message)
+		reloadFailed = reloadFailed || reloadOutcome
 		if reloadOutcome || reason == reconfigureRejected || reason == reconfigureBlocked || reason == reconfigureAborted {
 			messages = append(messages, name+": "+status.Components[name].Message)
 		}
@@ -342,11 +323,30 @@ func (t reconfigureTarget) canReset(validation *parametersv1alpha1.ParameterVali
 }
 
 // result reports the component outcome and any submitted changes that still need to be restored.
+// An empty reason means to wait without replacing the saved result.
 func (t reconfigureTarget) result(snapshot *opsv1alpha1.LastParameters,
-	previous opsv1alpha1.OpsRequestComponentStatus) (reason, message string, rollbackKeys map[string]bool) {
-	if previous.Reason == reconfigureBlocked || previous.Reason == reconfigureAborted {
+	previous opsv1alpha1.OpsRequestComponentStatus, budget int) (reason, message string, rollbackKeys map[string]bool) {
+	switch {
+	case isReloadOutcome(previous.Reason):
+		// A terminal status retry must not recompute or append to a saved outcome.
 		return previous.Reason, previous.Message, nil
+	case previous.Reason == parameterActionFailed:
+		reason, message, rollbackKeys = t.rollbackResult(snapshot, previous.Message)
+	case len(t.keys) == 0:
+		return reconfigureAborted, componentNoLongerTargeted, nil
+	case previous.Reason == reconfigureBlocked || previous.Reason == reconfigureAborted:
+		return previous.Reason, previous.Message, nil
+	default:
+		reason, message, rollbackKeys = t.submissionResult(snapshot, previous)
 	}
+	if isReloadOutcome(reason) {
+		message = reloadDiagnostic(previous.Message, message, budget)
+	}
+	return reason, message, rollbackKeys
+}
+
+func (t reconfigureTarget) submissionResult(snapshot *opsv1alpha1.LastParameters,
+	previous opsv1alpha1.OpsRequestComponentStatus) (reason, message string, rollbackKeys map[string]bool) {
 	if snapshot == nil {
 		return opsv1alpha1.ReasonReconfigureFailed, "missing previous parameter settings", nil
 	}
@@ -369,6 +369,10 @@ func (t reconfigureTarget) result(snapshot *opsv1alpha1.LastParameters,
 		}
 	}
 	if cp.Generation != cp.Status.ObservedGeneration {
+		if previous.Reason == reconfigureRejected {
+			// Keep the rejection while waiting for a fresh observation after a rollback conflict.
+			return "", "", nil
+		}
 		return reconfigureSubmitted, "", nil
 	}
 	if len(owned) > 0 {
@@ -644,7 +648,7 @@ func restoreParameterValues(ctx context.Context, cli client.Client, cp *paramete
 // TODO(#11233): use the exported Parameters result constants once available
 // on the Ops base branch.
 func reloadFailure(cp *parametersv1alpha1.ComponentParameter) (string, string) {
-	if cp.Status.Phase != parametersv1alpha1.CFailedAndPausePhase || cp.Status.ObservedGeneration != cp.Generation {
+	if cp.Status.Phase != parametersv1alpha1.CFailedAndPausePhase {
 		return "", ""
 	}
 	revision := strconv.FormatInt(cp.Generation, 10)
@@ -677,11 +681,7 @@ func isReloadOutcome(reason string) bool {
 	}
 }
 
-func reloadDiagnostic(original, message string, componentCount int) string {
-	// Share 30 KiB of the condition across components, leaving room for names
-	// and the condition prefix. Keep at least 2 KiB per component in status
-	// even when a large request cannot fit in a single condition.
-	budget := max(2*1024, 30*1024/componentCount)
+func reloadDiagnostic(original, message string, budget int) string {
 	if original == "" {
 		return shortenReloadDiagnostic(message, budget)
 	}

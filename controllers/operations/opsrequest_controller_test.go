@@ -29,6 +29,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/golang/mock/gomock"
 	. "github.com/onsi/ginkgo/v2"
@@ -3679,6 +3680,32 @@ func TestReconfigureReloadResults(t *testing.T) {
 			g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
 		})
 	}
+	t.Run("keep both diagnostics when the original and rollback errors are long", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db, peer := parameter("db", 1), parameter("peer", 1)
+		r, _, ops := pending(t, db, peer)
+		reconcileOwnerTest(t, r, ops)
+		reconcileOwnerTest(t, r, ops)
+		reportReload(t, r.Client, peer, "None")
+		for _, label := range []string{"original error", "restore error"} {
+			reportReload(t, r.Client, db, "ActionFailed")
+			db.Status.ConfigurationItemStatus[0].ReconcileDetail.ErrMessage = label + strings.Repeat("\u754c", 3000)
+			g.Expect(r.Status().Update(ctx, db)).To(Succeed())
+			reconcileOwnerTest(t, r, ops)
+		}
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		result := ops.Status.Components["db"]
+		g.Expect(result.Reason).To(Equal("ParameterRollbackFailed"))
+		g.Expect(result.Message).To(ContainSubstring("original error"))
+		g.Expect(result.Message).To(ContainSubstring("restore error"))
+		g.Expect(result.Message).NotTo(ContainSubstring("\ufffd"))
+		g.Expect(utf8.ValidString(result.Message)).To(BeTrue())
+		g.Expect(len(result.Message)).To(BeNumerically("<=", 15*1024))
+		failed := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)
+		g.Expect(failed).NotTo(BeNil())
+		g.Expect(failed.Message).To(ContainSubstring("db: " + result.Message))
+	})
 	for _, retryResult := range []string{"ActionFailed", "OutcomeUnknown"} {
 		t.Run("retry a conflicting restore with "+retryResult, func(t *testing.T) {
 			g := NewWithT(t)
@@ -3758,6 +3785,13 @@ func TestReconfigureReloadResults(t *testing.T) {
 			reconcileOwnerTest(t, r, ops)
 			reconcileOwnerTest(t, r, ops)
 			reportReload(t, r.Client, db, "OutcomeUnknown")
+			// A definite failure on another template must not override the unknown result.
+			item := db.Status.ConfigurationItemStatus[0].DeepCopy()
+			item.Name = "other-config"
+			item.ReconcileDetail.ExecResult = "ActionFailed"
+			item.ReconcileDetail.ErrMessage = "other template failed"
+			db.Status.ConfigurationItemStatus = append([]parametersv1alpha1.ConfigTemplateItemDetailStatus{*item}, db.Status.ConfigurationItemStatus...)
+			g.Expect(r.Status().Update(ctx, db)).To(Succeed())
 			base := r.Client.(client.WithWatch)
 			writeErr := errors.New("terminal write failed")
 			r.Client = interceptor.NewClient(base, interceptor.Funcs{
@@ -3776,7 +3810,9 @@ func TestReconfigureReloadResults(t *testing.T) {
 			g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
 			g.Expect(r.Get(ctx, key, ops)).To(Succeed())
 			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
-			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterOutcomeUnknown"))
+			saved := ops.Status.Components["db"]
+			g.Expect(saved.Reason).To(Equal("ParameterOutcomeUnknown"))
+			g.Expect(saved.Message).To(ContainSubstring("reload OutcomeUnknown"))
 			g.Expect(meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)).To(BeNil())
 			if expired {
 				ops.Status.StartTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
@@ -3785,7 +3821,7 @@ func TestReconfigureReloadResults(t *testing.T) {
 			reportReload(t, r.Client, db, "ActionFailed")
 			reconcileOwnerTest(t, r, ops)
 			g.Expect(r.Get(ctx, key, ops)).To(Succeed())
-			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterOutcomeUnknown"))
+			g.Expect(ops.Status.Components["db"]).To(Equal(saved))
 			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
 			g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
 			failed := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)

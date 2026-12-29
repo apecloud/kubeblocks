@@ -65,7 +65,7 @@ func (hs horizontalScalingOpsHandler) ActionStartedCondition(reqCtx intctrlutil.
 
 // Action modifies Cluster.spec.components[*].replicas from the opsRequest
 func (hs horizontalScalingOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
-	if stoppedOrStopping(opsRes.Cluster) {
+	if IsClusterStoppedOrStopping(opsRes.Cluster) {
 		return intctrlutil.NewFatalError("please start the cluster before scaling the cluster horizontally")
 	}
 	compOpsSet := newComponentOpsHelper(opsRes.OpsRequest.Spec.HorizontalScalingList)

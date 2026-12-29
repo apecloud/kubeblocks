@@ -138,7 +138,8 @@ func (hs horizontalScalingOpsHandler) restoreDataFromBackup(reqCtx intctrlutil.R
 	if err != nil {
 		return err
 	}
-	if opsRes.OpsRequest.Status.Phase == opsv1alpha1.OpsCancellingPhase {
+	cancelling := opsRes.OpsRequest.Status.Phase == opsv1alpha1.OpsCancellingPhase
+	if cancelling {
 		// Preserve which instances the existing cancellation path restores.
 		createdPodSet = deletedPodSet
 		targetCompSpec.Replicas = *lastCompConfiguration.Replicas
@@ -191,13 +192,16 @@ func (hs horizontalScalingOpsHandler) restoreDataFromBackup(reqCtx intctrlutil.R
 		}
 	}
 	compStatus.Message = "Restore Data In Progress"
-	if allRestoreCompleted && !opsRes.preempted {
+	if !allRestoreCompleted || (opsRes.preempted && !cancelling) {
+		return nil
+	}
+	// Cancel already submitted the rollback. A preempted request only observes it.
+	if !opsRes.preempted {
 		if err := hs.scaleOutComponentAfterRestoreData(reqCtx, cli, opsRes, targetCompSpec); err != nil {
 			return err
 		}
-		// set restore completed message
-		compStatus.Message = restoreCompletedMsg
 	}
+	compStatus.Message = restoreCompletedMsg
 	return nil
 }
 

@@ -2570,6 +2570,58 @@ func TestHorizontalScalingCancellationCompletesAfterForwardTimeout(t *testing.T)
 	}
 }
 
+func (f *horizontalScalingFixture) forceStop(t *testing.T) {
+	t.Helper()
+	stop := &opsv1alpha1.OpsRequest{ObjectMeta: metav1.ObjectMeta{Name: "stop", Namespace: f.res.Cluster.Namespace},
+		Spec:   opsv1alpha1.OpsRequestSpec{ClusterName: f.res.Cluster.Name, Type: opsv1alpha1.StopType, Force: true},
+		Status: opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsCreatingPhase}}
+	if err := f.cli.Create(f.req.Ctx, stop); err != nil {
+		t.Fatal(err)
+	}
+	opsutil.SetOpsRequestToCluster(f.res.Cluster, []opsv1alpha1.OpsRecorder{
+		{Name: f.res.OpsRequest.Name, Type: f.res.OpsRequest.Spec.Type}, {Name: stop.Name, Type: stop.Spec.Type},
+	})
+}
+
+func TestForceStopDuringBackupScalingRollback(t *testing.T) {
+	for _, complete := range []bool{false, true} {
+		t.Run(fmt.Sprintf("complete-%t", complete), func(t *testing.T) {
+			f := newHorizontalScalingFixture(t, scaleOutRequest("db", true))
+			f.addBackup(t)
+			hs := horizontalScalingOpsHandler{}
+			if err := hs.Action(f.req, f.cli, f.res); err != nil {
+				t.Fatal(err)
+			}
+			f.reconcile(t, opsv1alpha1.OpsRunningPhase)
+			op := f.res.OpsRequest
+			op.Spec.Cancel = true
+			if err := f.cli.Update(f.req.Ctx, op); err != nil {
+				t.Fatal(err)
+			}
+			previous := op.DeepCopy()
+			if err := hs.Cancel(f.req, f.cli, f.res); err != nil {
+				t.Fatal(err)
+			}
+			if err := PatchOpsStatusWithOpsDeepCopy(f.req.Ctx, f.cli, f.res, previous, opsv1alpha1.OpsCancellingPhase, opsv1alpha1.NewCancelingCondition(op)); err != nil {
+				t.Fatal(err)
+			}
+			want := opsv1alpha1.OpsAbortedPhase
+			if complete {
+				publishHorizontalScalingResult(t, f)
+				want = opsv1alpha1.OpsCancelledPhase
+			}
+			f.forceStop(t)
+			writes := f.clusterWrites
+			if _, err := GetOpsManager().Reconcile(f.req, f.cli, f.res); err != nil {
+				t.Fatal(err)
+			}
+			if op.Status.Phase != want || f.clusterWrites != writes {
+				t.Fatalf("phase=%s, want %s, extra cluster writes=%d", op.Status.Phase, want, f.clusterWrites-writes)
+			}
+		})
+	}
+}
+
 func TestHorizontalScalingAbortDoesNotDispatchBackupWork(t *testing.T) {
 	for _, tc := range []struct{ preempt, started bool }{
 		{false, false}, {false, true}, {true, false}, {true, true},
@@ -2595,15 +2647,7 @@ func TestHorizontalScalingAbortDoesNotDispatchBackupWork(t *testing.T) {
 				}
 			}
 			if preempt {
-				stop := &opsv1alpha1.OpsRequest{ObjectMeta: metav1.ObjectMeta{Name: "stop", Namespace: f.res.Cluster.Namespace},
-					Spec:   opsv1alpha1.OpsRequestSpec{ClusterName: f.res.Cluster.Name, Type: opsv1alpha1.StopType, Force: true},
-					Status: opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsCreatingPhase}}
-				if err := f.cli.Create(f.req.Ctx, stop); err != nil {
-					t.Fatal(err)
-				}
-				opsutil.SetOpsRequestToCluster(f.res.Cluster, []opsv1alpha1.OpsRecorder{
-					{Name: f.res.OpsRequest.Name, Type: f.res.OpsRequest.Spec.Type}, {Name: stop.Name, Type: stop.Spec.Type},
-				})
+				f.forceStop(t)
 			} else {
 				f.res.OpsRequest.Spec.TimeoutSeconds = ptr.To[int32](1)
 				if err := f.cli.Update(f.req.Ctx, f.res.OpsRequest); err != nil {

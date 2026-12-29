@@ -71,7 +71,8 @@ func stopCanAbort(targets componentOpsHelper, other *opsv1alpha1.OpsRequest) boo
 	return false
 }
 
-func stoppedOrStopping(cluster *appsv1.Cluster) bool {
+// IsClusterStoppedOrStopping reports when Stop and horizontal scaling cannot preempt other requests.
+func IsClusterStoppedOrStopping(cluster *appsv1.Cluster) bool {
 	return cluster.Status.Phase == appsv1.StoppedClusterPhase || cluster.Status.Phase == appsv1.StoppingClusterPhase
 }
 
@@ -83,7 +84,7 @@ func (stop StopOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Clie
 	)
 
 	// if the cluster is already stopping or stopped, return
-	if stoppedOrStopping(cluster) {
+	if IsClusterStoppedOrStopping(cluster) {
 		return nil
 	}
 	compOpsHelper := newComponentOpsHelper(stopList)

@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -106,19 +107,9 @@ func (r *OpsRequestReconciler) SetupWithManager(mgr ctrl.Manager, multiClusterMg
 			// Wake-ups only need the informer snapshot. Admission reads the current Cluster.
 			return dependentRequests(ctx, mgr.GetCache(), obj)
 		}),
-			builder.WithPredicates(predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
-				old, next := e.ObjectOld.(*opsv1alpha1.OpsRequest), e.ObjectNew.(*opsv1alpha1.OpsRequest)
-				return old.Status.Phase != next.Status.Phase ||
-					old.Spec.EnqueueOnForce != next.Spec.EnqueueOnForce ||
-					old.Spec.Cancel != next.Spec.Cancel ||
-					old.DeletionTimestamp.IsZero() != next.DeletionTimestamp.IsZero() ||
-					old.Annotations[constant.DisableHAAnnotationKey] != next.Annotations[constant.DisableHAAnnotationKey] ||
-					old.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] != next.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey]
-			}})).
+			builder.WithPredicates(predicate.Funcs{UpdateFunc: opsRequestAffectsQueue})).
 		Watches(&appsv1.Cluster{}, handler.EnqueueRequestsFromMapFunc(queuedRequests),
-			builder.WithPredicates(predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
-				return e.ObjectOld.GetAnnotations()[constant.OpsRequestAnnotationKey] != e.ObjectNew.GetAnnotations()[constant.OpsRequestAnnotationKey]
-			}})).
+			builder.WithPredicates(predicate.Funcs{UpdateFunc: clusterAffectsQueue})).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: viper.GetInt(constant.CfgKBReconcileWorkers) / 2,
 		}).
@@ -407,6 +398,24 @@ func (r *OpsRequestReconciler) cleanupQueue(reqCtx intctrlutil.RequestCtx, clust
 		return nil
 	}
 	return err
+}
+
+func opsRequestAffectsQueue(e event.UpdateEvent) bool {
+	old, next := e.ObjectOld.(*opsv1alpha1.OpsRequest), e.ObjectNew.(*opsv1alpha1.OpsRequest)
+	return old.Status.Phase != next.Status.Phase ||
+		old.Spec.EnqueueOnForce != next.Spec.EnqueueOnForce ||
+		old.Spec.Cancel != next.Spec.Cancel ||
+		(next.Status.Phase == opsv1alpha1.OpsCreatingPhase && ptr.Deref(old.Spec.TimeoutSeconds, 0) != ptr.Deref(next.Spec.TimeoutSeconds, 0)) ||
+		old.DeletionTimestamp.IsZero() != next.DeletionTimestamp.IsZero() ||
+		old.Annotations[constant.DisableHAAnnotationKey] != next.Annotations[constant.DisableHAAnnotationKey] ||
+		old.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] != next.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey]
+}
+
+func clusterAffectsQueue(e event.UpdateEvent) bool {
+	old, next := e.ObjectOld.(*appsv1.Cluster), e.ObjectNew.(*appsv1.Cluster)
+	// Pending targets behind the head must also observe changes in preemption eligibility.
+	return old.Annotations[constant.OpsRequestAnnotationKey] != next.Annotations[constant.OpsRequestAnnotationKey] ||
+		operations.IsClusterStoppedOrStopping(old) != operations.IsClusterStoppedOrStopping(next)
 }
 
 const dependencyIndex = "opsRequest.successfulDependency"

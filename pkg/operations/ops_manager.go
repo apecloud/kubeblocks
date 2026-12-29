@@ -243,12 +243,10 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 			return requeueAfter, err
 		}
 	}
-	var by string
-	if opsRequest.Status.Phase == opsv1alpha1.OpsRunningPhase {
-		by, _, err = preemption(reqCtx.Ctx, cli, opsRes)
-		if err != nil {
-			return 0, err
-		}
+	// Running and Cancelling requests both yield after checking for a natural result.
+	by, _, err := preemption(reqCtx.Ctx, cli, opsRes)
+	if err != nil {
+		return 0, err
 	}
 	opsRes.preempted = by != ""
 	opsRequestPhase, requeueAfter, err = opsBehaviour.OpsHandler.ReconcileAction(reqCtx, cli, opsRes)

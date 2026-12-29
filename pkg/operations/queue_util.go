@@ -248,7 +248,7 @@ func canPreempt(cluster *appsv1.Cluster, source *opsv1alpha1.OpsRequest, current
 		return false
 	}
 	// Stop is a no-op and horizontal scaling is rejected in these phases.
-	if (source.Spec.Type == opsv1alpha1.StopType || source.Spec.Type == opsv1alpha1.HorizontalScalingType) && stoppedOrStopping(cluster) {
+	if (source.Spec.Type == opsv1alpha1.StopType || source.Spec.Type == opsv1alpha1.HorizontalScalingType) && IsClusterStoppedOrStopping(cluster) {
 		return false
 	}
 	if _, expired := opsTimeout(source); expired && !current {

@@ -1528,6 +1528,65 @@ func TestOpsRequestSuccessRetriesOnlyCleanup(t *testing.T) {
 	g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(BeNil())
 }
 
+func TestRestoreReleasesCreatedCluster(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want opsv1alpha1.OpsPhase
+	}{
+		{"success", opsv1alpha1.OpsSucceedPhase},
+		{"failure", opsv1alpha1.OpsFailedPhase},
+		{"timeout", opsv1alpha1.OpsAbortedPhase},
+		{"deleting target", opsv1alpha1.OpsFailedPhase},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := NewWithT(t)
+				ctx := t.Context()
+				ops := pendingQueueOps("restore", opsv1alpha1.RestoreType, "")
+				ops.OwnerReferences, ops.Labels = nil, nil
+				ops.Spec.Restore = &opsv1alpha1.Restore{BackupName: "snapshot"}
+				ops.Spec.TimeoutSeconds = ptr.To(int32(60))
+				backup := &dpv1alpha1.Backup{
+					ObjectMeta: metav1.ObjectMeta{Name: "snapshot", Namespace: ops.Namespace, Annotations: map[string]string{
+						constant.ClusterSnapshotAnnotationKey: `{"spec":{"componentSpecs":[{"name":"db","componentDef":"database","replicas":1}]}}`,
+					}},
+					Status: dpv1alpha1.BackupStatus{Phase: dpv1alpha1.BackupPhaseCompleted},
+				}
+				r := ownerTestReconciler(t, ops, backup)
+				reconcileOwnerTest(t, r, ops)
+				reconcileOwnerTest(t, r, ops)
+				cluster := &appsv1.Cluster{}
+				key := client.ObjectKey{Namespace: ops.Namespace, Name: ops.Spec.ClusterName}
+				g.Expect(r.Get(ctx, key, cluster)).To(Succeed())
+				g.Expect(cluster.Annotations[constant.OpsRequestAnnotationKey]).To(ContainSubstring(ops.Name))
+				switch tc.name {
+				case "timeout":
+					time.Sleep(time.Minute)
+				case "deleting target":
+					cluster.Finalizers = []string{"test.kubeblocks.io/hold"}
+					g.Expect(r.Update(ctx, cluster)).To(Succeed())
+					g.Expect(r.Delete(ctx, cluster)).To(Succeed())
+				default:
+					condition := metav1.Condition{Type: appsv1.ConditionTypeRestore, Status: metav1.ConditionFalse}
+					if tc.want == opsv1alpha1.OpsSucceedPhase {
+						condition.Status = metav1.ConditionTrue
+						cluster.Status.Phase = appsv1.RunningClusterPhase
+					}
+					cluster.Status.Conditions = []metav1.Condition{condition}
+					g.Expect(r.Status().Update(ctx, cluster)).To(Succeed())
+				}
+				reconcileOwnerTest(t, r, ops)
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+				g.Expect(ops.Status.Phase).To(Equal(tc.want))
+				g.Expect(ops.DeletionTimestamp).To(BeNil())
+				reconcileOwnerTest(t, r, ops)
+				g.Expect(r.Get(ctx, key, cluster)).To(Succeed())
+				g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+			})
+		})
+	}
+}
+
 func TestOpsRequestMissingRestoreTarget(t *testing.T) {
 	g := NewWithT(t)
 	ops := pendingQueueOps("restore", opsv1alpha1.RestoreType, "")

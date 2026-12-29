@@ -3683,11 +3683,12 @@ func TestReconfigureReloadResults(t *testing.T) {
 		t.Run("retry a conflicting restore with "+retryResult, func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
-			db := parameter("db", 1)
-			r, _, ops := pending(t, db)
+			db, peer := parameter("db", 1), parameter("peer", 1)
+			r, _, ops := pending(t, db, peer)
 			reconcileOwnerTest(t, r, ops)
 			reconcileOwnerTest(t, r, ops)
 			reportReload(t, r.Client, db, "ActionFailed")
+			reportReload(t, r.Client, peer, "OutcomeUnknown")
 
 			// Change an unrelated key between the read and the optimistic restore.
 			base := r.Client.(client.WithWatch)
@@ -3705,6 +3706,11 @@ func TestReconfigureReloadResults(t *testing.T) {
 			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 			g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
 			r.Client = base
+			// The first restore can fail before any other target is processed.
+			// Both observations must already be durable.
+			g.Expect(r.Get(ctx, key, ops)).To(Succeed())
+			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterActionFailed"))
+			g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ParameterOutcomeUnknown"))
 			reconcileOwnerTest(t, r, ops)
 			g.Expect(r.Get(ctx, key, ops)).To(Succeed())
 			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterActionFailed"))
@@ -3735,6 +3741,12 @@ func TestReconfigureReloadResults(t *testing.T) {
 			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
 			g.Expect(ops.Status.Components["db"].Reason).To(Equal(want))
 			g.Expect(ops.Status.Components["db"].Message).To(ContainSubstring("reload ActionFailed"))
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
+			g.Expect(peer.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", ptr.To("1")))
+			failed := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)
+			g.Expect(failed).NotTo(BeNil())
+			g.Expect(failed.Message).To(ContainSubstring("db: " + ops.Status.Components["db"].Message))
+			g.Expect(failed.Message).To(ContainSubstring("peer: " + ops.Status.Components["peer"].Message))
 		})
 	}
 	for _, expired := range []bool{false, true} {

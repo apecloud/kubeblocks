@@ -180,13 +180,15 @@ func (r *OpsRequestReconciler) handleDeletion(reqCtx intctrlutil.RequestCtx, ops
 // a Cluster when its original target is gone; handleDeletion then cleans up only the request.
 func (r *OpsRequestReconciler) fetchCluster(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
 	cluster := &appsv1.Cluster{}
-	opsBehaviour, ok := operations.GetOpsManager().OpsMap[opsRes.OpsRequest.Spec.Type]
-	if (!ok || opsBehaviour.OpsHandler == nil) && !opsRes.OpsRequest.IsComplete() && opsRes.OpsRequest.DeletionTimestamp.IsZero() {
+	ops := opsRes.OpsRequest
+	opsBehaviour := operations.GetOpsManager().OpsMap[ops.Spec.Type]
+	cleaningUp := ops.IsComplete() || !ops.DeletionTimestamp.IsZero()
+	if opsBehaviour.OpsHandler == nil && !cleaningUp {
 		return &ctrl.Result{}, operations.PatchOpsHandlerNotSupported(reqCtx.Ctx, r.Client, opsRes)
 	}
 	key := client.ObjectKey{
-		Namespace: opsRes.OpsRequest.GetNamespace(),
-		Name:      opsRes.OpsRequest.Spec.GetClusterName(),
+		Namespace: ops.GetNamespace(),
+		Name:      ops.Spec.GetClusterName(),
 	}
 	if err := r.Client.Get(reqCtx.Ctx, key, cluster); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -195,16 +197,16 @@ func (r *OpsRequestReconciler) fetchCluster(reqCtx intctrlutil.RequestCtx, opsRe
 				opsRes.Cluster = cluster
 				return nil, nil
 			}
-			if opsRes.OpsRequest.IsComplete() || !opsRes.OpsRequest.DeletionTimestamp.IsZero() {
+			if cleaningUp {
 				return nil, nil
 			}
 			return &ctrl.Result{}, operations.PatchClusterNotFound(reqCtx.Ctx, r.Client, opsRes)
 		}
 		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
 	}
-	if owner := clusterOwnerReference(opsRes.OpsRequest); owner != nil &&
+	if owner := clusterOwnerReference(ops); owner != nil &&
 		(owner.Name != cluster.Name || owner.UID != cluster.UID) {
-		if !opsRes.OpsRequest.DeletionTimestamp.IsZero() {
+		if !ops.DeletionTimestamp.IsZero() {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("cluster %s/%s UID %s does not match OpsRequest owner %s UID %s",
@@ -236,10 +238,7 @@ func (r *OpsRequestReconciler) handleOpsRequestByPhase(reqCtx intctrlutil.Reques
 // handleCancelSignal handles the cancel signal for opsRequest.
 func (r *OpsRequestReconciler) handleCancelSignal(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
 	opsRequest := opsRes.OpsRequest
-	if !opsRequest.Spec.Cancel {
-		return nil, nil
-	}
-	if opsRequest.IsComplete() || opsRequest.Status.Phase == opsv1alpha1.OpsCancellingPhase {
+	if !opsRequest.Spec.Cancel || opsRequest.Status.Phase == opsv1alpha1.OpsCancellingPhase {
 		return nil, nil
 	}
 	if opsRequest.Status.Phase == opsv1alpha1.OpsPendingPhase {

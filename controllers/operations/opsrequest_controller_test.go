@@ -3736,11 +3736,14 @@ func TestReconfigureReloadResults(t *testing.T) {
 			// The first restore can fail before any other target is processed.
 			// Both observations must already be durable.
 			g.Expect(r.Get(ctx, key, ops)).To(Succeed())
-			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterActionFailed"))
+			saved := ops.Status.Components["db"]
+			g.Expect(saved.Reason).To(Equal("ParameterActionFailed"))
+			g.Expect(saved.Message).To(ContainSubstring("reload ActionFailed"))
 			g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ParameterOutcomeUnknown"))
 			reconcileOwnerTest(t, r, ops)
 			g.Expect(r.Get(ctx, key, ops)).To(Succeed())
-			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterActionFailed"))
+			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			g.Expect(ops.Status.Components["db"]).To(Equal(saved))
 			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
 			g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
 
@@ -3750,6 +3753,7 @@ func TestReconfigureReloadResults(t *testing.T) {
 			reconcileOwnerTest(t, r, ops)
 			g.Expect(r.Get(ctx, key, ops)).To(Succeed())
 			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			g.Expect(ops.Status.Components["db"]).To(Equal(saved))
 
 			reportReload(t, r.Client, db, retryResult)
 			reconcileOwnerTest(t, r, ops)

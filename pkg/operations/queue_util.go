@@ -158,20 +158,27 @@ func canRunWithLaterHolder(op, holder *opsv1alpha1.OpsRequest) bool {
 	return false
 }
 
-// preemption returns who can preempt this request and whether its own
-// targets still occupy the queue. Only the request itself acts on this decision.
-func preemption(ctx context.Context, cli client.Reader, res *OpsResource) (string, bool, error) {
+type preemptionDecision struct {
+	by       string
+	wait     bool
+	matchErr error // Checked after the request handles incoming preemption and validates its targets.
+}
+
+// preemption returns an error only when the queue or dependencies cannot be read.
+// An outgoing match error does not prevent another request from preempting us.
+func preemption(ctx context.Context, cli client.Reader, res *OpsResource) (preemptionDecision, error) {
+	var decision preemptionDecision
 	op := res.OpsRequest
 	if !ParticipatesInPreemption(op.Spec.Type) {
-		return "", false, nil
+		return decision, nil
 	}
 	queue, err := opsutil.GetOpsRequestSliceFromCluster(res.Cluster)
 	if err != nil || len(queue) < 2 {
-		return "", false, err
+		return decision, err
 	}
 	current, _ := GetOpsRecorderFromSlice(queue, op.Name)
 	if current < 0 {
-		return "", false, nil
+		return decision, nil
 	}
 	requests := make([]*opsv1alpha1.OpsRequest, len(queue))
 	for i, record := range queue {
@@ -187,7 +194,7 @@ func preemption(ctx context.Context, cli client.Reader, res *OpsResource) (strin
 			if apierrors.IsNotFound(err) {
 				continue
 			}
-			return "", false, err
+			return decision, err
 		}
 		requests[i] = other
 	}
@@ -209,7 +216,7 @@ func preemption(ctx context.Context, cli client.Reader, res *OpsResource) (strin
 			match, err := matchesPreemption(res, source, target, j < i)
 			if err != nil {
 				if i == current {
-					return "", false, err
+					decision.matchErr = err
 				}
 				break
 			}
@@ -223,7 +230,7 @@ func preemption(ctx context.Context, cli client.Reader, res *OpsResource) (strin
 				// A prerequisite must not abort its own successor or an isolated cycle.
 				node, err := deps.visit(ctx, target, nil)
 				if err != nil {
-					return "", false, err
+					return decision, err
 				}
 				if node.waitsOnCycle || node.before.Has(source.Name) {
 					continue
@@ -233,9 +240,10 @@ func preemption(ctx context.Context, cli client.Reader, res *OpsResource) (strin
 		}
 	}
 	if i := preemptor(edges, current); i >= 0 {
-		return queue[i].Name, false, nil
+		decision.by = queue[i].Name
 	}
-	return "", len(edges[current]) != 0, nil
+	decision.wait = len(edges[current]) != 0
+	return decision, nil
 }
 
 func canPreempt(cluster *appsv1.Cluster, source *opsv1alpha1.OpsRequest, current bool) bool {

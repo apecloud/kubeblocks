@@ -1780,7 +1780,11 @@ func TestHorizontalScalingMixedBackupConflicts(t *testing.T) {
 				}
 				f.res.Cluster.Annotations = map[string]string{constant.OpsRequestAnnotationKey: fmt.Sprintf(`[{"name":"earlier","type":%q},{"name":"scale","type":%q}]`, opsv1alpha1.HorizontalScalingType, opsv1alpha1.HorizontalScalingType)}
 				f.res.OpsRequest.Status.Phase = opsv1alpha1.OpsCreatingPhase
-				_, _, err := preemption(f.req.Ctx, f.cli, f.res)
+				decision, err := preemption(f.req.Ctx, f.cli, f.res)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = decision.matchErr
 				if !intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal) || !strings.Contains(err.Error(), `instance "demo-db-1" cannot be taken offline`) {
 					t.Fatalf("expected conflict with earlier request, got %v", err)
 				}

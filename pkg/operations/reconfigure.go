@@ -152,33 +152,35 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 	return phase, 0, resultErr
 }
 
-type reconfigureOutcome uint8
-
-const (
-	targetSucceeded reconfigureOutcome = iota
-	targetWaiting
-	targetAborted
-	targetConfigFailed
-	targetRejected
-	targetReloadFailed
-)
-
 type reconfigureResult struct {
-	outcome         reconfigureOutcome
+	phase           opsv1alpha1.OpsPhase
 	reason, message string
 	rollbackKeys    map[string]bool
 }
 
+type reconfigureDiagnostics struct {
+	hasReloadFailure bool
+	messages         []string
+}
+
 // Keep raw configuration errors and rejected values out of the condition and its event.
-func (r reconfigureResult) reloadSummary() string {
-	switch r.outcome {
-	case targetReloadFailed, targetAborted:
-		return r.message
-	case targetRejected:
-		return "parameter changes not applied, see status.components for details"
-	default:
-		return ""
+func (d *reconfigureDiagnostics) add(name string, result reconfigureResult) {
+	reload := isReloadOutcome(result.reason)
+	d.hasReloadFailure = d.hasReloadFailure || reload
+	switch {
+	case reload || result.reason == reconfigureAborted:
+		d.messages = append(d.messages, name+": "+result.message)
+	case result.reason == reconfigureRejected || result.reason == reconfigureBlocked:
+		d.messages = append(d.messages, name+": parameter changes not applied, see status.components for details")
 	}
+}
+
+func (d *reconfigureDiagnostics) failure() error {
+	if !d.hasReloadFailure {
+		return nil // Use the standard Ops failure condition.
+	}
+	message := intctrlutil.TruncateConditionMessage("reconfigure failed: " + strings.Join(d.messages, "; "))
+	return intctrlutil.NewFatalError(message)
 }
 
 type parameterRollback struct {
@@ -189,8 +191,8 @@ type parameterRollback struct {
 func evaluateReconfigureTargets(status *opsv1alpha1.OpsRequestStatus, names []string,
 	targets map[string]reconfigureTarget) (opsv1alpha1.OpsPhase, []parameterRollback, error) {
 	var rollbacks []parameterRollback
-	var messages []string
-	outcomes := sets.New[reconfigureOutcome]()
+	var diagnostics reconfigureDiagnostics
+	phases := sets.New[opsv1alpha1.OpsPhase]()
 	// Leave room for names and the condition prefix. Keep at least 2 KiB
 	// per component even when the full summary cannot fit in one condition.
 	budget := max(2*1024, 30*1024/max(1, len(names)))
@@ -201,20 +203,15 @@ func evaluateReconfigureTargets(status *opsv1alpha1.OpsRequestStatus, names []st
 		if len(result.rollbackKeys) > 0 {
 			rollbacks = append(rollbacks, parameterRollback{name: name, keys: result.rollbackKeys})
 		}
-		outcomes.Insert(result.outcome)
-		if summary := result.reloadSummary(); summary != "" {
-			messages = append(messages, name+": "+summary)
-		}
+		phases.Insert(result.phase)
+		diagnostics.add(name, result)
 	}
 	switch {
-	case outcomes.Has(targetWaiting):
+	case phases.Has(opsv1alpha1.OpsRunningPhase):
 		return opsv1alpha1.OpsRunningPhase, rollbacks, nil
-	case outcomes.Has(targetReloadFailed):
-		message := intctrlutil.TruncateConditionMessage("reconfigure failed: " + strings.Join(messages, "; "))
-		return opsv1alpha1.OpsFailedPhase, rollbacks, intctrlutil.NewFatalError(message)
-	case outcomes.HasAny(targetConfigFailed, targetRejected):
-		return opsv1alpha1.OpsFailedPhase, rollbacks, nil
-	case outcomes.Has(targetAborted):
+	case phases.Has(opsv1alpha1.OpsFailedPhase):
+		return opsv1alpha1.OpsFailedPhase, rollbacks, diagnostics.failure()
+	case phases.Has(opsv1alpha1.OpsAbortedPhase):
 		return opsv1alpha1.OpsAbortedPhase, rollbacks, errors.New("reconfiguration aborted, see status.components for details")
 	default:
 		return opsv1alpha1.OpsSucceedPhase, rollbacks, nil
@@ -352,15 +349,15 @@ func (t reconfigureTarget) result(snapshot *opsv1alpha1.LastParameters,
 	case previous.Reason == parameterActionFailed:
 		result = t.rollbackResult(snapshot, previous.Message)
 	case len(t.keys) == 0:
-		return reconfigureResult{outcome: targetAborted, reason: reconfigureAborted, message: componentNoLongerTargeted}
+		return reconfigureResult{phase: opsv1alpha1.OpsAbortedPhase, reason: reconfigureAborted, message: componentNoLongerTargeted}
 	case previous.Reason == reconfigureBlocked:
-		return reconfigureResult{outcome: targetRejected, reason: previous.Reason, message: previous.Message}
+		return reconfigureResult{phase: opsv1alpha1.OpsFailedPhase, reason: previous.Reason, message: previous.Message}
 	case previous.Reason == reconfigureAborted:
-		return reconfigureResult{outcome: targetAborted, reason: previous.Reason, message: previous.Message}
+		return reconfigureResult{phase: opsv1alpha1.OpsAbortedPhase, reason: previous.Reason, message: previous.Message}
 	default:
 		result = t.submissionResult(snapshot, previous)
 	}
-	if result.outcome == targetReloadFailed {
+	if isReloadOutcome(result.reason) {
 		result.message = reloadDiagnostic(previous.Message, result.message, budget)
 	}
 	return result
@@ -369,11 +366,11 @@ func (t reconfigureTarget) result(snapshot *opsv1alpha1.LastParameters,
 func (t reconfigureTarget) submissionResult(snapshot *opsv1alpha1.LastParameters,
 	previous opsv1alpha1.OpsRequestComponentStatus) reconfigureResult {
 	if snapshot == nil {
-		return reconfigureResult{outcome: targetConfigFailed, reason: opsv1alpha1.ReasonReconfigureFailed, message: "missing previous parameter settings"}
+		return reconfigureResult{phase: opsv1alpha1.OpsFailedPhase, reason: opsv1alpha1.ReasonReconfigureFailed, message: "missing previous parameter settings"}
 	}
 	cp := t.parameter
 	if cp == nil {
-		return reconfigureResult{outcome: targetAborted, reason: reconfigureAborted, message: parameterConfigurationMissing}
+		return reconfigureResult{phase: opsv1alpha1.OpsAbortedPhase, reason: reconfigureAborted, message: parameterConfigurationMissing}
 	}
 	current := t.values(cp.Spec.Desired)
 	expected := t.submittedValues()
@@ -384,31 +381,31 @@ func (t reconfigureTarget) submissionResult(snapshot *opsv1alpha1.LastParameters
 		owned, restored = matchingParameterChanges(current, expected, snapshot, t.keys)
 		if previous.Reason == reconfigureRejected && len(owned) == 0 {
 			if restored {
-				return reconfigureResult{outcome: targetRejected, reason: reconfigureRejected, message: previous.Message}
+				return reconfigureResult{phase: opsv1alpha1.OpsFailedPhase, reason: reconfigureRejected, message: previous.Message}
 			}
-			return reconfigureResult{outcome: targetAborted, reason: reconfigureAborted, message: parameterValuesOverwritten}
+			return reconfigureResult{phase: opsv1alpha1.OpsAbortedPhase, reason: reconfigureAborted, message: parameterValuesOverwritten}
 		}
 	}
 	if cp.Generation != cp.Status.ObservedGeneration {
 		if previous.Reason == reconfigureRejected {
 			// Keep the rejection while waiting for a fresh observation after a rollback conflict.
-			return reconfigureResult{outcome: targetWaiting, reason: previous.Reason, message: previous.Message}
+			return reconfigureResult{phase: opsv1alpha1.OpsRunningPhase, reason: previous.Reason, message: previous.Message}
 		}
-		return reconfigureResult{outcome: targetWaiting, reason: reconfigureSubmitted}
+		return reconfigureResult{phase: opsv1alpha1.OpsRunningPhase, reason: reconfigureSubmitted}
 	}
 	if len(owned) > 0 {
 		if failures := t.submittedParameterErrors(cp, owned); len(failures) > 0 {
 			if previous.Reason == reconfigureRejected {
-				return reconfigureResult{outcome: targetRejected, reason: reconfigureRejected, message: previous.Message, rollbackKeys: owned}
+				return reconfigureResult{phase: opsv1alpha1.OpsFailedPhase, reason: reconfigureRejected, message: previous.Message, rollbackKeys: owned}
 			}
-			return reconfigureResult{outcome: targetRejected, reason: reconfigureRejected, message: strings.Join(failures, "; "), rollbackKeys: owned}
+			return reconfigureResult{phase: opsv1alpha1.OpsFailedPhase, reason: reconfigureRejected, message: strings.Join(failures, "; "), rollbackKeys: owned}
 		}
 	}
 	if !reflect.DeepEqual(current, expected) {
-		return reconfigureResult{outcome: targetAborted, reason: reconfigureAborted, message: parameterValuesOverwritten}
+		return reconfigureResult{phase: opsv1alpha1.OpsAbortedPhase, reason: reconfigureAborted, message: parameterValuesOverwritten}
 	}
 	if previous.Reason == reconfigureRejected {
-		return reconfigureResult{outcome: targetRejected, reason: reconfigureRejected, message: previous.Message}
+		return reconfigureResult{phase: opsv1alpha1.OpsFailedPhase, reason: reconfigureRejected, message: previous.Message}
 	}
 	if previous.Reason != reconfigureSubmitted || cp.Status.Validation != nil {
 		return t.parameterResult(&cp.Status)
@@ -425,21 +422,21 @@ func (t reconfigureTarget) submissionResult(snapshot *opsv1alpha1.LastParameters
 		return failedReload(parameterOutcomeUnknown, failure.message)
 	}
 	// Restore all requested keys together to preserve interleaved Remove entries.
-	return reconfigureResult{outcome: targetWaiting, reason: parameterActionFailed, message: failure.message, rollbackKeys: t.keys}
+	return reconfigureResult{phase: opsv1alpha1.OpsRunningPhase, reason: parameterActionFailed, message: failure.message, rollbackKeys: t.keys}
 }
 
 func (t reconfigureTarget) parameterResult(status *parametersv1alpha1.ComponentParameterStatus) reconfigureResult {
 	switch status.Phase {
 	case parametersv1alpha1.CFinishedPhase:
-		return reconfigureResult{outcome: targetSucceeded, reason: reconfigureSucceeded}
+		return reconfigureResult{phase: opsv1alpha1.OpsSucceedPhase, reason: reconfigureSucceeded}
 	case parametersv1alpha1.CMergeFailedPhase, parametersv1alpha1.CFailedAndPausePhase:
 		message := reconfigureFailureMessage(status)
 		if status.Validation != nil && len(t.assignments) > 0 && len(parameterValidationMessages(status.Validation, t.keys)) == 0 {
 			message = "Submitted changes could not be applied because other parameters are invalid: " + message
 		}
-		return reconfigureResult{outcome: targetConfigFailed, reason: opsv1alpha1.ReasonReconfigureFailed, message: message}
+		return reconfigureResult{phase: opsv1alpha1.OpsFailedPhase, reason: opsv1alpha1.ReasonReconfigureFailed, message: message}
 	default:
-		return reconfigureResult{outcome: targetWaiting, reason: reconfigureSubmitted}
+		return reconfigureResult{phase: opsv1alpha1.OpsRunningPhase, reason: reconfigureSubmitted}
 	}
 }
 
@@ -705,7 +702,7 @@ func currentReloadFailure(cp *parametersv1alpha1.ComponentParameter) *reloadFail
 
 // The original request failed even when the previous settings were restored.
 func failedReload(reason, message string) reconfigureResult {
-	return reconfigureResult{outcome: targetReloadFailed, reason: reason, message: message}
+	return reconfigureResult{phase: opsv1alpha1.OpsFailedPhase, reason: reason, message: message}
 }
 
 func isReloadOutcome(reason string) bool {
@@ -748,7 +745,7 @@ func (t reconfigureTarget) rollbackResult(before *opsv1alpha1.LastParameters, or
 	if !submitted && !reflect.DeepEqual(current, before) {
 		return failedReload(parameterRollbackUnconfirmed, "rollback not confirmed because the parameter inputs changed")
 	}
-	pending := reconfigureResult{outcome: targetWaiting, reason: parameterActionFailed, message: original}
+	pending := reconfigureResult{phase: opsv1alpha1.OpsRunningPhase, reason: parameterActionFailed, message: original}
 	// A conflicting write may have changed unrelated keys. Wait for the
 	// current configuration to settle before retrying or reporting recovery.
 	if cp.Generation != cp.Status.ObservedGeneration {

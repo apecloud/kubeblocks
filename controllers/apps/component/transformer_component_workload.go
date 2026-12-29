@@ -263,9 +263,9 @@ func (t *componentWorkloadTransformer) stopWorkload(
 			return err
 		}
 		snapshot = string(out)
-
-		protoITS.Annotations[constant.KubeBlocksGenerationKey] = synthesizedComp.Generation
 	}
+	// Acknowledge changes while stopped, even when the replica snapshot already exists.
+	protoITS.Annotations[constant.KubeBlocksGenerationKey] = synthesizedComp.Generation
 	protoITS.Annotations[stopReplicasSnapshotKey] = snapshot
 	return nil
 }

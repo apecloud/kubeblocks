@@ -78,19 +78,7 @@ func (vs verticalScalingHandler) Action(reqCtx intctrlutil.RequestCtx, cli clien
 		return nil
 	}
 	compOpsSet := newComponentOpsHelper(opsRes.OpsRequest.Spec.VerticalScalingList)
-	// abort earlier running vertical scaling opsRequest.
-	if err := abortEarlierOpsRequestWithSameKind(reqCtx, cli, opsRes, []opsv1alpha1.OpsType{opsv1alpha1.VerticalScalingType},
-		func(earlierOps *opsv1alpha1.OpsRequest) (bool, error) {
-			for _, v := range earlierOps.Spec.VerticalScalingList {
-				// abort the earlierOps if exists the same component.
-				if _, ok := compOpsSet.componentOpsSet[v.ComponentName]; ok {
-					return true, nil
-				}
-			}
-			return false, nil
-		}); err != nil {
-		return err
-	}
+
 	if err := compOpsSet.updateClusterComponentsAndShardings(opsRes.Cluster, applyVerticalScaling); err != nil {
 		return err
 	}

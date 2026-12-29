@@ -67,6 +67,13 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 	if err = opsMgr.initRuntime(reqCtx, cli, opsRes); err != nil {
 		return nil, err
 	}
+	decision, err := preemption(reqCtx.Ctx, cli, opsRes)
+	if err != nil {
+		return nil, err
+	}
+	if decision.by != "" {
+		return &ctrl.Result{}, abortPreemptedOps(reqCtx, cli, opsRes, decision.by)
+	}
 
 	if opsRequest.Spec.Type == opsv1alpha1.CustomType {
 		err = initOpsDefAndValidate(reqCtx, cli, opsRes)
@@ -98,6 +105,14 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 		return &ctrl.Result{}, patchValidateErrorCondition(reqCtx.Ctx, cli, opsRes, stoppedTargetMessage(opsRequest, stopped))
 	}
 	if err == nil {
+		err = decision.matchErr
+	}
+	if err == nil {
+		if decision.wait {
+			// Queue and OpsRequest changes wake us. A deadline also needs its own wake-up.
+			remaining, err := opsMgr.checkAndHandleOpsTimeout(reqCtx, cli, opsRes, 0)
+			return &ctrl.Result{RequeueAfter: remaining}, err
+		}
 		if err = updateHAConfigIfNecessary(reqCtx, cli, opsRequest, "false"); err != nil {
 			return nil, err
 		}
@@ -212,6 +227,15 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 	if err = opsMgr.initRuntime(reqCtx, cli, opsRes); err != nil {
 		return 0, err
 	}
+	// Once preempted, do not start another business reconciliation.
+	// A result already committed by an earlier pass is handled by the controller.
+	decision, err := preemption(reqCtx.Ctx, cli, opsRes)
+	if err != nil {
+		return 0, err
+	}
+	if decision.by != "" {
+		return 0, abortPreemptedOps(reqCtx, cli, opsRes, decision.by)
+	}
 	opsRes.ToClusterPhase = opsBehaviour.ToClusterPhase
 	if opsRequest.Spec.Type == opsv1alpha1.CustomType {
 		err = initOpsDefAndValidate(reqCtx, cli, opsRes)
@@ -299,6 +323,13 @@ func opsTimeout(ops *opsv1alpha1.OpsRequest) (remaining time.Duration, expired b
 }
 
 const opsTimeoutMessage = "Aborted due to exceeding the specified timeout period (timeoutSeconds)"
+
+func abortPreemptedOps(reqCtx intctrlutil.RequestCtx, cli client.Client, res *OpsResource, by string) error {
+	// Preemption does not own the HA switch. A Creating request may never
+	// have touched it, and another operation may still be using it.
+	return PatchOpsStatus(reqCtx.Ctx, cli, res, opsv1alpha1.OpsAbortedPhase,
+		opsv1alpha1.NewAbortedCondition(fmt.Sprintf("Preempted by OpsRequest %q", by)))
+}
 
 func abortExpiredOps(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
 	return PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsAbortedPhase,

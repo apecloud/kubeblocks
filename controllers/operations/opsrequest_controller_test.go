@@ -50,6 +50,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
@@ -1105,14 +1106,13 @@ var _ = Describe("OpsRequest Controller", func() {
 			})).Should(Succeed())
 		})
 
-		XIt("test opsRequest force flag", func() {
+		It("wakes running and pending targets of a forced restart", func() {
 			By("create cluster and mock it to running")
 			replicas := int32(3)
 			createMysqlCluster(replicas)
 			mockCompRunning(replicas, false)
 
 			By("create first restart ops")
-			time.Sleep(time.Second)
 			ops1 := createRestartOps(clusterObj.Name, 1)
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops1))).Should(Equal(opsv1alpha1.OpsRunningPhase))
 			Eventually(testapps.GetClusterPhase(&testCtx, clusterKey)).Should(Equal(appsv1.UpdatingClusterPhase))
@@ -1121,15 +1121,24 @@ var _ = Describe("OpsRequest Controller", func() {
 			ops2 := createRestartOps(clusterObj.Name, 2)
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops2))).Should(Equal(opsv1alpha1.OpsPendingPhase))
 
+			Eventually(testapps.CheckObj(&testCtx, clusterKey, func(g Gomega, cluster *appsv1.Cluster) {
+				queue, err := opsutil.GetOpsRequestSliceFromCluster(cluster)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(queue).To(HaveLen(2))
+				g.Expect(queue[1].Name).To(Equal(ops2.Name))
+				g.Expect(queue[1].InQueue).To(BeTrue())
+			})).Should(Succeed())
+
 			By("create third restart ops with force flag")
 			ops3 := createRestartOps(clusterObj.Name, 3, true)
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops3))).Should(Equal(opsv1alpha1.OpsRunningPhase))
 
-			By("expect for ops3 is running and ops1/ops is aborted")
+			By("only the replacement remains after its targets exit")
 			Eventually(testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(clusterObj), func(g Gomega, cluster *appsv1.Cluster) {
 				opsSlice, _ := opsutil.GetOpsRequestSliceFromCluster(cluster)
 				g.Expect(len(opsSlice)).Should(Equal(1))
 				g.Expect(opsSlice[0].InQueue).Should(BeFalse())
+				g.Expect(opsSlice[0].Name).To(Equal(ops3.Name))
 			})).Should(Succeed())
 
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops1))).Should(Equal(opsv1alpha1.OpsAbortedPhase))
@@ -1644,9 +1653,123 @@ func TestOpsRequestBackupCommitsAfterMetadataChange(t *testing.T) {
 	g.Expect(base.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: "one-backup"}, &dpv1alpha1.Backup{})).To(Succeed())
 }
 
-func TestOpsRequestPreemptionPreservesCommittedResult(t *testing.T) {
-	for _, first := range []string{"completion", "preemption"} {
-		t.Run(first, func(t *testing.T) {
+func preemptionStep(t *testing.T, r *OpsRequestReconciler) func(*opsv1alpha1.OpsRequest, opsv1alpha1.OpsPhase) {
+	g := NewWithT(t)
+	return func(op *opsv1alpha1.OpsRequest, want opsv1alpha1.OpsPhase) {
+		t.Helper()
+		reconcileOwnerTest(t, r, op)
+		g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(op), op)).To(Succeed())
+		g.Expect(op.Status.Phase).To(Equal(want), "%s: %v", op.Name, op.Status.Conditions)
+	}
+}
+
+func TestPreemptionAfterScalingTargetRemoved(t *testing.T) {
+	for _, preempt := range []bool{false, true} {
+		t.Run(fmt.Sprintf("preempt-%t", preempt), func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			cluster, first := pendingTargetOps(opsv1alpha1.HorizontalScalingType)
+			cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: "aux", ComponentDef: "database", Replicas: 1})
+			def := testapps.NewComponentDefinitionFactory("database").SetDefaultSpec().GetObject()
+			def.Namespace = cluster.Namespace
+			second := pendingQueueOps("second", opsv1alpha1.HorizontalScalingType, "")
+			second.Spec.Force = true
+			add := func(name string) opsv1alpha1.HorizontalScaling {
+				return opsv1alpha1.HorizontalScaling{ComponentOps: opsv1alpha1.ComponentOps{ComponentName: name},
+					ScaleOut: &opsv1alpha1.ScaleOut{ReplicaChanger: opsv1alpha1.ReplicaChanger{ReplicaChanges: ptr.To(int32(1))}}}
+			}
+			first.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{add("db")}
+			second.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{add("db"), add("aux")}
+			stop := pendingQueueOps("stop", opsv1alpha1.StopType, "")
+			stop.Spec.Force = true
+			stop.Spec.StopList = []opsv1alpha1.ComponentOps{{ComponentName: "aux"}}
+			r := ownerTestReconciler(t, cluster, def, first, second, stop)
+			step := preemptionStep(t, r)
+			step(first, opsv1alpha1.OpsCreatingPhase)
+			step(first, opsv1alpha1.OpsRunningPhase)
+			step(second, opsv1alpha1.OpsCreatingPhase)
+			// The second request can no longer compare instance sets with the first.
+			key := client.ObjectKeyFromObject(cluster)
+			g.Expect(r.Get(ctx, key, cluster)).To(Succeed())
+			cluster.Spec.ComponentSpecs = cluster.Spec.ComponentSpecs[1:]
+			g.Expect(r.Update(ctx, cluster)).To(Succeed())
+			if preempt {
+				step(stop, opsv1alpha1.OpsCreatingPhase)
+				step(second, opsv1alpha1.OpsAbortedPhase)
+			} else {
+				step(second, opsv1alpha1.OpsFailedPhase)
+				condition := meta.FindStatusCondition(second.Status.Conditions, opsv1alpha1.ConditionTypeValidated)
+				g.Expect(condition).NotTo(BeNil())
+				g.Expect(condition.Message).To(ContainSubstring("db"))
+				step(stop, opsv1alpha1.OpsCreatingPhase)
+			}
+			reconcileOwnerTest(t, r, second)
+			step(stop, opsv1alpha1.OpsRunningPhase)
+			g.Expect(r.Get(ctx, key, cluster)).To(Succeed())
+			g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(HaveValue(BeTrue()))
+			g.Expect(cluster.Spec.ComponentSpecs[0].Replicas).To(Equal(int32(1)))
+		})
+	}
+}
+
+func TestForceStopPreemptsBackupScalingWithoutRecheckingBackup(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	cluster, scale := pendingTargetOps(opsv1alpha1.HorizontalScalingType)
+	cluster.Status = appsv1.ClusterStatus{Phase: appsv1.CreatingClusterPhase}
+	def := testapps.NewComponentDefinitionFactory("database").SetDefaultSpec().GetObject()
+	def.Namespace = cluster.Namespace
+	backup := &dpv1alpha1.Backup{ObjectMeta: metav1.ObjectMeta{Name: "snapshot", Namespace: cluster.Namespace},
+		Status: dpv1alpha1.BackupStatus{Phase: dpv1alpha1.BackupPhaseCompleted}}
+	scale.Spec.Force = true
+	scale.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{{
+		ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "db"},
+		ScaleOut: &opsv1alpha1.ScaleOut{ReplicaChanger: opsv1alpha1.ReplicaChanger{ReplicaChanges: ptr.To(int32(1))},
+			FromBackup: &opsv1alpha1.FromBackup{Name: backup.Name}},
+	}}
+	stop := pendingQueueOps("stop", opsv1alpha1.StopType, "")
+	stop.Spec.Force = true
+	r := ownerTestReconciler(t, cluster, def, scale, stop, backup)
+	step := preemptionStep(t, r)
+	step(scale, opsv1alpha1.OpsCreatingPhase)
+	step(scale, opsv1alpha1.OpsRunningPhase)
+	step(stop, opsv1alpha1.OpsCreatingPhase)
+	step(stop, opsv1alpha1.OpsCreatingPhase)
+
+	// A new scaling reconciliation would report the missing backup as a failure.
+	g.Expect(r.Delete(ctx, backup)).To(Succeed())
+	before := scale.Status.DeepCopy()
+	step(scale, opsv1alpha1.OpsAbortedPhase)
+	g.Expect(scale.Status.Progress).To(Equal(before.Progress))
+	g.Expect(scale.Status.Components).To(Equal(before.Components))
+	step(scale, opsv1alpha1.OpsAbortedPhase)
+	step(stop, opsv1alpha1.OpsRunningPhase)
+	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+	g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(HaveValue(BeTrue()))
+	g.Expect(cluster.Spec.ComponentSpecs[0].Replicas).To(Equal(int32(1)))
+	restores := &dpv1alpha1.RestoreList{}
+	g.Expect(r.List(ctx, restores)).To(Succeed())
+	g.Expect(restores.Items).To(BeEmpty())
+}
+
+func observeRestartReady(t *testing.T, r *OpsRequestReconciler, cluster *appsv1.Cluster) {
+	t.Helper()
+	g := NewWithT(t)
+	ctx := t.Context()
+	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+	cluster.Status.ObservedGeneration = cluster.Generation
+	cluster.Status.Components["db"] = appsv1.ClusterComponentStatus{Phase: appsv1.RunningComponentPhase, ObservedGeneration: cluster.Generation, UpToDate: true}
+	g.Expect(r.Status().Update(ctx, cluster)).To(Succeed())
+	its := &workloads.InstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "demo-db", Namespace: cluster.Namespace}}
+	its.Spec.Replicas = ptr.To(int32(1))
+	its.Status.InstanceStatus = []workloads.InstanceStatus{{PodName: "demo-db-0", DesiredState: workloads.InstanceDesiredStateActive,
+		CurrentState: workloads.InstanceCurrentStatePresent, Ready: true, Available: true, UpToDate: true}}
+	g.Expect(r.Create(ctx, its)).To(Succeed())
+}
+
+func TestOpsRequestRestartPreemptionDuringCompletion(t *testing.T) {
+	for _, conflict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("conflict=%t", conflict), func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
 			cluster, a := pendingTargetOps(opsv1alpha1.RestartType)
@@ -1654,49 +1777,495 @@ func TestOpsRequestPreemptionPreservesCommittedResult(t *testing.T) {
 			b := pendingQueueOps("replacement", opsv1alpha1.RestartType, "")
 			b.Spec.Force = true
 			b.Spec.RestartList = a.Spec.RestartList
-			r := ownerTestReconciler(t, cluster, a, b)
-			reconcileOwnerTest(t, r, a)
-			key := client.ObjectKeyFromObject(a)
-			if first == "completion" {
-				reconcileOwnerTest(t, r, a)
-				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
-				cluster.Status.ObservedGeneration = cluster.Generation
-				cluster.Status.Components["db"] = appsv1.ClusterComponentStatus{Phase: appsv1.RunningComponentPhase, ObservedGeneration: cluster.Generation, UpToDate: true}
-				g.Expect(r.Status().Update(ctx, cluster)).To(Succeed())
-				its := &workloads.InstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "demo-db", Namespace: cluster.Namespace}}
-				its.Spec.Replicas = ptr.To(int32(1))
-				its.Status.InstanceStatus = []workloads.InstanceStatus{{PodName: "demo-db-0", DesiredState: workloads.InstanceDesiredStateActive,
-					CurrentState: workloads.InstanceCurrentStatePresent, Ready: true, Available: true, UpToDate: true}}
-				g.Expect(r.Create(ctx, its)).To(Succeed())
-			}
-			reconcileOwnerTest(t, r, b)
-			// Pause the losing writer immediately before its patch, then let the other request commit.
-			winner, loser := a, b
-			write, want := opsv1alpha1.OpsAbortedPhase, opsv1alpha1.OpsSucceedPhase
-			if first == "preemption" {
-				winner, loser = b, a
-				write, want = opsv1alpha1.OpsRunningPhase, opsv1alpha1.OpsAbortedPhase
-			}
-			delayed := *r
-			delayed.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+			dependent := queueTestExpose()
+			dependent.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] = a.Name
+			r := ownerTestReconciler(t, cluster, a, b, dependent)
+			step := preemptionStep(t, r)
+			step(a, opsv1alpha1.OpsCreatingPhase)
+			step(a, opsv1alpha1.OpsRunningPhase)
+			step(dependent, opsv1alpha1.OpsPendingPhase)
+			observeRestartReady(t, r, cluster)
+
+			// Admit B while A is already submitting its result.
+			base := r.Client.(client.WithWatch)
+			r.Client = interceptor.NewClient(base, interceptor.Funcs{
 				SubResourcePatch: func(ctx context.Context, cli client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-					if obj.GetName() == a.Name && obj.(*opsv1alpha1.OpsRequest).Status.Phase == write {
-						reconcileOwnerTest(t, r, winner)
+					if obj.GetName() == a.Name && obj.(*opsv1alpha1.OpsRequest).Status.Phase == opsv1alpha1.OpsSucceedPhase {
+						step(b, opsv1alpha1.OpsCreatingPhase)
+						if conflict {
+							return apierrors.NewConflict(opsv1alpha1.GroupVersion.WithResource("opsrequests").GroupResource(), a.Name, errors.New("conflict"))
+						}
 					}
 					return cli.SubResource(sub).Patch(ctx, obj, patch, opts...)
 				},
 			})
-			_, err := delayed.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(loser)})
-			g.Expect(err).To(HaveOccurred())
-			g.Expect(r.Get(ctx, key, a)).To(Succeed())
-			g.Expect(a.Status.Phase).To(Equal(want))
-			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
-			g.Expect(queuedRequests(ctx, cluster)).To(ContainElement(reconcile.Request{NamespacedName: key}))
-			reconcileOwnerTest(t, r, a)
-			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
-			g.Expect(queuedRequests(ctx, cluster)).To(ConsistOf(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(b)}))
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(a)}
+			_, err := r.Reconcile(ctx, req)
+			r.Client = base
+			g.Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+			g.Expect(r.Get(ctx, req.NamespacedName, a)).To(Succeed())
+			if conflict {
+				g.Expect(apierrors.IsConflict(err)).To(BeTrue())
+				g.Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+				step(b, opsv1alpha1.OpsCreatingPhase)
+				step(a, opsv1alpha1.OpsAbortedPhase)
+				step(dependent, opsv1alpha1.OpsCancelledPhase)
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsSucceedPhase))
+				step(dependent, opsv1alpha1.OpsCreatingPhase)
+			}
+			step(b, opsv1alpha1.OpsCreatingPhase)
+			step(a, a.Status.Phase)
+			step(b, opsv1alpha1.OpsRunningPhase)
 		})
 	}
+}
+
+func TestOpsRequestRestartPreemption(t *testing.T) {
+	for _, state := range []string{"creating", "running", "ready", "disjoint"} {
+		t.Run(state, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			cluster, a := pendingTargetOps(opsv1alpha1.RestartType)
+			cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: "aux", ComponentDef: "database", Replicas: 1})
+			a.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "db"}}
+			b := pendingQueueOps("replacement", opsv1alpha1.RestartType, "")
+			b.Spec.Force = true
+			b.Spec.RestartList = a.Spec.RestartList
+			if state == "disjoint" {
+				b.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "aux"}}
+			}
+			ha := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ha", Namespace: a.Namespace, Annotations: map[string]string{"enable": "true"}}}
+			if state == "running" {
+				a.Annotations = map[string]string{constant.DisableHAAnnotationKey: ha.Name}
+				b.Annotations[constant.DisableHAAnnotationKey] = ha.Name
+			}
+			r := ownerTestReconciler(t, cluster, a, b, ha)
+			checkHA := func(enabled string) {
+				t.Helper()
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ha), ha)).To(Succeed())
+				g.Expect(ha.Annotations["enable"]).To(Equal(enabled))
+			}
+			step := preemptionStep(t, r)
+			step(a, opsv1alpha1.OpsCreatingPhase)
+			if state != "creating" {
+				step(a, opsv1alpha1.OpsRunningPhase)
+			}
+			if state == "ready" {
+				observeRestartReady(t, r, cluster)
+			}
+			step(b, opsv1alpha1.OpsCreatingPhase)
+			g.Expect(dependentRequests(ctx, r.Client, b)).To(ContainElement(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(a)}))
+
+			if state == "disjoint" {
+				step(b, opsv1alpha1.OpsRunningPhase)
+				step(a, opsv1alpha1.OpsRunningPhase)
+				return
+			}
+
+			// The replacement waits without touching the target or the Cluster.
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			before, version := a.Status.DeepCopy(), cluster.ResourceVersion
+			step(b, opsv1alpha1.OpsCreatingPhase)
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(a), a)).To(Succeed())
+			g.Expect(&a.Status).To(Equal(before))
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			g.Expect(cluster.ResourceVersion).To(Equal(version))
+			if state == "running" {
+				checkHA("false")
+			}
+			step(a, opsv1alpha1.OpsAbortedPhase)
+			g.Expect(a.Status.CompletionTimestamp.IsZero()).To(BeFalse())
+			step(b, opsv1alpha1.OpsCreatingPhase)
+			if state == "running" {
+				checkHA("false")
+			}
+			step(a, opsv1alpha1.OpsAbortedPhase)
+			step(b, opsv1alpha1.OpsRunningPhase)
+			if state == "running" {
+				checkHA("false")
+			}
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			g.Expect(queuedRequests(ctx, cluster)).To(ConsistOf(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(b)}))
+			if state == "running" {
+				observeRestartReady(t, r, cluster)
+				step(b, opsv1alpha1.OpsSucceedPhase)
+				checkHA("true")
+			}
+		})
+	}
+}
+
+func TestPreemptionWakesQueuedRestart(t *testing.T) {
+	for _, change := range []string{"cluster resumes", "timeout removed", "stop all"} {
+		t.Run(change, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			cluster, stop := pendingTargetOps(opsv1alpha1.StopType)
+			stop.Spec.Force = true
+			stop.Spec.StopList = []opsv1alpha1.ComponentOps{{ComponentName: "db"}}
+			restart := pendingQueueOps("restart", opsv1alpha1.RestartType, "")
+			restart.Spec.RestartList = stop.Spec.StopList
+			cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: "aux", ComponentDef: "database", Replicas: 1})
+			switch change {
+			case "cluster resumes":
+				cluster.Spec.ComponentSpecs[1].Stop = ptr.To(true)
+				cluster.Status.Components["aux"] = appsv1.ClusterComponentStatus{Phase: appsv1.StoppingComponentPhase}
+				cluster.Status.Phase = appsv1.StoppingClusterPhase
+			case "timeout removed":
+				stop.Spec.TimeoutSeconds = ptr.To(int32(1))
+			case "stop all":
+				restart.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "aux"}}
+			}
+			r := ownerTestReconciler(t, cluster, stop, restart)
+			read := func(obj client.Object) {
+				t.Helper()
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(obj), obj)).To(Succeed())
+			}
+			reconcileOwnerTest(t, r, stop)
+			read(stop)
+			g.Expect(stop.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+			if change == "timeout removed" {
+				stop.Status.StartTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
+				g.Expect(r.Status().Update(ctx, stop)).To(Succeed())
+			}
+			reconcileOwnerTest(t, r, restart)
+			reconcileOwnerTest(t, r, restart)
+			read(restart)
+			g.Expect(restart.Status.Phase).To(Equal(opsv1alpha1.OpsPendingPhase))
+			read(cluster)
+			var wake []reconcile.Request
+			if change == "cluster resumes" {
+				old := cluster.DeepCopy()
+				cluster.Status.Components["aux"] = appsv1.ClusterComponentStatus{Phase: appsv1.StoppedComponentPhase}
+				cluster.Status.Phase = appsv1.RunningClusterPhase
+				g.Expect(r.Status().Update(ctx, cluster)).To(Succeed())
+				g.Expect(clusterAffectsQueue(event.UpdateEvent{ObjectOld: old, ObjectNew: cluster})).To(BeTrue())
+				old.Status.Phase = appsv1.UpdatingClusterPhase
+				g.Expect(clusterAffectsQueue(event.UpdateEvent{ObjectOld: old, ObjectNew: cluster})).To(BeFalse())
+				wake = queuedRequests(ctx, cluster)
+			} else {
+				old := stop.DeepCopy()
+				if change == "stop all" {
+					stop.Spec.StopList = nil
+				} else {
+					stop.Spec.TimeoutSeconds = ptr.To(int32(0))
+				}
+				// The fake client does not increment generation on spec edits.
+				stop.Generation++
+				g.Expect(r.Update(ctx, stop)).To(Succeed())
+				g.Expect(opsRequestAffectsQueue(event.UpdateEvent{ObjectOld: old, ObjectNew: stop})).To(BeTrue())
+				wake = dependentRequests(ctx, r.Client, stop)
+			}
+			g.Expect(wake).To(ContainElement(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(restart)}))
+			reconcileOwnerTest(t, r, restart)
+			read(restart)
+			g.Expect(restart.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+			reconcileOwnerTest(t, r, restart)
+			reconcileOwnerTest(t, r, stop)
+			read(cluster)
+			g.Expect(cluster.Spec.GetComponentByName(restart.Spec.RestartList[0].ComponentName).Stop).To(HaveValue(BeTrue()))
+		})
+	}
+}
+
+func TestPreemptionWakesReplacementWhenTargetChanges(t *testing.T) {
+	for _, phase := range []opsv1alpha1.OpsPhase{opsv1alpha1.OpsPendingPhase, opsv1alpha1.OpsRunningPhase, opsv1alpha1.OpsCancellingPhase} {
+		t.Run(string(phase), func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			cluster, _ := ownerTestObjects()
+			cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: "aux", ComponentDef: "database", Replicas: 1})
+			a := queueTestScale("earlier", "", "1")
+			aux := a.Spec.VerticalScalingList[0]
+			aux.ComponentName = "aux"
+			a.Spec.VerticalScalingList = append(a.Spec.VerticalScalingList, aux)
+			backup := pendingQueueOps("backup", opsv1alpha1.BackupType, "")
+			backup.Status.Phase = opsv1alpha1.OpsRunningPhase
+			if phase == opsv1alpha1.OpsPendingPhase {
+				a.Annotations = map[string]string{constant.OpsDependentOnSuccessfulOpsAnnoKey: backup.Name}
+			}
+			b := queueTestScale("replacement", "", "2")
+			b.Spec.Force = true
+			r := ownerTestReconciler(t, cluster, a, b, backup)
+			step := func(op *opsv1alpha1.OpsRequest) {
+				t.Helper()
+				reconcileOwnerTest(t, r, op)
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(op), op)).To(Succeed())
+			}
+			step(a)
+			if phase != opsv1alpha1.OpsPendingPhase {
+				step(a)
+			}
+			if phase == opsv1alpha1.OpsCancellingPhase {
+				a.Spec.Cancel = true
+				g.Expect(r.Update(ctx, a)).To(Succeed())
+				step(a)
+			}
+			g.Expect(a.Status.Phase).To(Equal(phase))
+			step(b)
+			step(b)
+			g.Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+			// B is waiting for A. Dropping db removes their conflict without a phase or queue change.
+			old := a.DeepCopy()
+			a.Spec.VerticalScalingList = a.Spec.VerticalScalingList[1:]
+			a.Generation++
+			g.Expect(r.Update(ctx, a)).To(Succeed())
+			g.Expect(opsRequestAffectsQueue(event.UpdateEvent{ObjectOld: old, ObjectNew: a})).To(BeTrue())
+			g.Expect(dependentRequests(ctx, r.Client, a)).To(ContainElement(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(b)}))
+			beforeProgress := a.DeepCopy()
+			step(a)
+			g.Expect(a.Status.Phase).To(Equal(phase))
+			g.Expect(opsRequestAffectsQueue(event.UpdateEvent{ObjectOld: beforeProgress, ObjectNew: a})).To(BeFalse())
+			step(b)
+			g.Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			g.Expect(cluster.Spec.ComponentSpecs[0].Resources.Requests.Cpu().String()).To(Equal("2"))
+		})
+	}
+}
+
+func TestForceStopPreemptsUnfinishedRollback(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	cluster, resize := pendingTargetOps(opsv1alpha1.VerticalScalingType)
+	resize.Spec.VerticalScalingList = []opsv1alpha1.VerticalScaling{{
+		ComponentOps:         opsv1alpha1.ComponentOps{ComponentName: "db"},
+		ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
+	}}
+	stop := pendingQueueOps("stop", opsv1alpha1.StopType, "")
+	stop.Spec.Force = true
+	r := ownerTestReconciler(t, cluster, resize, stop)
+	step := preemptionStep(t, r)
+	step(resize, opsv1alpha1.OpsCreatingPhase)
+	step(resize, opsv1alpha1.OpsRunningPhase)
+	resize.Spec.Cancel = true
+	g.Expect(r.Update(ctx, resize)).To(Succeed())
+	step(resize, opsv1alpha1.OpsCancellingPhase)
+	step(stop, opsv1alpha1.OpsCreatingPhase)
+	step(stop, opsv1alpha1.OpsCreatingPhase)
+	step(resize, opsv1alpha1.OpsAbortedPhase)
+	step(stop, opsv1alpha1.OpsCreatingPhase)
+	step(resize, opsv1alpha1.OpsAbortedPhase)
+	step(stop, opsv1alpha1.OpsRunningPhase)
+	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+	g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(HaveValue(BeTrue()))
+}
+
+func TestOpsRequestPreemptionCycle(t *testing.T) {
+	for _, three := range []bool{false, true} {
+		t.Run(fmt.Sprintf("with-scaling=%t", three), func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			cluster, start := pendingTargetOps(opsv1alpha1.StartType)
+			stop := pendingQueueOps("stop", opsv1alpha1.StopType, "")
+			stop.Spec.Force = true
+			cluster.Spec.Shardings = []appsv1.ClusterSharding{{Name: "group", Shards: 3, Template: cluster.Spec.ComponentSpecs[0]}}
+			def := testapps.NewComponentDefinitionFactory("database").SetDefaultSpec().GetObject()
+			scale := pendingQueueOps("scale", opsv1alpha1.HorizontalScalingType, "")
+			scale.Spec.Force = true
+			scale.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{{
+				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "group"}, Shards: ptr.To(int32(5)),
+			}}
+			const dep = constant.OpsDependentOnSuccessfulOpsAnnoKey
+			if three {
+				stop.Annotations[dep] = start.Name
+			}
+			r := ownerTestReconciler(t, cluster, def, start, stop, scale)
+			step := preemptionStep(t, r)
+			if three {
+				step(stop, opsv1alpha1.OpsPendingPhase)
+			}
+			step(start, opsv1alpha1.OpsCreatingPhase)
+			if three {
+				step(scale, opsv1alpha1.OpsCreatingPhase)
+				delete(stop.Annotations, dep)
+				g.Expect(r.Update(ctx, stop)).To(Succeed())
+			}
+			step(stop, opsv1alpha1.OpsCreatingPhase)
+			winner := stop
+			if three {
+				// Stop targets both later requests, Start targets Stop, and scaling targets Start.
+				step(scale, opsv1alpha1.OpsCreatingPhase)
+				step(start, opsv1alpha1.OpsCreatingPhase)
+				step(stop, opsv1alpha1.OpsAbortedPhase)
+				step(stop, opsv1alpha1.OpsAbortedPhase)
+				winner = scale
+			}
+			step(winner, opsv1alpha1.OpsCreatingPhase)
+			step(start, opsv1alpha1.OpsAbortedPhase)
+			step(start, opsv1alpha1.OpsAbortedPhase)
+			step(winner, opsv1alpha1.OpsRunningPhase)
+		})
+	}
+}
+
+func TestOpsRequestPreemptionWithdrawal(t *testing.T) {
+	for _, withdraw := range []string{"delete", "timeout", "cancel"} {
+		t.Run(withdraw, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := NewWithT(t)
+				ctx := t.Context()
+				cluster, a := pendingTargetOps(opsv1alpha1.VerticalScalingType)
+				a.Spec.VerticalScalingList = []opsv1alpha1.VerticalScaling{{
+					ComponentOps:         opsv1alpha1.ComponentOps{ComponentName: "db"},
+					ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
+				}}
+				b := pendingQueueOps("resize", opsv1alpha1.VerticalScalingType, "")
+				b.Spec.VerticalScalingList = a.Spec.VerticalScalingList
+				b.Spec.Force = true
+				b.Spec.TimeoutSeconds = ptr.To(int32(10))
+				r := ownerTestReconciler(t, cluster, a, b)
+				reconcileOwnerTest(t, r, a)
+				reconcileOwnerTest(t, r, b)
+				base := r.Client.(client.WithWatch)
+				r.Client = interceptor.NewClient(base, interceptor.Funcs{
+					SubResourcePatch: func(ctx context.Context, cli client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						g.Expect(obj.GetName()).To(Equal(a.Name))
+						g.Expect(obj.(*opsv1alpha1.OpsRequest).Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+						return apierrors.NewConflict(schema.GroupResource{Resource: "opsrequests"}, obj.GetName(), errors.New("conflict"))
+					},
+				})
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(a)})
+				g.Expect(apierrors.IsConflict(err)).To(BeTrue())
+				r.Client = base
+				result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(b)})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(result.RequeueAfter).To(Equal(10 * time.Second))
+				switch withdraw {
+				case "cancel":
+					g.Expect(r.Get(ctx, client.ObjectKeyFromObject(b), b)).To(Succeed())
+					b.Spec.Cancel = true
+					g.Expect(r.Update(ctx, b)).To(Succeed())
+				case "delete":
+					g.Expect(r.Delete(ctx, b)).To(Succeed())
+				case "timeout":
+					time.Sleep(result.RequeueAfter)
+				}
+				// The rejected abort was never committed. A withdrawn request cannot renew it.
+				reconcileOwnerTest(t, r, a)
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(a), a)).To(Succeed())
+				g.Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+				reconcileOwnerTest(t, r, b)
+				err = r.Get(ctx, client.ObjectKeyFromObject(b), b)
+				switch withdraw {
+				case "timeout":
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+				case "cancel":
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsCancellingPhase))
+				case "delete":
+					g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+				}
+			})
+		})
+	}
+}
+
+func TestOpsPreemptionStoppedCluster(t *testing.T) {
+	g := NewWithT(t)
+	cluster, start := pendingTargetOps(opsv1alpha1.StartType)
+	cluster.Spec.ComponentSpecs[0].Stop = ptr.To(true)
+	cluster.Status.Phase = appsv1.StoppedClusterPhase
+	cluster.Status.Components["db"] = appsv1.ClusterComponentStatus{Phase: appsv1.StoppedComponentPhase}
+	stop := pendingQueueOps("stop", opsv1alpha1.StopType, "")
+	stop.Spec.Force = true
+	r := ownerTestReconciler(t, cluster, start, stop)
+	reconcileOwnerTest(t, r, start)
+	reconcileOwnerTest(t, r, stop)
+	g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(stop), stop)).To(Succeed())
+	g.Expect(stop.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+	reconcileOwnerTest(t, r, start)
+	g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(start), start)).To(Succeed())
+	g.Expect(start.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+	reconcileOwnerTest(t, r, stop)
+	g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(stop), stop)).To(Succeed())
+	g.Expect(stop.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+	reconcileOwnerTest(t, r, stop)
+	reconcileOwnerTest(t, r, start)
+	g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+	g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(BeNil())
+}
+
+func TestOpsPreemptionMixedScaling(t *testing.T) {
+	for _, split := range []bool{false, true} {
+		t.Run(fmt.Sprintf("separate-requests-%t", split), func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			cluster, a := pendingTargetOps(opsv1alpha1.HorizontalScalingType)
+			cluster.Spec.Shardings = []appsv1.ClusterSharding{{Name: "group", Shards: 3, Template: cluster.Spec.ComponentSpecs[0]}}
+			def := testapps.NewComponentDefinitionFactory("database").SetDefaultSpec().GetObject()
+			def.Namespace = cluster.Namespace // The fake client keys ComponentDefinition by the namespace supplied by the validator.
+			b := pendingQueueOps("replace", opsv1alpha1.HorizontalScalingType, "")
+			b.Spec.Force = true
+			db := opsv1alpha1.ComponentOps{ComponentName: "db"}
+			group := opsv1alpha1.ComponentOps{ComponentName: "group"}
+			delta := opsv1alpha1.ReplicaChanger{ReplicaChanges: ptr.To(int32(1))}
+			a.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{
+				{ComponentOps: db, ScaleOut: &opsv1alpha1.ScaleOut{ReplicaChanger: delta}},
+				{ComponentOps: group, Shards: ptr.To(int32(4))},
+			}
+			b.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{
+				{ComponentOps: db, ScaleIn: &opsv1alpha1.ScaleIn{ReplicaChanger: delta}},
+				{ComponentOps: group, Shards: ptr.To(int32(5))},
+			}
+			// The replica conflict precedes the shard match both within a request and across the queue.
+			sharding := a
+			if split {
+				sharding = pendingQueueOps("shards", opsv1alpha1.HorizontalScalingType, "")
+				sharding.Spec.Force = true
+				sharding.Spec.HorizontalScalingList = a.Spec.HorizontalScalingList[1:]
+				a.Spec.HorizontalScalingList = a.Spec.HorizontalScalingList[:1]
+			}
+			r := ownerTestReconciler(t, cluster, a, b, def)
+			if split {
+				g.Expect(r.Create(ctx, sharding)).To(Succeed())
+			}
+			step := preemptionStep(t, r)
+			step(a, opsv1alpha1.OpsCreatingPhase)
+			step(a, opsv1alpha1.OpsRunningPhase)
+			if split {
+				step(sharding, opsv1alpha1.OpsCreatingPhase)
+				step(sharding, opsv1alpha1.OpsRunningPhase)
+			}
+			step(b, opsv1alpha1.OpsCreatingPhase)
+			step(sharding, opsv1alpha1.OpsRunningPhase)
+			step(b, opsv1alpha1.OpsFailedPhase)
+			g.Expect(b.Status.Conditions[len(b.Status.Conditions)-1].Message).To(ContainSubstring("cannot be taken offline"))
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			g.Expect(cluster.Spec.ComponentSpecs[0].Replicas).To(Equal(int32(2)))
+			g.Expect(cluster.Spec.Shardings[0].Shards).To(Equal(int32(4)))
+		})
+	}
+}
+
+func TestOpsPreemptionSharedHA(t *testing.T) {
+	g := NewWithT(t)
+	cluster, a := pendingTargetOps(opsv1alpha1.RestartType)
+	cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: "aux", ComponentDef: "database", Replicas: 1})
+	ha := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ha", Namespace: a.Namespace, Annotations: map[string]string{"enable": "true"}}}
+	a.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "db"}}
+	a.Annotations = map[string]string{constant.DisableHAAnnotationKey: ha.Name}
+	b := pendingQueueOps("aux", opsv1alpha1.RestartType, "")
+	c := pendingQueueOps("replace", opsv1alpha1.RestartType, "")
+	b.Annotations[constant.DisableHAAnnotationKey] = ha.Name
+	for _, op := range []*opsv1alpha1.OpsRequest{b, c} {
+		op.Spec.Force = true
+		op.Spec.RestartList = []opsv1alpha1.ComponentOps{{ComponentName: "aux"}}
+	}
+	r := ownerTestReconciler(t, cluster, ha, a, b, c)
+	// Only A has dispatched. C supersedes B before B has touched the shared switch.
+	for _, op := range []*opsv1alpha1.OpsRequest{a, a, b, c, b, c} {
+		reconcileOwnerTest(t, r, op)
+	}
+	for _, obj := range []client.Object{a, b, ha} {
+		g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(obj), obj)).To(Succeed())
+	}
+	g.Expect(a.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+	g.Expect(b.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+	g.Expect(ha.Annotations["enable"]).To(Equal("false"))
 }
 
 func TestFailedQueueHeadOnlyCancelsExplicitDependents(t *testing.T) {
@@ -3508,22 +4077,27 @@ func TestOpsQueueStopPreemption(t *testing.T) {
 			if !forceStop {
 				reconcileOwnerTest(t, r, stop)
 			}
-			for _, op := range []*opsv1alpha1.OpsRequest{restart, restart, start, successor} {
+			for _, op := range []*opsv1alpha1.OpsRequest{restart, start, successor} {
 				reconcileOwnerTest(t, r, op)
 			}
 			if forceStop {
+				reconcileOwnerTest(t, r, restart)
+				expectPhase(restart, opsv1alpha1.OpsRunningPhase)
 				reconcileOwnerTest(t, r, stop)
+			} else {
+				expectPhase(restart, opsv1alpha1.OpsCreatingPhase)
 			}
-			expectPhase(stop, opsv1alpha1.OpsCreatingPhase)
-			expectPhase(restart, opsv1alpha1.OpsRunningPhase)
 			expectPhase(start, opsv1alpha1.OpsPendingPhase)
 			reconcileOwnerTest(t, r, stop)
+			expectPhase(stop, opsv1alpha1.OpsCreatingPhase)
+			for _, target := range []*opsv1alpha1.OpsRequest{restart, start} {
+				reconcileOwnerTest(t, r, target)
+				expectPhase(target, opsv1alpha1.OpsAbortedPhase)
+				reconcileOwnerTest(t, r, target)
+			}
+			reconcileOwnerTest(t, r, stop)
 			expectPhase(stop, opsv1alpha1.OpsRunningPhase)
-			expectPhase(restart, opsv1alpha1.OpsAbortedPhase)
-			expectPhase(start, opsv1alpha1.OpsAbortedPhase)
 			expectPhase(successor, opsv1alpha1.OpsPendingPhase)
-			reconcileOwnerTest(t, r, restart)
-			reconcileOwnerTest(t, r, start)
 
 			observeStoppedCluster(t, r, cluster)
 			reconcileOwnerTest(t, r, stop)
@@ -3578,7 +4152,7 @@ func TestOpsQueueStopChecksAllHoldersBeforePreemption(t *testing.T) {
 
 	// Once the incompatible grant is gone, Stop may supersede Restart.
 	g.Expect(r.Delete(ctx, upgrade)).To(Succeed())
-	for _, op := range []*opsv1alpha1.OpsRequest{upgrade, stop, stop} {
+	for _, op := range []*opsv1alpha1.OpsRequest{upgrade, stop, stop, restart, restart, stop} {
 		reconcileOwnerTest(t, r, op)
 	}
 	g.Expect(phase(stop)).To(Equal(opsv1alpha1.OpsRunningPhase))

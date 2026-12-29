@@ -600,14 +600,12 @@ var _ = Describe("Stop OpsRequest", func() {
 			_, err := GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
 
-			By("expect the 'Restart' opsRequest with intersection component to be Aborted")
-			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops1))).Should(Equal(opsv1alpha1.OpsAbortedPhase))
-
-			By("expect the 'Restart' opsRequest with non-intersection component  to be Creating")
+			By("letting the overlapping Restart and queued Start abort themselves")
+			for _, target := range []*opsv1alpha1.OpsRequest{ops1, ops3} {
+				opsRes.OpsRequest = target
+				runAction(reqCtx, opsRes, opsv1alpha1.OpsAbortedPhase)
+			}
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops2))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
-
-			By("abort the queued Start for the same component")
-			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops3))).Should(Equal(opsv1alpha1.OpsAbortedPhase))
 		})
 	})
 })

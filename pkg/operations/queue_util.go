@@ -55,7 +55,7 @@ func RemoveFromQueue(ctx context.Context, cli client.Client, cluster *appsv1.Clu
 	return opsutil.UpdateClusterOpsAnnotations(ctx, cli, cluster, slices.Delete(queue, index, index+1))
 }
 
-// Keep the order used by Action for preemption. A Pending request can
+// Keep the queue order used for preemption. A Pending request can
 // change only its own grant, and never holds one while waiting for success.
 func admitOpsRequest(ctx context.Context, cli client.Client, res *OpsResource, behaviour OpsBehaviour) (bool, error) {
 	op := res.OpsRequest
@@ -158,6 +158,186 @@ func canRunWithLaterHolder(op, holder *opsv1alpha1.OpsRequest) bool {
 	return false
 }
 
+type preemptionDecision struct {
+	by       string
+	wait     bool
+	matchErr error // Checked after the request handles incoming preemption and validates its targets.
+}
+
+// preemption returns an error only when the queue or dependencies cannot be read.
+// An outgoing match error does not prevent another request from preempting us.
+func preemption(ctx context.Context, cli client.Reader, res *OpsResource) (preemptionDecision, error) {
+	var decision preemptionDecision
+	op := res.OpsRequest
+	if !ParticipatesInPreemption(op.Spec.Type) {
+		return decision, nil
+	}
+	queue, err := opsutil.GetOpsRequestSliceFromCluster(res.Cluster)
+	if err != nil || len(queue) < 2 {
+		return decision, err
+	}
+	current, _ := GetOpsRecorderFromSlice(queue, op.Name)
+	if current < 0 {
+		return decision, nil
+	}
+	requests := make([]*opsv1alpha1.OpsRequest, len(queue))
+	for i, record := range queue {
+		if i == current {
+			requests[i] = op
+			continue
+		}
+		if !ParticipatesInPreemption(record.Type) {
+			continue
+		}
+		other := &opsv1alpha1.OpsRequest{}
+		if err := cli.Get(ctx, client.ObjectKey{Namespace: op.Namespace, Name: record.Name}, other); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return decision, err
+		}
+		requests[i] = other
+	}
+
+	deps := forPreemption.graph(cli, res, queue)
+	edges := make([]sets.Set[int], len(queue))
+	for i, source := range requests {
+		if queue[i].InQueue || !canPreempt(res.Cluster, source, i == current) {
+			continue
+		}
+		edges[i] = sets.New[int]()
+		for j, target := range requests {
+			if target == nil || i == j || (j < i && queue[j].InQueue && !bypassesQueue(source)) {
+				continue
+			}
+			// Check every earlier scaling request in queue order. A rejected
+			// scale-in cannot preempt a later shard change, even when a
+			// different request is evaluating the same queue.
+			match, err := matchesPreemption(res, source, target, j < i)
+			if err != nil {
+				if i == current {
+					decision.matchErr = err
+				}
+				break
+			}
+			if !match {
+				continue
+			}
+			if target.Status.Phase == opsv1alpha1.OpsPendingPhase && target.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] != "" {
+				if i != current && j != current {
+					continue // Pending requests cannot be part of a preemption cycle.
+				}
+				// A prerequisite must not abort its own successor or an isolated cycle.
+				node, err := deps.visit(ctx, target, nil)
+				if err != nil {
+					return decision, err
+				}
+				if node.waitsOnCycle || node.before.Has(source.Name) {
+					continue
+				}
+			}
+			edges[i].Insert(j)
+		}
+	}
+	if i := preemptor(edges, current); i >= 0 {
+		decision.by = queue[i].Name
+	}
+	decision.wait = len(edges[current]) != 0
+	return decision, nil
+}
+
+func canPreempt(cluster *appsv1.Cluster, source *opsv1alpha1.OpsRequest, current bool) bool {
+	if source == nil || source.Status.Phase != opsv1alpha1.OpsCreatingPhase || !source.DeletionTimestamp.IsZero() {
+		return false
+	}
+	// A supported cancellation takes precedence over dispatch, even before
+	// the source has reconciled the change to spec.cancel.
+	if source.Spec.Cancel && GetOpsManager().OpsMap[source.Spec.Type].CancelFunc != nil && !changesShardCount(source) {
+		return false
+	}
+	// Stop is a no-op and horizontal scaling is rejected in these phases.
+	if (source.Spec.Type == opsv1alpha1.StopType || source.Spec.Type == opsv1alpha1.HorizontalScalingType) && IsClusterStoppedOrStopping(cluster) {
+		return false
+	}
+	if _, expired := opsTimeout(source); expired && !current {
+		return false
+	}
+	return true
+}
+
+// ParticipatesInPreemption reports whether a request of this type can preempt or be preempted.
+func ParticipatesInPreemption(kind opsv1alpha1.OpsType) bool {
+	switch kind {
+	case opsv1alpha1.StartType, opsv1alpha1.StopType, opsv1alpha1.RestartType,
+		opsv1alpha1.VerticalScalingType, opsv1alpha1.HorizontalScalingType, opsv1alpha1.UpgradeType:
+		return true
+	}
+	return false
+}
+
+// Start and Stop scan both sides of their queue entry. The other actions
+// can only supersede earlier requests, even when admitted out of order.
+func matchesPreemption(res *OpsResource, source, target *opsv1alpha1.OpsRequest, earlier bool) (bool, error) {
+	a, b := &source.Spec, &target.Spec
+	switch a.Type {
+	case opsv1alpha1.StopType:
+		return stopCanAbort(newComponentOpsHelper(a.StopList), target), nil
+	case opsv1alpha1.StartType:
+		return b.Type == opsv1alpha1.StopType && stopCanAbort(newComponentOpsHelper(b.StopList), source), nil
+	}
+	if !earlier {
+		return false, nil
+	}
+	switch a.Type {
+	case opsv1alpha1.RestartType:
+		return b.Type == a.Type && hasIntersectionCompOpsList(newComponentOpsHelper(a.RestartList).componentOpsSet, b.RestartList), nil
+	case opsv1alpha1.VerticalScalingType:
+		return b.Type == a.Type && hasIntersectionCompOpsList(newComponentOpsHelper(a.VerticalScalingList).componentOpsSet, b.VerticalScalingList), nil
+	case opsv1alpha1.UpgradeType:
+		return b.Type == a.Type && a.Upgrade != nil && b.Upgrade != nil &&
+			hasIntersectionCompOpsList(newComponentOpsHelper(a.Upgrade.Components).componentOpsSet, b.Upgrade.Components), nil
+	case opsv1alpha1.HorizontalScalingType:
+		if b.Type == a.Type {
+			candidate := &OpsResource{Cluster: res.Cluster, Runtimes: res.Runtimes, OpsRequest: source}
+			return (horizontalScalingOpsHandler{}).preempts(candidate, target)
+		}
+		return b.Type == opsv1alpha1.StartType, nil
+	}
+	return false, nil
+}
+
+// Only the earliest member of a cycle yields to an internal edge. An
+// incoming edge from outside the cycle always applies. The queue is bounded.
+func preemptor(edges []sets.Set[int], current int) int {
+	if len(edges[current]) == 0 {
+		return slices.IndexFunc(edges, func(targets sets.Set[int]) bool { return targets.Has(current) })
+	}
+	reach := make([]sets.Set[int], len(edges))
+	for i := range edges {
+		reach[i] = edges[i].Clone()
+	}
+	for k := range reach {
+		for i := range reach {
+			if reach[i].Has(k) {
+				maps.Copy(reach[i], reach[k])
+			}
+		}
+	}
+	first := true
+	for i := range current {
+		if reach[i].Has(current) && reach[current].Has(i) {
+			first = false
+			break
+		}
+	}
+	for i, targets := range edges {
+		if targets.Has(current) && (first || !reach[current].Has(i)) {
+			return i
+		}
+	}
+	return -1
+}
+
 func stopConflict(a, b opsv1alpha1.OpsType) bool {
 	if b == opsv1alpha1.StopType {
 		a, b = b, a
@@ -198,13 +378,11 @@ func (purpose dependencyPurpose) readPrerequisites(ctx context.Context, reader c
 			}
 			return nil, nil, err
 		}
-		if dep.Status.Phase == opsv1alpha1.OpsSucceedPhase || (purpose == forPreemption && dep.IsComplete()) {
-			continue
-		}
-		if dep.IsComplete() {
+		if !dep.IsComplete() {
+			unfinished = append(unfinished, dep)
+		} else if purpose == forAdmission && dep.Status.Phase != opsv1alpha1.OpsSucceedPhase {
 			return nil, dep, nil
 		}
-		unfinished = append(unfinished, dep)
 	}
 	return unfinished, nil, nil
 }

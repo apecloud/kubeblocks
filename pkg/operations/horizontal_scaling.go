@@ -65,39 +65,10 @@ func (hs horizontalScalingOpsHandler) ActionStartedCondition(reqCtx intctrlutil.
 
 // Action modifies Cluster.spec.components[*].replicas from the opsRequest
 func (hs horizontalScalingOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
-	if slices.Contains([]appsv1.ClusterPhase{appsv1.StoppedClusterPhase,
-		appsv1.StoppingClusterPhase}, opsRes.Cluster.Status.Phase) {
+	if IsClusterStoppedOrStopping(opsRes.Cluster) {
 		return intctrlutil.NewFatalError("please start the cluster before scaling the cluster horizontally")
 	}
 	compOpsSet := newComponentOpsHelper(opsRes.OpsRequest.Spec.HorizontalScalingList)
-	// abort earlier running horizontal scaling opsRequest.
-	if err := abortEarlierOpsRequestWithSameKind(reqCtx, cli, opsRes, []opsv1alpha1.OpsType{opsv1alpha1.HorizontalScalingType, opsv1alpha1.StartType},
-		func(earlierOps *opsv1alpha1.OpsRequest) (bool, error) {
-			if slices.Contains([]opsv1alpha1.OpsType{opsv1alpha1.StartType, opsv1alpha1.StopType}, earlierOps.Spec.Type) {
-				return true, nil
-			}
-			for _, v := range earlierOps.Spec.HorizontalScalingList {
-				compOps, ok := compOpsSet.componentOpsSet[v.ComponentName]
-				if !ok {
-					return false, nil
-				}
-				currHorizontalScaling := compOps.(opsv1alpha1.HorizontalScaling)
-				// if the earlier opsRequest is pending return false.
-				if earlierOps.Status.Phase == opsv1alpha1.OpsPendingPhase {
-					return false, nil
-				}
-				if v.Shards != nil && currHorizontalScaling.Shards != nil {
-					return true, nil
-				}
-				// check if the instance to be taken offline was created by another opsRequest.
-				if err := hs.checkIntersectionWithEarlierOps(opsRes, earlierOps, currHorizontalScaling, v); err != nil {
-					return false, err
-				}
-			}
-			return false, nil
-		}); err != nil {
-		return err
-	}
 
 	// update shard count
 	for i := range opsRes.Cluster.Spec.Shardings {
@@ -462,13 +433,14 @@ func (hs horizontalScalingOpsHandler) getReplicaScalingChanges(opsRes *OpsResour
 	return createPodSet, deletePodSet, nil
 }
 
+func changesShardCount(op *opsv1alpha1.OpsRequest) bool {
+	return slices.ContainsFunc(op.Spec.HorizontalScalingList, func(target opsv1alpha1.HorizontalScaling) bool { return target.Shards != nil })
+}
+
 // Cancel this function defines the cancel horizontalScaling action.
 func (hs horizontalScalingOpsHandler) Cancel(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
-	for _, v := range opsRes.OpsRequest.Spec.HorizontalScalingList {
-		if v.Shards != nil {
-			// This operation requires intervention by operations personnel.
-			return intctrlutil.NewErrorf(intctrlutil.ErrorIgnoreCancel, "does not support cancellation of shard count changes during horizontal scaling.")
-		}
+	if changesShardCount(opsRes.OpsRequest) {
+		return intctrlutil.NewErrorf(intctrlutil.ErrorIgnoreCancel, "does not support cancellation of shard count changes during horizontal scaling.")
 	}
 	compOpsHelper := newComponentOpsHelper(opsRes.OpsRequest.Spec.HorizontalScalingList)
 	if err := compOpsHelper.cancelComponentOps(reqCtx.Ctx, cli, opsRes, func(lastConfig *opsv1alpha1.LastComponentConfiguration, comp *appsv1.ClusterComponentSpec) {
@@ -487,6 +459,31 @@ func (hs horizontalScalingOpsHandler) Cancel(reqCtx intctrlutil.RequestCtx, cli 
 	return nil
 }
 
+// Keep the original target order. A replica conflict can reject a request
+// before it reaches a matching shard count change in the same operation.
+func (hs horizontalScalingOpsHandler) preempts(res *OpsResource, earlier *opsv1alpha1.OpsRequest) (bool, error) {
+	if earlier.Status.Phase == "" || earlier.Status.Phase == opsv1alpha1.OpsPendingPhase {
+		return false, nil
+	}
+	targets := newComponentOpsHelper(res.OpsRequest.Spec.HorizontalScalingList)
+	for _, old := range earlier.Spec.HorizontalScalingList {
+		target, ok := targets.componentOpsSet[old.ComponentName]
+		if !ok {
+			return false, nil
+		}
+		current := target.(opsv1alpha1.HorizontalScaling)
+		if old.Shards != nil && current.Shards != nil {
+			return true, nil
+		}
+		if !earlier.IsComplete() && old.Shards == nil && current.Shards == nil {
+			if err := hs.checkIntersectionWithEarlierOps(res, earlier, current, old); err != nil {
+				return false, err
+			}
+		}
+	}
+	return false, nil
+}
+
 // checkIntersectionWithEarlierOps checks if the pod deleted by the current ops is a pod created by another ops
 func (hs horizontalScalingOpsHandler) checkIntersectionWithEarlierOps(opsRes *OpsResource, earlierOps *opsv1alpha1.OpsRequest,
 	currOpsHScaling, earlierOpsHScaling opsv1alpha1.HorizontalScaling) error {
@@ -497,16 +494,7 @@ func (hs horizontalScalingOpsHandler) checkIntersectionWithEarlierOps(opsRes *Op
 		if _, _, _, err := hs.getExpectedCompValues(opsRes, lastCompSnapshot, hScaling); err != nil {
 			return nil, nil, err
 		}
-		created, deleted, err := hs.getReplicaScalingChanges(opsRes, lastCompSnapshot, hScaling, hScaling.ComponentName)
-		if err != nil {
-			return nil, nil, err
-		}
-		// Both comparisons use the current request's phase, as in the original
-		// intersection check, even when calculating changes for an earlier Ops.
-		if opsRes.OpsRequest.Status.Phase == opsv1alpha1.OpsCancellingPhase {
-			created, deleted = deleted, created
-		}
-		return created, deleted, nil
+		return hs.getReplicaScalingChanges(opsRes, lastCompSnapshot, hScaling, hScaling.ComponentName)
 	}
 	createdPodSetForEarlier, _, err := getCreatedOrDeletedPodSet(earlierOps, earlierOpsHScaling)
 	if err != nil {

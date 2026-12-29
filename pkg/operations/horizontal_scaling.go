@@ -109,17 +109,6 @@ func (hs horizontalScalingOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli 
 // the Reconcile function for horizontal scaling opsRequest.
 func (hs horizontalScalingOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error) {
 	opsRequest := opsRes.OpsRequest
-	// A backup rollback can include ordinary targets. Check the whole request
-	// before attributing any progress to a rollback that has been superseded.
-	if opsRes.preempted && opsRequest.Status.Phase == opsv1alpha1.OpsCancellingPhase &&
-		slices.ContainsFunc(opsRequest.Spec.HorizontalScalingList, isBackupScaling) {
-		for _, target := range opsRequest.Spec.HorizontalScalingList {
-			spec := getComponentSpecOrShardingTemplate(opsRes.Cluster, target.ComponentName)
-			if !matchesBackupRollback(spec, opsRequest.Status.LastConfiguration.Components[target.ComponentName]) {
-				return opsv1alpha1.OpsRunningPhase, 0, nil
-			}
-		}
-	}
 	oldOpsRequest := opsRequest.DeepCopy()
 	if opsRequest.Status.Components == nil {
 		opsRequest.Status.Components = map[string]opsv1alpha1.OpsRequestComponentStatus{}

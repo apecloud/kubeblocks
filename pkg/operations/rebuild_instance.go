@@ -201,13 +201,13 @@ func (r rebuildInstanceOpsHandler) getInstanceProgressDetail(compStatus opsv1alp
 // the Reconcile function for restart opsRequest.
 func (r rebuildInstanceOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error) {
 	var (
-		oldOpsRequest   = opsRes.OpsRequest.DeepCopy()
-		oldCluster      = opsRes.Cluster.DeepCopy()
-		opsRequestPhase = opsRes.OpsRequest.Status.Phase
-		expectCount     int
-		completedCount  int
-		failedCount     int
-		err             error
+		oldOpsRequestStatus = opsRes.OpsRequest.Status.DeepCopy()
+		oldCluster          = opsRes.Cluster.DeepCopy()
+		opsRequestPhase     = opsRes.OpsRequest.Status.Phase
+		expectCount         int
+		completedCount      int
+		failedCount         int
+		err                 error
 	)
 	if opsRes.OpsRequest.Status.Components == nil {
 		opsRes.OpsRequest.Status.Components = map[string]opsv1alpha1.OpsRequestComponentStatus{}
@@ -243,10 +243,8 @@ func (r rebuildInstanceOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx
 		}
 	}
 	opsRes.OpsRequest.Status.Progress = fmt.Sprintf("%d/%d", completedCount, expectCount)
-	if !reflect.DeepEqual(opsRes.OpsRequest.Status, oldOpsRequest.Status) {
-		if err = cli.Status().Patch(reqCtx.Ctx, opsRes.OpsRequest, client.MergeFrom(oldOpsRequest)); err != nil {
-			return opsRequestPhase, 0, err
-		}
+	if err := PatchOpsProgress(reqCtx.Ctx, cli, opsRes.OpsRequest, oldOpsRequestStatus); err != nil {
+		return opsRequestPhase, 0, err
 	}
 	// check if the ops has been finished.
 	if completedCount != expectCount {

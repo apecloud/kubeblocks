@@ -160,7 +160,7 @@ func TestExposeReconcileAggregatesComponentServiceProgress(t *testing.T) {
 				if reverse {
 					targets[0], targets[1] = targets[1], targets[0]
 				}
-				ops := &opsv1alpha1.OpsRequest{ObjectMeta: metav1.ObjectMeta{Name: "expose", Namespace: "default"},
+				ops := &opsv1alpha1.OpsRequest{ObjectMeta: metav1.ObjectMeta{Name: "expose", Namespace: "default", UID: "expose-uid"},
 					Spec:   opsv1alpha1.OpsRequestSpec{Type: opsv1alpha1.ExposeType, SpecificOpsRequest: opsv1alpha1.SpecificOpsRequest{ExposeList: targets}},
 					Status: opsv1alpha1.OpsRequestStatus{Phase: opsv1alpha1.OpsRunningPhase}}
 				service := func(name string) *corev1.Service {

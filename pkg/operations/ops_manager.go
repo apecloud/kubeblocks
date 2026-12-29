@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -53,19 +54,25 @@ func (opsMgr *OpsManager) RegisterOps(opsType opsv1alpha1.OpsType, opsBehaviour 
 // Do the entry function for handling OpsRequest
 func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (*ctrl.Result, error) {
 	var (
-		opsBehaviour OpsBehaviour
-		err          error
-		ok           bool
 		opsRequest   = opsRes.OpsRequest
+		opsBehaviour = opsMgr.OpsMap[opsRequest.Spec.Type]
+		err          error
 	)
-	if opsBehaviour, ok = opsMgr.OpsMap[opsRequest.Spec.Type]; !ok || opsBehaviour.OpsHandler == nil {
+	if opsBehaviour.OpsHandler == nil {
 		return &ctrl.Result{}, PatchOpsHandlerNotSupported(reqCtx.Ctx, cli, opsRes)
 	}
 	if _, expired := opsTimeout(opsRequest); opsRequest.Status.Phase == opsv1alpha1.OpsCreatingPhase && expired {
-		return &ctrl.Result{}, abortExpiredOpsBeforeDispatch(reqCtx, cli, opsRes)
+		return &ctrl.Result{}, abortExpiredOps(reqCtx, cli, opsRes)
 	}
 	if err = opsMgr.initRuntime(reqCtx, cli, opsRes); err != nil {
 		return nil, err
+	}
+	decision, err := preemption(reqCtx.Ctx, cli, opsRes)
+	if err != nil {
+		return nil, err
+	}
+	if decision.by != "" {
+		return &ctrl.Result{}, abortPreemptedOps(reqCtx, cli, opsRes, decision.by)
 	}
 
 	if opsRequest.Spec.Type == opsv1alpha1.CustomType {
@@ -98,6 +105,14 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 		return &ctrl.Result{}, patchValidateErrorCondition(reqCtx.Ctx, cli, opsRes, stoppedTargetMessage(opsRequest, stopped))
 	}
 	if err == nil {
+		err = decision.matchErr
+	}
+	if err == nil {
+		if decision.wait {
+			// Queue and OpsRequest changes wake us. A deadline also needs its own wake-up.
+			remaining, err := opsMgr.checkAndHandleOpsTimeout(reqCtx, cli, opsRes, 0)
+			return &ctrl.Result{RequeueAfter: remaining}, err
+		}
 		if err = updateHAConfigIfNecessary(reqCtx, cli, opsRequest, "false"); err != nil {
 			return nil, err
 		}
@@ -195,23 +210,31 @@ func stoppedTargetMessage(ops *opsv1alpha1.OpsRequest, name string) string {
 // loops till the operation is completed.
 func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (time.Duration, error) {
 	var (
-		opsBehaviour    OpsBehaviour
-		ok              bool
 		err             error
 		requeueAfter    time.Duration
 		opsRequestPhase opsv1alpha1.OpsPhase
 		opsRequest      = opsRes.OpsRequest
+		opsBehaviour    = opsMgr.OpsMap[opsRequest.Spec.Type]
 	)
 
-	if opsBehaviour, ok = opsMgr.OpsMap[opsRes.OpsRequest.Spec.Type]; !ok || opsBehaviour.OpsHandler == nil {
+	if opsBehaviour.OpsHandler == nil {
 		return 0, PatchOpsHandlerNotSupported(reqCtx.Ctx, cli, opsRes)
 	}
 	// ReconcileAction can dispatch new work. Keep cancellation's existing result ordering.
 	if _, expired := opsTimeout(opsRequest); opsRequest.Status.Phase == opsv1alpha1.OpsRunningPhase && expired {
-		return 0, abortExpiredOpsBeforeDispatch(reqCtx, cli, opsRes)
+		return 0, abortExpiredOps(reqCtx, cli, opsRes)
 	}
 	if err = opsMgr.initRuntime(reqCtx, cli, opsRes); err != nil {
 		return 0, err
+	}
+	// Once preempted, do not start another business reconciliation.
+	// A result already committed by an earlier pass is handled by the controller.
+	decision, err := preemption(reqCtx.Ctx, cli, opsRes)
+	if err != nil {
+		return 0, err
+	}
+	if decision.by != "" {
+		return 0, abortPreemptedOps(reqCtx, cli, opsRes, decision.by)
 	}
 	opsRes.ToClusterPhase = opsBehaviour.ToClusterPhase
 	if opsRequest.Spec.Type == opsv1alpha1.CustomType {
@@ -237,8 +260,12 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 		return 0, opsMgr.handleOpsCompleted(reqCtx, cli, opsRes, opsRequestPhase,
 			opsv1alpha1.NewCancelSucceedCondition(opsRequest.Name), opsv1alpha1.NewSucceedCondition(opsRequest))
 	case opsv1alpha1.OpsFailedPhase:
+		var validation *metav1.Condition
+		if opsBehaviour.IsClusterCreation && apierrors.IsNotFound(err) {
+			validation = clusterNotFoundCondition(opsRequest)
+		}
 		return 0, opsMgr.handleOpsCompleted(reqCtx, cli, opsRes, opsRequestPhase,
-			opsv1alpha1.NewCancelFailedCondition(opsRequest, err), opsv1alpha1.NewFailedCondition(opsRequest, err))
+			opsv1alpha1.NewCancelFailedCondition(opsRequest, err), validation, opsv1alpha1.NewFailedCondition(opsRequest, err))
 	case opsv1alpha1.OpsAbortedPhase:
 		if err := updateHAConfigIfNecessary(reqCtx, cli, opsRes.OpsRequest, "true"); err != nil {
 			return 0, err
@@ -257,15 +284,15 @@ func (opsMgr *OpsManager) handleOpsCompleted(reqCtx intctrlutil.RequestCtx,
 	cli client.Client,
 	opsRes *OpsResource,
 	opsRequestPhase opsv1alpha1.OpsPhase,
-	cancelledCondition,
-	completedCondition *metav1.Condition) error {
+	cancelledCondition *metav1.Condition,
+	completedConditions ...*metav1.Condition) error {
 	if err := updateHAConfigIfNecessary(reqCtx, cli, opsRes.OpsRequest, "true"); err != nil {
 		return err
 	}
 	if opsRes.OpsRequest.Status.Phase == opsv1alpha1.OpsCancellingPhase {
 		return PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsCancelledPhase, cancelledCondition)
 	}
-	return PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsRequestPhase, completedCondition)
+	return PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsRequestPhase, completedConditions...)
 }
 
 // Apply direct dependency results only after the queue allows this request to
@@ -297,27 +324,16 @@ func opsTimeout(ops *opsv1alpha1.OpsRequest) (remaining time.Duration, expired b
 
 const opsTimeoutMessage = "Aborted due to exceeding the specified timeout period (timeoutSeconds)"
 
-func abortExpiredOpsBeforeDispatch(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
-	// Keep the candidate private so the controller cannot flush a rejected timeout on error.
-	original := opsRes.OpsRequest
-	candidate := *opsRes
-	candidate.OpsRequest = original.DeepCopy()
-	condition := opsv1alpha1.NewAbortedCondition(opsTimeoutMessage)
-	candidate.OpsRequest.SetStatusCondition(*condition)
-	candidate.OpsRequest.Status.Phase = opsv1alpha1.OpsAbortedPhase
-	candidate.OpsRequest.Status.CompletionTimestamp = metav1.Now()
+func abortPreemptedOps(reqCtx intctrlutil.RequestCtx, cli client.Client, res *OpsResource, by string) error {
+	// Preemption does not own the HA switch. A Creating request may never
+	// have touched it, and another operation may still be using it.
+	return PatchOpsStatus(reqCtx.Ctx, cli, res, opsv1alpha1.OpsAbortedPhase,
+		opsv1alpha1.NewAbortedCondition(fmt.Sprintf("Preempted by OpsRequest %q", by)))
+}
 
-	// A delayed wake-up may still see a request that has already completed.
-	patch := client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})
-	if err := cli.Status().Patch(reqCtx.Ctx, candidate.OpsRequest, patch); err != nil {
-		return err
-	}
-	recordOpsEvents(&candidate, []*metav1.Condition{condition})
-	if err := RemoveFromQueue(reqCtx.Ctx, cli, opsRes.Cluster, original.Name); err != nil {
-		return err
-	}
-	*original = *candidate.OpsRequest
-	return nil
+func abortExpiredOps(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
+	return PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsAbortedPhase,
+		opsv1alpha1.NewAbortedCondition(opsTimeoutMessage))
 }
 
 func (opsMgr *OpsManager) checkAndHandleOpsTimeout(reqCtx intctrlutil.RequestCtx,
@@ -326,8 +342,7 @@ func (opsMgr *OpsManager) checkAndHandleOpsTimeout(reqCtx intctrlutil.RequestCtx
 	requeueAfter time.Duration) (time.Duration, error) {
 	remaining, expired := opsTimeout(opsRes.OpsRequest)
 	if expired {
-		return 0, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsv1alpha1.OpsAbortedPhase,
-			opsv1alpha1.NewAbortedCondition(opsTimeoutMessage))
+		return 0, abortExpiredOps(reqCtx, cli, opsRes)
 	}
 	if remaining > 0 && (requeueAfter == 0 || remaining < requeueAfter) {
 		return remaining, nil

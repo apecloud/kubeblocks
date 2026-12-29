@@ -95,7 +95,7 @@ func (r RestoreOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Clie
 
 func patchRestoreOpsRequestLabels(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRequest *opsv1alpha1.OpsRequest) error {
 	// add labels of clusterRef and type to OpsRequest
-	patch := client.MergeFrom(opsRequest.DeepCopy())
+	patch := client.MergeFromWithOptions(opsRequest.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	if opsRequest.Labels == nil {
 		opsRequest.Labels = make(map[string]string)
 	}
@@ -145,11 +145,6 @@ func (r RestoreOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli cl
 		Namespace: opsRequest.Namespace,
 		Name:      opsRequest.Spec.GetClusterName(),
 	}, cluster); err != nil {
-		if apierrors.IsNotFound(err) {
-			if opsRes.Cluster != nil {
-				_ = PatchClusterNotFound(reqCtx.Ctx, cli, opsRes)
-			}
-		}
 		return opsv1alpha1.OpsFailedPhase, 0, err
 	}
 	opsRes.Cluster = cluster

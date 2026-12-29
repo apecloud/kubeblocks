@@ -22,7 +22,6 @@ package operations
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"time"
 
 	"github.com/pkg/errors"
@@ -200,7 +199,6 @@ func handleSwitchovers(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes 
 
 	opsRequest := opsRes.OpsRequest
 	oldOpsRequestStatus := opsRequest.Status.DeepCopy()
-	patch := client.MergeFrom(opsRequest.DeepCopy())
 
 	for _, switchover := range opsRequest.Spec.SwitchoverList {
 		if err := handleSwitchover(reqCtx, cli, opsRes, &switchover, opsRequest, &completedCount, &failedCount); err != nil {
@@ -209,10 +207,8 @@ func handleSwitchovers(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes 
 	}
 
 	opsRequest.Status.Progress = fmt.Sprintf("%d/%d", completedCount, expectCount)
-	if !reflect.DeepEqual(*oldOpsRequestStatus, opsRequest.Status) {
-		if err := cli.Status().Patch(reqCtx.Ctx, opsRequest, patch); err != nil {
-			return expectCount, completedCount, failedCount, err
-		}
+	if err := PatchOpsProgress(reqCtx.Ctx, cli, opsRequest, oldOpsRequestStatus); err != nil {
+		return expectCount, completedCount, failedCount, err
 	}
 
 	return expectCount, completedCount, failedCount, nil

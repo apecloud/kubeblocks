@@ -138,8 +138,7 @@ func (hs horizontalScalingOpsHandler) restoreDataFromBackup(reqCtx intctrlutil.R
 	if err != nil {
 		return err
 	}
-	cancelling := opsRes.OpsRequest.Status.Phase == opsv1alpha1.OpsCancellingPhase
-	if cancelling {
+	if opsRes.OpsRequest.Status.Phase == opsv1alpha1.OpsCancellingPhase {
 		// Preserve which instances the existing cancellation path restores.
 		createdPodSet = deletedPodSet
 		targetCompSpec.Replicas = *lastCompConfiguration.Replicas
@@ -174,9 +173,6 @@ func (hs horizontalScalingOpsHandler) restoreDataFromBackup(reqCtx intctrlutil.R
 		if err := cli.Get(reqCtx.Ctx, types.NamespacedName{Namespace: opsRes.Cluster.Namespace, Name: restoreMeta.Name}, restore); err != nil {
 			if apierrors.IsNotFound(err) {
 				allRestoreCompleted = false
-				if opsRes.preempted {
-					continue
-				}
 				if err = hs.createRestore(reqCtx, cli, opsRes, synthesizedComponent, restoreMGR, targetCompSpec, backupObj, templateName); err != nil {
 					return err
 				}
@@ -192,16 +188,13 @@ func (hs horizontalScalingOpsHandler) restoreDataFromBackup(reqCtx intctrlutil.R
 		}
 	}
 	compStatus.Message = "Restore Data In Progress"
-	if !allRestoreCompleted || (opsRes.preempted && !cancelling) {
-		return nil
-	}
-	// Cancel already submitted the rollback. A preempted request only observes it.
-	if !opsRes.preempted {
+	if allRestoreCompleted {
 		if err := hs.scaleOutComponentAfterRestoreData(reqCtx, cli, opsRes, targetCompSpec); err != nil {
 			return err
 		}
+		// set restore completed message
+		compStatus.Message = restoreCompletedMsg
 	}
-	compStatus.Message = restoreCompletedMsg
 	return nil
 }
 

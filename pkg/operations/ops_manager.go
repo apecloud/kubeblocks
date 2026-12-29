@@ -21,7 +21,6 @@ package operations
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -233,6 +232,15 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 	if err = opsMgr.initRuntime(reqCtx, cli, opsRes); err != nil {
 		return 0, err
 	}
+	// Once preempted, do not start another business reconciliation.
+	// A result already committed by an earlier pass is handled by the controller.
+	decision, err := preemption(reqCtx.Ctx, cli, opsRes)
+	if err != nil {
+		return 0, err
+	}
+	if decision.by != "" {
+		return 0, abortPreemptedOps(reqCtx, cli, opsRes, decision.by)
+	}
 	opsRes.ToClusterPhase = opsBehaviour.ToClusterPhase
 	if opsRequest.Spec.Type == opsv1alpha1.CustomType {
 		err = initOpsDefAndValidate(reqCtx, cli, opsRes)
@@ -244,20 +252,11 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 			return requeueAfter, err
 		}
 	}
-	// Running and Cancelling requests both yield after checking for a natural result.
-	decision, err := preemption(reqCtx.Ctx, cli, opsRes)
-	if err != nil {
-		return 0, err
-	}
-	opsRes.preempted = decision.by != ""
 	opsRequestPhase, requeueAfter, err = opsBehaviour.OpsHandler.ReconcileAction(reqCtx, cli, opsRes)
 	if err != nil && opsRequestPhase != opsv1alpha1.OpsFailedPhase && opsRequestPhase != opsv1alpha1.OpsAbortedPhase {
 		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal) {
 			return requeueAfter, opsMgr.handleOpsCompleted(reqCtx, cli, opsRes, opsv1alpha1.OpsFailedPhase,
 				opsv1alpha1.NewCancelFailedCondition(opsRequest, err), opsv1alpha1.NewFailedCondition(opsRequest, err))
-		}
-		if opsRes.preempted && missingObservedResource(err) {
-			return 0, abortPreemptedOps(reqCtx, cli, opsRes, decision.by)
 		}
 		return requeueAfter, err
 	}
@@ -282,22 +281,8 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 		}
 		return 0, PatchOpsStatus(reqCtx.Ctx, cli, opsRes, opsRequestPhase, opsv1alpha1.NewAbortedCondition(message))
 	default:
-		if opsRes.preempted {
-			return 0, abortPreemptedOps(reqCtx, cli, opsRes, decision.by)
-		}
 		return opsMgr.checkAndHandleOpsTimeout(reqCtx, cli, opsRes, requeueAfter)
 	}
-}
-
-// Only a named resource outside the Ops API counts as missing work.
-// A failed progress patch or an unknown endpoint must still be retried.
-func missingObservedResource(err error) bool {
-	var status apierrors.APIStatus
-	if !apierrors.IsNotFound(err) || !errors.As(err, &status) {
-		return false
-	}
-	details := status.Status().Details
-	return details != nil && details.Name != "" && details.Kind != "" && details.Group != opsv1alpha1.GroupVersion.Group
 }
 
 func (opsMgr *OpsManager) handleOpsCompleted(reqCtx intctrlutil.RequestCtx,

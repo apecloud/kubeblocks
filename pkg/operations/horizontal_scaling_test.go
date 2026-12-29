@@ -2587,42 +2587,34 @@ func (f *horizontalScalingFixture) forceStop(t *testing.T) {
 	})
 }
 
-func TestForceStopDuringBackupScalingRollback(t *testing.T) {
-	for _, complete := range []bool{false, true} {
-		t.Run(fmt.Sprintf("complete-%t", complete), func(t *testing.T) {
-			f := newHorizontalScalingFixture(t, scaleOutRequest("db", true))
-			f.addBackup(t)
-			hs := horizontalScalingOpsHandler{}
-			if err := hs.Action(f.req, f.cli, f.res); err != nil {
-				t.Fatal(err)
-			}
-			f.reconcile(t, opsv1alpha1.OpsRunningPhase)
-			op := f.res.OpsRequest
-			op.Spec.Cancel = true
-			if err := f.cli.Update(f.req.Ctx, op); err != nil {
-				t.Fatal(err)
-			}
-			previous := op.DeepCopy()
-			if err := hs.Cancel(f.req, f.cli, f.res); err != nil {
-				t.Fatal(err)
-			}
-			if err := PatchOpsStatusWithOpsDeepCopy(f.req.Ctx, f.cli, f.res, previous, opsv1alpha1.OpsCancellingPhase, opsv1alpha1.NewCancelingCondition(op)); err != nil {
-				t.Fatal(err)
-			}
-			want := opsv1alpha1.OpsAbortedPhase
-			if complete {
-				publishHorizontalScalingResult(t, f)
-				want = opsv1alpha1.OpsCancelledPhase
-			}
-			f.forceStop(t)
-			writes := f.clusterWrites
-			if _, err := GetOpsManager().Reconcile(f.req, f.cli, f.res); err != nil {
-				t.Fatal(err)
-			}
-			if op.Status.Phase != want || f.clusterWrites != writes {
-				t.Fatalf("phase=%s, want %s, extra cluster writes=%d", op.Status.Phase, want, f.clusterWrites-writes)
-			}
-		})
+func TestForceStopPreemptsUncommittedScalingRollback(t *testing.T) {
+	f := newHorizontalScalingFixture(t, scaleOutRequest("db", true))
+	f.addBackup(t)
+	hs := horizontalScalingOpsHandler{}
+	if err := hs.Action(f.req, f.cli, f.res); err != nil {
+		t.Fatal(err)
+	}
+	f.reconcile(t, opsv1alpha1.OpsRunningPhase)
+	op := f.res.OpsRequest
+	op.Spec.Cancel = true
+	if err := f.cli.Update(f.req.Ctx, op); err != nil {
+		t.Fatal(err)
+	}
+	previous := op.DeepCopy()
+	if err := hs.Cancel(f.req, f.cli, f.res); err != nil {
+		t.Fatal(err)
+	}
+	if err := PatchOpsStatusWithOpsDeepCopy(f.req.Ctx, f.cli, f.res, previous, opsv1alpha1.OpsCancellingPhase, opsv1alpha1.NewCancelingCondition(op)); err != nil {
+		t.Fatal(err)
+	}
+	publishHorizontalScalingResult(t, f)
+	f.forceStop(t)
+	writes := f.clusterWrites
+	if _, err := GetOpsManager().Reconcile(f.req, f.cli, f.res); err != nil {
+		t.Fatal(err)
+	}
+	if op.Status.Phase != opsv1alpha1.OpsAbortedPhase || f.clusterWrites != writes {
+		t.Fatalf("phase=%s, extra cluster writes=%d", op.Status.Phase, f.clusterWrites-writes)
 	}
 }
 

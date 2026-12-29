@@ -54,12 +54,11 @@ func (opsMgr *OpsManager) RegisterOps(opsType opsv1alpha1.OpsType, opsBehaviour 
 // Do the entry function for handling OpsRequest
 func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (*ctrl.Result, error) {
 	var (
-		opsBehaviour OpsBehaviour
-		err          error
-		ok           bool
 		opsRequest   = opsRes.OpsRequest
+		opsBehaviour = opsMgr.OpsMap[opsRequest.Spec.Type]
+		err          error
 	)
-	if opsBehaviour, ok = opsMgr.OpsMap[opsRequest.Spec.Type]; !ok || opsBehaviour.OpsHandler == nil {
+	if opsBehaviour.OpsHandler == nil {
 		return &ctrl.Result{}, PatchOpsHandlerNotSupported(reqCtx.Ctx, cli, opsRes)
 	}
 	if _, expired := opsTimeout(opsRequest); opsRequest.Status.Phase == opsv1alpha1.OpsCreatingPhase && expired {
@@ -196,15 +195,14 @@ func stoppedTargetMessage(ops *opsv1alpha1.OpsRequest, name string) string {
 // loops till the operation is completed.
 func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (time.Duration, error) {
 	var (
-		opsBehaviour    OpsBehaviour
-		ok              bool
 		err             error
 		requeueAfter    time.Duration
 		opsRequestPhase opsv1alpha1.OpsPhase
 		opsRequest      = opsRes.OpsRequest
+		opsBehaviour    = opsMgr.OpsMap[opsRequest.Spec.Type]
 	)
 
-	if opsBehaviour, ok = opsMgr.OpsMap[opsRes.OpsRequest.Spec.Type]; !ok || opsBehaviour.OpsHandler == nil {
+	if opsBehaviour.OpsHandler == nil {
 		return 0, PatchOpsHandlerNotSupported(reqCtx.Ctx, cli, opsRes)
 	}
 	// ReconcileAction can dispatch new work. Keep cancellation's existing result ordering.

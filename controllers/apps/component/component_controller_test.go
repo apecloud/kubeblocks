@@ -2735,7 +2735,7 @@ var _ = Describe("Component Controller", func() {
 		})
 
 		It("keeps the default action registered across external configuration updates", func() {
-			action := testapps.NewLifecycleAction("reload-file")
+			action := testapps.NewLifecycleAction("reconfigure-file")
 			actionName := "reconfigure-cmpd-" + fileTemplate
 			Expect(testapps.GetAndChangeObj(&testCtx, client.ObjectKeyFromObject(compDefObj), func(def *kbappsv1.ComponentDefinition) {
 				def.Spec.Configs[0].ExternalManaged = ptr.To(true)
@@ -2791,8 +2791,8 @@ var _ = Describe("Component Controller", func() {
 				})).Should(Succeed())
 			}
 
-			updateConfig("first-reload", true, action, actionName, []string{"removed"})
-			By("reporting a reload failure through the owned InstanceSet")
+			updateConfig("first-reconfigure", true, action, actionName, []string{"removed"})
+			By("reporting a reconfigure failure through the owned InstanceSet")
 			Eventually(testapps.GetAndChangeObjStatus(&testCtx, compKey, func(its *workloads.InstanceSet) {
 				its.Status.ObservedGeneration = its.Generation
 				its.Status.UpdatedReplicas = 0
@@ -2800,7 +2800,7 @@ var _ = Describe("Component Controller", func() {
 					PodName: its.Name + "-0",
 					Configs: []workloads.InstanceConfigStatus{{
 						Name: fileTemplate, Reconfigure: &workloads.ReconfigureStatus{
-							ConfigHash: "first-reload", Result: workloads.ReconfigureFailed,
+							ConfigHash: "first-reconfigure", Result: workloads.ReconfigureFailed,
 						},
 					}},
 				}}
@@ -2808,11 +2808,11 @@ var _ = Describe("Component Controller", func() {
 			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, comp *kbappsv1.Component) {
 				progress := meta.FindStatusCondition(comp.Status.Conditions, kbappsv1.ComponentConditionProgressing)
 				g.Expect(progress).NotTo(BeNil())
-				g.Expect(progress.Reason).To(Equal(kbappsv1.ReasonReloadFailed))
+				g.Expect(progress.Reason).To(Equal("ReconfigureFailed"))
 				g.Expect(progress.Message).To(ContainSubstring(fileTemplate))
 			})).Should(Succeed())
 
-			updateConfig("skip-reload", false, nil, "")
+			updateConfig("skip-reconfigure", false, nil, "")
 			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, comp *kbappsv1.Component) {
 				progress := meta.FindStatusCondition(comp.Status.Conditions, kbappsv1.ComponentConditionProgressing)
 				g.Expect(progress).NotTo(BeNil())
@@ -2820,7 +2820,7 @@ var _ = Describe("Component Controller", func() {
 				g.Expect(progress.Reason).To(Equal("WorkloadNotUpdated"))
 				g.Expect(progress.Message).NotTo(ContainSubstring(fileTemplate))
 			})).Should(Succeed())
-			updateConfig("next-reload", true, action, actionName, []string{"removed"}, []string{"empty", ""}, []string{"level", "debug"})
+			updateConfig("next-reconfigure", true, action, actionName, []string{"removed"}, []string{"empty", ""}, []string{"level", "debug"})
 		})
 
 		DescribeTable("inherits instance template reconfigure runtime without ComponentVersion", func(enableInstanceAPI bool) {

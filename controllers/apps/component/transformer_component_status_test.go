@@ -448,14 +448,14 @@ var _ = Describe("component status transformer conditions", func() {
 	})
 
 	Context("reconcileProgressingCondition", func() {
-		It("reports current reload errors and clears them as the target changes or converges", func() {
+		It("reports current reconfigure errors and clears them as the target changes or converges", func() {
 			comp.UID = uuid.NewUUID()
 			comp.Spec.Configs = []appsv1.ClusterComponentConfig{{
 				Name: ptr.To("mysql-config"), ConfigHash: ptr.To("B"), Reconfigure: ptr.To(true),
 			}}
 			runningITS.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(comp, appsv1.GroupVersion.WithKind("Component"))}
 			runningITS.Spec.Configs = []workloads.ConfigTemplate{{
-				Name: "mysql-config", ConfigHash: ptr.To("B"), Reconfigure: &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}},
+				Name: "mysql-config", ConfigHash: ptr.To("B"), Reconfigure: &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reconfigure"}}},
 			}}
 			runningITS.Status.UpdatedReplicas = 1
 			runningITS.Status.InstanceStatus = []workloads.InstanceStatus{
@@ -483,17 +483,17 @@ var _ = Describe("component status transformer conditions", func() {
 			runningITS.Status.InstanceStatus[0].Configs[0].Reconfigure = &workloads.ReconfigureStatus{
 				ConfigHash: "B", Result: workloads.ReconfigureUnknown,
 			}
-			check(metav1.ConditionTrue, "ReloadResultUnknown", "mysql-config")
+			check(metav1.ConditionTrue, "ReconfigureResultUnknown", "Could not confirm the reconfigure result for configuration mysql-config.")
 			runningITS.Status.InstanceStatus[1].Configs[0].Reconfigure = &workloads.ReconfigureStatus{
 				ConfigHash: "B", Result: workloads.ReconfigureFailed,
 			}
-			check(metav1.ConditionTrue, "ReloadFailed", "mysql-config")
+			check(metav1.ConditionTrue, "ReconfigureFailed", "Reconfigure action failed for configuration mysql-config.")
 			Expect(comp.Status.Phase).To(Equal(appsv1.UpdatingComponentPhase))
 
 			transCtx.RunningWorkload = nil
 			check(metav1.ConditionTrue, "WorkloadNotUpdated", "")
 			transCtx.RunningWorkload = runningITS
-			check(metav1.ConditionTrue, "ReloadFailed", "mysql-config")
+			check(metav1.ConditionTrue, "ReconfigureFailed", "Reconfigure action failed for configuration mysql-config.")
 
 			comp.Generation++
 			comp.Spec.Configs[0].ConfigHash = ptr.To("C")

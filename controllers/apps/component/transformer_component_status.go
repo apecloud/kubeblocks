@@ -37,6 +37,7 @@ import (
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
+	appsutil "github.com/apecloud/kubeblocks/controllers/apps/util"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	"github.com/apecloud/kubeblocks/pkg/controller/graph"
@@ -87,9 +88,9 @@ func (t *componentStatusTransformer) Transform(ctx graph.TransformContext, dag *
 		return err
 	}
 	if t.runningITS == nil {
-		// A replacement workload cannot inherit the previous workload's reload error.
+		// A replacement workload cannot inherit the previous workload's reconfigure error.
 		cond := meta.FindStatusCondition(comp.Status.Conditions, appsv1.ComponentConditionProgressing)
-		if cond == nil || (cond.Reason != appsv1.ReasonReloadFailed && cond.Reason != appsv1.ReasonReloadResultUnknown) {
+		if cond == nil || (cond.Reason != appsutil.ReasonReconfigureFailed && cond.Reason != appsutil.ReasonReconfigureResultUnknown) {
 			return nil
 		}
 		if err = t.reconcileProgressingCondition(transCtx); err != nil {
@@ -515,7 +516,7 @@ func (t *componentStatusTransformer) checkNSetCondition(
 
 // Workloads publishes errors only for the current effective configuration.
 // Wait for both generations before attributing them to this Component.
-func (t *componentStatusTransformer) reloadDiagnostic() (string, string) {
+func (t *componentStatusTransformer) reconfigureDiagnostic() (string, string) {
 	its := t.runningITS
 	if !t.isWorkloadObserved() || !its.DeletionTimestamp.IsZero() || !metav1.IsControlledBy(its, t.comp) ||
 		ptr.Deref(its.Spec.Stop, false) || isCompStopped(t.synthesizeComp) {
@@ -529,14 +530,14 @@ func (t *componentStatusTransformer) reloadDiagnostic() (string, string) {
 			}
 			switch cfg.Reconfigure.Result {
 			case workloads.ReconfigureFailed:
-				return appsv1.ReasonReloadFailed, fmt.Sprintf("Failed to reload configuration %s.", cfg.Name)
+				return appsutil.ReasonReconfigureFailed, fmt.Sprintf("Reconfigure action failed for configuration %s.", cfg.Name)
 			case workloads.ReconfigureUnknown:
 				unknown = cfg.Name
 			}
 		}
 	}
 	if unknown != "" {
-		return appsv1.ReasonReloadResultUnknown, fmt.Sprintf("Could not confirm reload of configuration %s.", unknown)
+		return appsutil.ReasonReconfigureResultUnknown, fmt.Sprintf("Could not confirm the reconfigure result for configuration %s.", unknown)
 	}
 	return "", ""
 }
@@ -547,7 +548,7 @@ func (t *componentStatusTransformer) reconcileProgressingCondition(transCtx *com
 		appsv1.ComponentConditionProgressing,
 		func() (status metav1.ConditionStatus, reason string, message string, err error) {
 			if !t.isWorkloadUpdated() {
-				if reason, message := t.reloadDiagnostic(); reason != "" {
+				if reason, message := t.reconfigureDiagnostic(); reason != "" {
 					return metav1.ConditionTrue, reason, message, nil
 				}
 				return metav1.ConditionTrue, "WorkloadNotUpdated", "observed workload's generation not matching component's", nil

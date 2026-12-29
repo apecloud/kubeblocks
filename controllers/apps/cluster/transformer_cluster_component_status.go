@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
+	appsutil "github.com/apecloud/kubeblocks/controllers/apps/util"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/graph"
 )
@@ -176,7 +177,7 @@ func componentDiagnostic(comp *appsv1.Component, current bool) string {
 	}
 	progress := meta.FindStatusCondition(comp.Status.Conditions, appsv1.ComponentConditionProgressing)
 	if current && progress != nil && progress.Status == metav1.ConditionTrue && progress.ObservedGeneration == comp.Generation &&
-		(progress.Reason == appsv1.ReasonReloadFailed || progress.Reason == appsv1.ReasonReloadResultUnknown) {
+		(progress.Reason == appsutil.ReasonReconfigureFailed || progress.Reason == appsutil.ReasonReconfigureResultUnknown) {
 		messages = append(messages, progress.Message)
 	}
 	return strings.Join(messages, "\n")

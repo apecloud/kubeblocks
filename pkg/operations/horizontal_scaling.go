@@ -494,16 +494,7 @@ func (hs horizontalScalingOpsHandler) checkIntersectionWithEarlierOps(opsRes *Op
 		if _, _, _, err := hs.getExpectedCompValues(opsRes, lastCompSnapshot, hScaling); err != nil {
 			return nil, nil, err
 		}
-		created, deleted, err := hs.getReplicaScalingChanges(opsRes, lastCompSnapshot, hScaling, hScaling.ComponentName)
-		if err != nil {
-			return nil, nil, err
-		}
-		// Both comparisons use the current request's phase, as in the original
-		// intersection check, even when calculating changes for an earlier Ops.
-		if opsRes.OpsRequest.Status.Phase == opsv1alpha1.OpsCancellingPhase {
-			created, deleted = deleted, created
-		}
-		return created, deleted, nil
+		return hs.getReplicaScalingChanges(opsRes, lastCompSnapshot, hScaling, hScaling.ComponentName)
 	}
 	createdPodSetForEarlier, _, err := getCreatedOrDeletedPodSet(earlierOps, earlierOpsHScaling)
 	if err != nil {

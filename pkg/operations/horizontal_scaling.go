@@ -190,7 +190,7 @@ func (hs horizontalScalingOpsHandler) replicaTargetsMatch(opsRes *OpsResource) (
 			matchesReplicaTarget(current, *last.Replicas, last.InstanceTemplates, last.OfflineInstances) {
 			continue
 		}
-		replicas, templates, offline, err := hs.getExpectedCompValues(opsRes, last, target)
+		replicas, templates, offline, err := hs.replicaTargetValues(opsRes, last, target)
 		if err != nil {
 			return false, err
 		}
@@ -575,8 +575,19 @@ func (hs horizontalScalingOpsHandler) checkIntersectionWithEarlierOps(opsRes *Op
 	return nil
 }
 
-// getExpectedCompValues gets the expected replicas, instances, offlineInstances.
-func (hs horizontalScalingOpsHandler) getExpectedCompValues(
+// Check instance assignments before submitting a plan or checking for conflicts.
+func (hs horizontalScalingOpsHandler) getExpectedCompValues(opsRes *OpsResource,
+	last opsv1alpha1.LastComponentConfiguration, target opsv1alpha1.HorizontalScaling) (int32, []appsv1.InstanceTemplate, []string, error) {
+	if !isBackupScaling(target) && hasExplicitScalingInstances(target) && last.Instances == nil &&
+		(*last.Replicas > 0 || len(last.OfflineInstances) > 0) &&
+		opsRes.OpsRequest.Annotations[constant.IgnoreHscaleValidateAnnoKey] != "true" {
+		return 0, nil, nil, fmt.Errorf("missing pre-operation instance assignments for component %q", target.ComponentName)
+	}
+	return hs.replicaTargetValues(opsRes, last, target)
+}
+
+// Reconstruct the accepted target without reapplying mutable validation annotations.
+func (hs horizontalScalingOpsHandler) replicaTargetValues(
 	opsRes *OpsResource,
 	lastCompConfiguration opsv1alpha1.LastComponentConfiguration,
 	horizontalScaling opsv1alpha1.HorizontalScaling) (int32, []appsv1.InstanceTemplate, []string, error) {
@@ -588,11 +599,6 @@ func (hs horizontalScalingOpsHandler) getExpectedCompValues(
 	compOfflineInstances := lastCompConfiguration.OfflineInstances
 	filteredHorizontal := horizontalScaling.DeepCopy()
 	instances := lastCompConfiguration.Instances
-	if hasExplicitScalingInstances(horizontalScaling) && instances == nil &&
-		(compReplicas > 0 || len(compOfflineInstances) > 0) &&
-		opsRes.OpsRequest.Annotations[constant.IgnoreHscaleValidateAnnoKey] != "true" {
-		return 0, nil, nil, fmt.Errorf("missing pre-operation instance assignments for component %q", horizontalScaling.ComponentName)
-	}
 	online := make(map[string]string, len(instances))
 	for _, instance := range instances {
 		if !slices.Contains(compOfflineInstances, instance.Name) {

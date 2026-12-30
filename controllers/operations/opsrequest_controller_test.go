@@ -2189,6 +2189,62 @@ func TestOpsPreemptionStoppedCluster(t *testing.T) {
 	g.Expect(cluster.Spec.ComponentSpecs[0].Stop).To(BeNil())
 }
 
+func TestHorizontalScalingPreemptionSkipsUnrelatedTargets(t *testing.T) {
+	shards := func(name string, count int32) opsv1alpha1.HorizontalScaling {
+		return opsv1alpha1.HorizontalScaling{ComponentOps: opsv1alpha1.ComponentOps{ComponentName: name}, Shards: ptr.To(count)}
+	}
+	db := opsv1alpha1.ComponentOps{ComponentName: "db"}
+	delta := opsv1alpha1.ReplicaChanger{ReplicaChanges: ptr.To(int32(1))}
+	out := opsv1alpha1.HorizontalScaling{ComponentOps: db, ScaleOut: &opsv1alpha1.ScaleOut{ReplicaChanger: delta}}
+	in := opsv1alpha1.HorizontalScaling{ComponentOps: db, ScaleIn: &opsv1alpha1.ScaleIn{ReplicaChanger: delta}}
+	left, right, replace := shards("left", 2), shards("right", 2), shards("right", 3)
+	for _, tc := range []struct {
+		name                  string
+		first, second, next   opsv1alpha1.HorizontalScaling
+		wantEarlier, wantNext opsv1alpha1.OpsPhase
+	}{
+		{"component first", out, right, replace, opsv1alpha1.OpsAbortedPhase, opsv1alpha1.OpsRunningPhase},
+		{"sharding first", right, out, replace, opsv1alpha1.OpsAbortedPhase, opsv1alpha1.OpsRunningPhase},
+		{"two shardings", left, right, replace, opsv1alpha1.OpsAbortedPhase, opsv1alpha1.OpsRunningPhase},
+		{"disjoint", out, left, replace, opsv1alpha1.OpsRunningPhase, opsv1alpha1.OpsRunningPhase},
+		{"replica conflict", left, out, in, opsv1alpha1.OpsRunningPhase, opsv1alpha1.OpsFailedPhase},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			cluster, a := pendingTargetOps(opsv1alpha1.HorizontalScalingType)
+			cluster.Spec.Shardings = []appsv1.ClusterSharding{
+				{Name: "left", Shards: 1, Template: cluster.Spec.ComponentSpecs[0]},
+				{Name: "right", Shards: 1, Template: cluster.Spec.ComponentSpecs[0]},
+			}
+			def := testapps.NewComponentDefinitionFactory("database").SetDefaultSpec().GetObject()
+			def.Namespace = cluster.Namespace
+			a.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{tc.first, tc.second}
+			b := pendingQueueOps("replace", opsv1alpha1.HorizontalScalingType, "")
+			b.Spec.Force = true
+			b.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{tc.next}
+			r := ownerTestReconciler(t, cluster, a, b, def)
+			step := preemptionStep(t, r)
+			step(a, opsv1alpha1.OpsCreatingPhase)
+			step(a, opsv1alpha1.OpsRunningPhase)
+			step(b, opsv1alpha1.OpsCreatingPhase)
+			if tc.wantEarlier == opsv1alpha1.OpsAbortedPhase {
+				// The replacement must wait for the earlier request to release its slot.
+				step(b, opsv1alpha1.OpsCreatingPhase)
+				step(a, opsv1alpha1.OpsAbortedPhase)
+			}
+			step(a, tc.wantEarlier)
+			step(b, tc.wantNext)
+			g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			if tc.wantNext == opsv1alpha1.OpsFailedPhase {
+				g.Expect(b.Status.Conditions[len(b.Status.Conditions)-1].Message).To(ContainSubstring("cannot be taken offline"))
+				g.Expect(cluster.Spec.ComponentSpecs[0].Replicas).To(Equal(int32(2)))
+			} else {
+				g.Expect(cluster.Spec.Shardings[1].Shards).To(Equal(int32(3)))
+			}
+		})
+	}
+}
+
 func TestOpsPreemptionMixedScaling(t *testing.T) {
 	for _, split := range []bool{false, true} {
 		t.Run(fmt.Sprintf("separate-requests-%t", split), func(t *testing.T) {

@@ -759,13 +759,17 @@ var _ = Describe("HorizontalScaling OpsRequest", func() {
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsFailedPhase))
 			conditions = opsRes.OpsRequest.Status.Conditions
 			Expect(conditions[len(conditions)-1].Message).Should(ContainSubstring(`cannot be taken offline as it has been created by another running opsRequest`))
-			By("complete both accepted scale-outs against the current five-replica target")
-			for _, accepted := range []*opsv1alpha1.OpsRequest{first, second} {
-				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(accepted), accepted)).Should(Succeed())
-				opsRes.OpsRequest = accepted
-				checkOpsRequestPhaseIsSucceed(reqCtx, opsRes)
-				Expect(opsRes.OpsRequest.Status.Progress).Should(Equal("5/5"))
-			}
+			By("complete only the scale-out that requested five replicas")
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(second), second)).Should(Succeed())
+			opsRes.OpsRequest = second
+			checkOpsRequestPhaseIsSucceed(reqCtx, opsRes)
+			Expect(second.Status.Progress).Should(Equal("5/5"))
+
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(first), first)).Should(Succeed())
+			opsRes.OpsRequest = first
+			_, err := GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(first.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
 
 		})
 
@@ -1457,6 +1461,78 @@ func TestHorizontalScalingOrdinaryPathDoesNotRestore(t *testing.T) {
 	details := f.res.OpsRequest.Status.Components["db"].ProgressDetails
 	if f.res.OpsRequest.Status.Progress != "0/1" || len(details) != 1 || details[0].ObjectKey != "Pod/demo-db-0" || details[0].Status != opsv1alpha1.ProcessingProgressStatus {
 		t.Fatalf("unexpected create progress: %+v", f.res.OpsRequest.Status)
+	}
+}
+
+func TestHorizontalScalingReplacedBackupTarget(t *testing.T) {
+	for _, stage := range []string{"restoring", "submitted", "cancelling", "other-target"} {
+		t.Run(stage, func(t *testing.T) {
+			g := NewWithT(t)
+			f := newHorizontalScalingFixture(t, scaleOutRequest("restored", true), scaleOutRequest("ordinary", false))
+			f.addBackup(t)
+			hs := horizontalScalingOpsHandler{}
+			g.Expect(hs.Action(f.req, f.cli, f.res)).To(Succeed())
+			f.reconcile(t, opsv1alpha1.OpsRunningPhase)
+			restores := &dpv1alpha1.RestoreList{}
+			g.Expect(f.cli.List(f.req.Ctx, restores)).To(Succeed())
+			g.Expect(restores.Items).To(HaveLen(1))
+			restores.Items[0].Status.Phase = dpv1alpha1.RestorePhaseCompleted
+			g.Expect(f.cli.Status().Update(f.req.Ctx, &restores.Items[0])).To(Succeed())
+
+			name, replacement := "restored", int32(3)
+			switch stage {
+			case "submitted":
+				f.reconcile(t, opsv1alpha1.OpsRunningPhase)
+				f.replicas(t, name, 2)
+				replacement = 1
+			case "cancelling":
+				g.Expect(hs.Cancel(f.req, f.cli, f.res)).To(Succeed())
+				f.res.OpsRequest.Status.Phase = opsv1alpha1.OpsCancellingPhase
+				g.Expect(f.cli.Status().Update(f.req.Ctx, f.res.OpsRequest)).To(Succeed())
+			case "other-target":
+				name = "ordinary"
+			}
+			f.res.Cluster.Spec.GetComponentByName(name).Replicas = replacement
+			g.Expect(f.cli.Update(f.req.Ctx, f.res.Cluster)).To(Succeed())
+			publishHorizontalScalingResult(t, f)
+			writes := f.clusterWrites
+			f.reconcile(t, opsv1alpha1.OpsAbortedPhase)
+			g.Expect(f.clusterWrites).To(Equal(writes))
+			f.replicas(t, name, replacement)
+		})
+	}
+}
+
+func TestHorizontalScalingReplicaAllocation(t *testing.T) {
+	for _, change := range []string{"template", "offline", "reordered"} {
+		t.Run(change, func(t *testing.T) {
+			g := NewWithT(t)
+			f := newHorizontalScalingFixture(t, scaleOutRequest("db", false))
+			spec := &f.res.Cluster.Spec.ComponentSpecs[0]
+			spec.Replicas = 3
+			spec.Instances = []appsv1.InstanceTemplate{{Name: "a"}, {Name: "b"}}
+			spec.OfflineInstances = []string{"demo-db-3", "demo-db-4"}
+			hs := horizontalScalingOpsHandler{}
+			g.Expect(hs.SaveLastConfiguration(f.req, f.cli, f.res)).To(Succeed())
+			g.Expect(hs.Action(f.req, f.cli, f.res)).To(Succeed())
+			// Reconcile observes the persisted Cluster independently of the saved snapshot.
+			f.res.Cluster = f.res.Cluster.DeepCopy()
+			spec = &f.res.Cluster.Spec.ComponentSpecs[0]
+			want := opsv1alpha1.OpsAbortedPhase
+			switch change {
+			case "template":
+				spec.Instances[0].Replicas = ptr.To(int32(2))
+			case "offline":
+				spec.OfflineInstances[0] = "demo-db-5"
+			case "reordered":
+				slices.Reverse(spec.Instances)
+				slices.Reverse(spec.OfflineInstances)
+				spec.Instances[0].Replicas = ptr.To(int32(1))
+				want = opsv1alpha1.OpsSucceedPhase
+			}
+			publishHorizontalScalingResult(t, f)
+			f.reconcile(t, want)
+		})
 	}
 }
 
@@ -2397,6 +2473,9 @@ func TestHorizontalScalingWaitsForEveryShardObservation(t *testing.T) {
 	cluster := f.res.Cluster
 	cluster.Spec.Shardings = []appsv1.ClusterSharding{{Name: "sharded", Shards: 2, Template: cluster.Spec.ComponentSpecs[0]}}
 	cluster.Spec.ComponentSpecs = nil
+	if err := (horizontalScalingOpsHandler{}).Action(f.req, f.cli, f.res); err != nil {
+		t.Fatal(err)
+	}
 	cluster.Status.Shardings = map[string]appsv1.ClusterShardingStatus{
 		"sharded": {ObservedGeneration: cluster.Generation, UpToDate: true, Phase: appsv1.RunningComponentPhase},
 	}
@@ -2404,12 +2483,14 @@ func TestHorizontalScalingWaitsForEveryShardObservation(t *testing.T) {
 		comp := &appsv1.Component{ObjectMeta: metav1.ObjectMeta{Name: "demo-" + name, Namespace: "default",
 			Labels: constant.GetCompLabels("demo", name, map[string]string{constant.KBAppShardingNameLabelKey: "sharded"})}}
 		its := &workloads.InstanceSet{ObjectMeta: metav1.ObjectMeta{Name: comp.Name, Namespace: comp.Namespace},
-			Spec: workloads.InstanceSetSpec{Replicas: ptr.To[int32](1)},
-			Status: workloads.InstanceSetStatus{InstanceStatus: []workloads.InstanceStatus{{
-				PodName: comp.Name + "-chosen", TemplateName: ptr.To(""),
+			Spec: workloads.InstanceSetSpec{Replicas: ptr.To[int32](2)}}
+		for i := range 2 {
+			its.Status.InstanceStatus = append(its.Status.InstanceStatus, workloads.InstanceStatus{
+				PodName: fmt.Sprintf("%s-chosen-%d", comp.Name, i), TemplateName: ptr.To(""),
 				DesiredState: workloads.InstanceDesiredStateActive, CurrentState: workloads.InstanceCurrentStatePresent,
 				UpToDate: true, Ready: true, Available: true,
-			}}}}
+			})
+		}
 		for _, obj := range []client.Object{comp, its} {
 			if err := f.cli.Create(f.req.Ctx, obj); err != nil {
 				t.Fatal(err)
@@ -2421,7 +2502,7 @@ func TestHorizontalScalingWaitsForEveryShardObservation(t *testing.T) {
 		}
 		f.reconcile(t, want)
 	}
-	if f.res.OpsRequest.Status.Progress != "2/2" {
+	if f.res.OpsRequest.Status.Progress != "4/4" {
 		t.Fatalf("progress=%s", f.res.OpsRequest.Status.Progress)
 	}
 }

@@ -2685,6 +2685,118 @@ func TestOpsRequestSwitchoverResolvesStoppedShard(t *testing.T) {
 	g.Expect(condition.Message).To(ContainSubstring(`"shards"`))
 }
 
+func startShardSwitchover(t *testing.T) (*OpsRequestReconciler, *opsv1alpha1.OpsRequest, *kbacli.MockClient) {
+	t.Helper()
+	cluster, ops := pendingTargetOps(opsv1alpha1.SwitchoverType)
+	cluster.Spec.ComponentSpecs = nil
+	cluster.Spec.Shardings = []appsv1.ClusterSharding{{Name: "shards", Shards: 2, Template: appsv1.ClusterComponentSpec{
+		ComponentDef: "database", Replicas: 2,
+	}}}
+	def := testapps.NewComponentDefinitionFactory("database").SetDefaultSpec().
+		SetLifecycleAction("Switchover", testapps.NewLifecycleAction("switchover")).GetObject()
+	objects := []client.Object{cluster, ops, def}
+	for _, name := range []string{"shards-axp", "shards-bqp"} {
+		comp := testapps.NewComponentFactory(cluster.Namespace, "demo-"+name, def.Name).
+			AddAppInstanceLabel(cluster.Name).AddAppComponentLabel(name).AddAppManagedByLabel().
+			AddLabels(constant.KBAppShardingNameLabelKey, "shards").
+			AddAnnotations(constant.KBAppClusterUIDKey, string(cluster.UID)).SetReplicas(2).GetObject()
+		source := testapps.NewPodFactory(cluster.Namespace, comp.Name+"-0").AddLabelsInMap(comp.Labels).AddRoleLabel(testapps.Leader).GetObject()
+		candidate := testapps.NewPodFactory(cluster.Namespace, comp.Name+"-1").AddLabelsInMap(comp.Labels).AddRoleLabel(testapps.Follower).GetObject()
+		objects = append(objects, comp, source, candidate)
+		ops.Spec.SwitchoverList = append(ops.Spec.SwitchoverList, opsv1alpha1.Switchover{
+			ComponentObjectName: comp.Name, InstanceName: source.Name, CandidateName: candidate.Name,
+		})
+	}
+	agent := kbacli.NewMockClient(gomock.NewController(t))
+	kbacli.SetMockClient(agent, nil)
+	t.Cleanup(kbacli.UnsetMockClient)
+	r := ownerTestReconciler(t, objects...)
+	reconcileOwnerTest(t, r, ops)
+	reconcileOwnerTest(t, r, ops)
+	g := NewWithT(t)
+	g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+	g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+	return r, ops, agent
+}
+
+func TestOpsRequestSwitchoverTracksEachShard(t *testing.T) {
+	for _, scenario := range []string{"success", "retry", "second fails"} {
+		t.Run(scenario, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			r, ops, agent := startShardSwitchover(t)
+			first, second := ops.Spec.SwitchoverList[0], ops.Spec.SwitchoverList[1]
+			var calls []string
+			agent.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req kbagentproto.ActionRequest) (kbagentproto.ActionResponse, error) {
+				source := req.Parameters["KB_SWITCHOVER_CURRENT_NAME"]
+				calls = append(calls, source)
+				if scenario == "second fails" && source == second.InstanceName {
+					return kbagentproto.ActionResponse{}, errors.New("switch failed")
+				}
+				return kbagentproto.ActionResponse{}, nil
+			}).Times(2)
+			check := func(phase opsv1alpha1.OpsPhase, progress string) {
+				t.Helper()
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+				g.Expect(ops.Status.Phase).To(Equal(phase))
+				g.Expect(ops.Status.Progress).To(Equal(progress))
+			}
+			switchRoles := func(target opsv1alpha1.Switchover) {
+				t.Helper()
+				for name, role := range map[string]string{target.InstanceName: testapps.Follower, target.CandidateName: testapps.Leader} {
+					pod := &corev1.Pod{}
+					g.Expect(r.Get(ctx, client.ObjectKey{Namespace: ops.Namespace, Name: name}, pod)).To(Succeed())
+					pod.Labels[constant.RoleLabelKey] = role
+					g.Expect(r.Update(ctx, pod)).To(Succeed())
+				}
+			}
+			if scenario == "retry" {
+				base := r.Client.(client.WithWatch)
+				lookupErr := errors.New("component unavailable")
+				r.Client = interceptor.NewClient(base, interceptor.Funcs{
+					Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*appsv1.Component); ok && key.Name == second.ComponentObjectName {
+							return lookupErr
+						}
+						return cli.Get(ctx, key, obj, opts...)
+					},
+				})
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)})
+				g.Expect(err).To(MatchError(lookupErr))
+				g.Expect(calls).To(Equal([]string{first.InstanceName}))
+				r.Client = base
+			} else {
+				reconcileOwnerTest(t, r, ops)
+				g.Expect(calls).To(Equal([]string{first.InstanceName, second.InstanceName}))
+			}
+			switchRoles(first)
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(calls).To(Equal([]string{first.InstanceName, second.InstanceName}))
+			if scenario == "second fails" {
+				check(opsv1alpha1.OpsFailedPhase, "2/2")
+				return
+			}
+			check(opsv1alpha1.OpsRunningPhase, "1/2")
+			details := ops.Status.Components["shards"].ProgressDetails
+			g.Expect(details).To(HaveLen(2))
+			g.Expect(details[0].ObjectKey).To(Equal("Switchover/shards-axp"))
+			g.Expect(details[0].Status).To(Equal(opsv1alpha1.SucceedProgressStatus))
+			g.Expect(details[1].ObjectKey).To(Equal("Switchover/shards-bqp"))
+			g.Expect(details[1].Status).To(Equal(opsv1alpha1.ProcessingProgressStatus))
+			cluster := &appsv1.Cluster{}
+			key := client.ObjectKey{Namespace: ops.Namespace, Name: ops.Spec.ClusterName}
+			g.Expect(r.Get(ctx, key, cluster)).To(Succeed())
+			g.Expect(cluster.Annotations).To(HaveKey(constant.OpsRequestAnnotationKey))
+			switchRoles(second)
+			reconcileOwnerTest(t, r, ops)
+			check(opsv1alpha1.OpsSucceedPhase, "2/2")
+			reconcileOwnerTest(t, r, ops)
+			g.Expect(r.Get(ctx, key, cluster)).To(Succeed())
+			g.Expect(cluster.Annotations).NotTo(HaveKey(constant.OpsRequestAnnotationKey))
+		})
+	}
+}
+
 func TestOpsRequestSwitchoverKeepsPrecheckOrder(t *testing.T) {
 	g := NewWithT(t)
 	cluster, ops := pendingTargetOps(opsv1alpha1.SwitchoverType)

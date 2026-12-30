@@ -129,9 +129,7 @@ func checkSwitchoverTargets(reqCtx intctrlutil.RequestCtx, cli client.Client, op
 // Check targets in request order before the manager disables HA.
 func switchoverPreCheck(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource, names []string) error {
 	opsRequest := opsRes.OpsRequest
-	if len(names) > 0 && opsRequest.Status.Components == nil {
-		opsRequest.Status.Components = make(map[string]opsv1alpha1.OpsRequestComponentStatus)
-	}
+	components := make(map[string]opsv1alpha1.OpsRequestComponentStatus)
 
 	for i, compName := range names {
 		switchover := opsRequest.Spec.SwitchoverList[i]
@@ -172,18 +170,23 @@ func switchoverPreCheck(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes
 			}
 		}
 
-		opsRequest.Status.Components[compName] = opsv1alpha1.OpsRequestComponentStatus{
-			Phase: appsv1.UpdatingComponentPhase,
-			ProgressDetails: []opsv1alpha1.ProgressStatusDetail{
-				{
-					Group:     roleName,
-					ObjectKey: getProgressObjectKey(KBSwitchoverKey, compName),
-					Status:    opsv1alpha1.PendingProgressStatus,
-					Message:   fmt.Sprintf("start to switchover for component %s", compName),
-				},
-			},
+		// The runtime belongs to the sharding, but each shard transfers its own role.
+		status := components[compName]
+		status.Phase = appsv1.UpdatingComponentPhase
+		detail := opsv1alpha1.ProgressStatusDetail{
+			Group:     roleName,
+			ObjectKey: getProgressObjectKey(KBSwitchoverKey, synthesizedComp.Name),
+			Status:    opsv1alpha1.PendingProgressStatus,
+			Message:   fmt.Sprintf("start to switchover for component %s", synthesizedComp.Name),
 		}
+		if existing := findStatusProgressDetail(status.ProgressDetails, detail.ObjectKey); existing != nil {
+			*existing = detail
+		} else {
+			status.ProgressDetails = append(status.ProgressDetails, detail)
+		}
+		components[compName] = status
 	}
+	opsRequest.Status.Components = components
 	return nil
 }
 
@@ -202,6 +205,10 @@ func handleSwitchovers(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes 
 
 	for _, switchover := range opsRequest.Spec.SwitchoverList {
 		if err := handleSwitchover(reqCtx, cli, opsRes, &switchover, opsRequest, &completedCount, &failedCount); err != nil {
+			// Save earlier dispatches even if recording a terminal failure needs a retry.
+			if patchErr := PatchOpsProgress(reqCtx.Ctx, cli, opsRequest, oldOpsRequestStatus); patchErr != nil {
+				return expectCount, completedCount, failedCount, patchErr
+			}
 			return expectCount, completedCount, failedCount, err
 		}
 	}
@@ -238,10 +245,10 @@ func handleSwitchover(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *
 	if err != nil {
 		return err
 	}
-	objectKey := getProgressObjectKey(KBSwitchoverKey, compName)
+	objectKey := getProgressObjectKey(KBSwitchoverKey, synthesizedComp.Name)
 	progressDetail := findStatusProgressDetail(opsRequest.Status.Components[compName].ProgressDetails, objectKey)
 	if progressDetail == nil {
-		return fmt.Errorf("progress detail not found for component %s", compName)
+		return fmt.Errorf("progress detail not found for component %s", synthesizedComp.Name)
 	}
 	runtime, err := opsRes.GetRuntime(compName)
 	if err != nil {

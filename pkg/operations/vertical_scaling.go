@@ -96,7 +96,6 @@ func (vs verticalScalingHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, 
 	}
 
 	opsRequest := opsRes.OpsRequest
-	oldOpsRequest := opsRequest.DeepCopy()
 	if opsRequest.Status.Components == nil {
 		opsRequest.Status.Components = map[string]opsv1alpha1.OpsRequestComponentStatus{}
 	}
@@ -114,10 +113,8 @@ func (vs verticalScalingHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, 
 		(!progress.observationsComplete || progress.failed > 0 || progress.succeeded != progress.expected) {
 		phase = opsv1alpha1.OpsRunningPhase
 	}
-	if err := patchCurrentProgress(reqCtx, cli, opsRes, oldOpsRequest, progress.details,
-		progress.succeeded+progress.failed, progress.expected); err != nil {
-		return opsv1alpha1.OpsRunningPhase, 0, err
-	}
+	setCurrentProgress(opsRes, progress.details,
+		progress.succeeded+progress.failed, progress.expected)
 	if phase == opsv1alpha1.OpsRunningPhase {
 		return phase, time.Second, nil
 	}

@@ -75,7 +75,6 @@ func (c CustomOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Clien
 // the Reconcile function for stop opsRequest.
 func (c CustomOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error) {
 	var (
-		oldOpsRequestStatus  = opsRes.OpsRequest.Status.DeepCopy()
 		opsRequestPhase      = opsRes.OpsRequest.Status.Phase
 		customSpec           = opsRes.OpsRequest.Spec.CustomOps
 		workflowContext      = NewWorkflowContext(reqCtx, cli, opsRes)
@@ -110,9 +109,6 @@ func (c CustomOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli cli
 		completedActionCount += workflowStatus.CompletedCount
 	}
 	opsRes.OpsRequest.Status.Progress = fmt.Sprintf("%d/%d", completedActionCount, compCount*len(opsRes.OpsDef.Spec.Actions))
-	if err := PatchOpsProgress(reqCtx.Ctx, cli, opsRes.OpsRequest, oldOpsRequestStatus); err != nil {
-		return opsRequestPhase, 0, err
-	}
 	// check if the ops has been finished.
 	if compCompleteCount != compCount {
 		return opsRequestPhase, 0, nil
@@ -210,7 +206,11 @@ func (c CustomOpsHandler) initCompActionStatusAndPreCheck(reqCtx intctrlutil.Req
 	}
 	compStatus := opsRes.OpsRequest.Status.Components[compCustomItem.ComponentName]
 	compStatus.Phase = opsRes.Cluster.Status.Components[compCustomItem.ComponentName].Phase
-	if len(compStatus.ProgressDetails) == 0 {
+	// Actions run in order. Until the first dispatch succeeds, retry the
+	// preconditions and initialize the actions from the current definition.
+	if len(compStatus.ProgressDetails) == 0 || compStatus.ProgressDetails[0].Status == opsv1alpha1.PendingProgressStatus {
+		compStatus.ProgressDetails = nil
+		compStatus.PreCheckResult = nil
 		// 1. do preChecks
 		for _, v := range opsRes.OpsDef.Spec.PreConditions {
 			if v.Rule != nil {

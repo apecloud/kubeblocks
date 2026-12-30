@@ -121,7 +121,6 @@ func (hs horizontalScalingOpsHandler) ReconcileAction(reqCtx intctrlutil.Request
 	}
 
 	opsRequest := opsRes.OpsRequest
-	oldOpsRequest := opsRequest.DeepCopy()
 	if opsRequest.Status.Components == nil {
 		opsRequest.Status.Components = map[string]opsv1alpha1.OpsRequestComponentStatus{}
 	}
@@ -134,9 +133,7 @@ func (hs horizontalScalingOpsHandler) ReconcileAction(reqCtx intctrlutil.Request
 		phase, progress, err := hs.reconcileScalingTarget(reqCtx, cli, opsRes, target)
 		if err != nil {
 			if !intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal) {
-				if patchErr := patchCurrentProgress(reqCtx, cli, opsRes, oldOpsRequest, current, completed, expected); patchErr != nil {
-					return opsv1alpha1.OpsRunningPhase, 0, patchErr
-				}
+				setCurrentProgress(opsRes, current, completed, expected)
 				return opsv1alpha1.OpsRunningPhase, 0, err
 			}
 			phase = opsv1alpha1.OpsFailedPhase
@@ -154,9 +151,7 @@ func (hs horizontalScalingOpsHandler) ReconcileAction(reqCtx intctrlutil.Request
 		complete = complete && phase != opsv1alpha1.OpsRunningPhase
 		failed = failed || phase == opsv1alpha1.OpsFailedPhase
 	}
-	if err := patchCurrentProgress(reqCtx, cli, opsRes, oldOpsRequest, current, completed, expected); err != nil {
-		return opsv1alpha1.OpsRunningPhase, 0, err
-	}
+	setCurrentProgress(opsRes, current, completed, expected)
 	if !complete {
 		return opsv1alpha1.OpsRunningPhase, time.Second, nil
 	}

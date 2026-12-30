@@ -1636,12 +1636,26 @@ func TestOpsRequestBackupCommitsAfterMetadataChange(t *testing.T) {
 	reconcileOwnerTest(t, r, ops)
 	key := client.ObjectKeyFromObject(ops)
 	base := r.Client.(client.WithWatch)
+	var stale []*opsv1alpha1.OpsRequest
 	r.Client = interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, cli client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if op, ok := obj.(*opsv1alpha1.OpsRequest); ok && len(stale) > 0 {
+				stale[0].DeepCopyInto(op)
+				stale = stale[1:]
+				return nil
+			}
+			return cli.Get(ctx, k, obj, opts...)
+		},
 		Create: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			if err := cli.Create(ctx, obj, opts...); err != nil {
 				return err
 			}
 			g.Expect(cli.Get(ctx, key, ops)).To(Succeed())
+			// The informer observes two consecutive label changes with a delay.
+			stale = append(stale, ops.DeepCopy())
+			ops.Labels["owner"] = "old"
+			g.Expect(cli.Update(ctx, ops)).To(Succeed())
+			stale = append(stale, ops.DeepCopy())
 			ops.Labels["owner"] = "db"
 			return cli.Update(ctx, ops)
 		},
@@ -1651,6 +1665,95 @@ func TestOpsRequestBackupCommitsAfterMetadataChange(t *testing.T) {
 	g.Expect(ops.Labels).To(HaveKeyWithValue("owner", "db"))
 	g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
 	g.Expect(base.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: "one-backup"}, &dpv1alpha1.Backup{})).To(Succeed())
+}
+
+func TestCustomProgressOnRetry(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	cluster, op := pendingTargetOps(opsv1alpha1.CustomType)
+	op.UID = "abcdeabc-1234-1234-1234-123456789abc"
+	op.Spec.CustomOps = &opsv1alpha1.CustomOps{OpsDefinitionName: "run-pod", CustomOpsComponents: []opsv1alpha1.CustomOpsComponent{
+		{ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "db"}},
+	}}
+	def := &opsv1alpha1.OpsDefinition{ObjectMeta: metav1.ObjectMeta{Name: op.Spec.CustomOps.OpsDefinitionName},
+		Spec: opsv1alpha1.OpsDefinitionSpec{Actions: []opsv1alpha1.OpsAction{{
+			Name: "run", FailurePolicy: opsv1alpha1.FailurePolicyFail,
+			Workload: &opsv1alpha1.OpsWorkloadAction{Type: opsv1alpha1.PodWorkload, BackoffLimit: 1,
+				PodSpec: corev1.PodSpec{Containers: []corev1.Container{{Name: "test", Image: "test/image"}}}},
+		}}},
+	}
+	op.Spec.PreConditionDeadlineSeconds = ptr.To(int32(60))
+	comp := testapps.NewComponentFactory(cluster.Namespace, "demo-db", "database").GetObject()
+	comp.Status.Phase = appsv1.RunningComponentPhase
+	def.Spec.PreConditions = []opsv1alpha1.PreCondition{{Rule: &opsv1alpha1.Rule{
+		Expression: `{{ eq .component.status.phase "Running" }}`, Message: "wait for running",
+	}}}
+	r := ownerTestReconciler(t, cluster, op, def, comp)
+	reconcileOwnerTest(t, r, op) // set the precondition deadline
+	step := preemptionStep(t, r)
+	step(op, opsv1alpha1.OpsCreatingPhase)
+	step(op, opsv1alpha1.OpsRunningPhase)
+	key := client.ObjectKeyFromObject(op)
+	base := r.Client.(client.WithWatch)
+	unavailable := errors.New("cannot create Pod")
+	r.Client = interceptor.NewClient(base, interceptor.Funcs{
+		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+			return unavailable
+		},
+	})
+	failCreate := func() {
+		t.Helper()
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		g.Expect(err).To(MatchError(unavailable))
+		g.Expect(base.Get(ctx, key, op)).To(Succeed())
+	}
+	// Initialization is confirmed even when the first dispatch fails.
+	failCreate()
+	details := op.Status.Components["db"].ProgressDetails
+	g.Expect(details).To(HaveLen(1))
+	g.Expect(details[0].Status).To(Equal(opsv1alpha1.PendingProgressStatus))
+	g.Expect(details[0].ActionTasks).To(BeEmpty())
+
+	failing := r.Client
+	r.Client = base
+	// Pending details do not mean that the first action has started.
+	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(comp), comp)).To(Succeed())
+	comp.Status.Phase = appsv1.FailedComponentPhase
+	g.Expect(r.Update(ctx, comp)).To(Succeed())
+	result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+	g.Expect(r.Get(ctx, key, op)).To(Succeed())
+	g.Expect(op.Status.Components["db"].PreCheckResult.Pass).To(BeFalse())
+	pendingPods := &corev1.PodList{}
+	g.Expect(r.List(ctx, pendingPods)).To(Succeed())
+	g.Expect(pendingPods.Items).To(BeEmpty())
+	// Removing the rule while waiting also removes its failed result.
+	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(def), def)).To(Succeed())
+	def.Spec.PreConditions = nil
+	g.Expect(r.Update(ctx, def)).To(Succeed())
+	step(op, opsv1alpha1.OpsRunningPhase)
+	g.Expect(op.Status.Components["db"].PreCheckResult).To(BeNil())
+	task := func() opsv1alpha1.ActionTask {
+		return op.Status.Components["db"].ProgressDetails[0].ActionTasks[0]
+	}
+	first := task()
+	pods := &corev1.PodList{}
+	g.Expect(r.List(ctx, pods)).To(Succeed())
+	g.Expect(pods.Items).To(HaveLen(1))
+	pods.Items[0].Status.Phase = corev1.PodFailed
+	g.Expect(r.Status().Update(ctx, &pods.Items[0])).To(Succeed())
+
+	// A failed retry creation cannot consume the only available retry.
+	r.Client = failing
+	version := op.ResourceVersion
+	failCreate()
+	g.Expect(task()).To(Equal(first))
+	g.Expect(op.ResourceVersion).To(Equal(version))
+	r.Client = base
+	step(op, opsv1alpha1.OpsRunningPhase)
+	g.Expect(task().Retries).To(Equal(int32(1)))
+	g.Expect(task().ObjectKey).NotTo(Equal(first.ObjectKey))
 }
 
 func preemptionStep(t *testing.T, r *OpsRequestReconciler) func(*opsv1alpha1.OpsRequest, opsv1alpha1.OpsPhase) {
@@ -3395,6 +3498,14 @@ func TestReconfigureSubmission(t *testing.T) {
 		r.Client = base
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureRejected"))
+		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
+
+		// Only a subsequent reconciliation may erase the validation failure.
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
 		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureRejected"))
 		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
@@ -3422,6 +3533,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		g.Expect(base.Get(ctx, key, ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
 		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureRejected"))
+		reconcileOwnerTest(t, r, ops)
 		g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
 		g.Expect(db.Spec.Desired).To(BeNil())
 		db.Generation++
@@ -3463,6 +3575,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
 		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
 		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureRejected"))
+		reconcileOwnerTest(t, r, ops)
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
 		g.Expect(db.Spec.Desired).To(BeNil())
 
@@ -3554,6 +3667,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		g.Expect(r.Update(ctx, db)).To(Succeed())
 		rejectMaxConnections(t, base, db)
 		g.Expect(r.Delete(ctx, peer)).To(Succeed())
+		reconcileOwnerTest(t, r, ops)
 		reconcileOwnerTest(t, r, ops)
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
@@ -3659,6 +3773,7 @@ func TestReconfigureSubmission(t *testing.T) {
 			g.Expect(db.Spec.Desired.Assignments["max_connections"]).To(HaveValue(Equal("0")))
 			rejectMaxConnections(t, base, db)
 			reconcileOwnerTest(t, r, ops)
+			reconcileOwnerTest(t, r, ops)
 			g.Expect(base.Get(ctx, req.NamespacedName, stored)).To(Succeed())
 			g.Expect(stored.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
 			for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer, rest} {
@@ -3738,6 +3853,9 @@ func TestReconfigureSubmission(t *testing.T) {
 			g.Expect(writes[db.Name]).To(Equal(1))
 			r.Client = base
 			reconcileOwnerTest(t, r, ops)
+			if next == "wait" {
+				reconcileOwnerTest(t, r, ops)
+			}
 			g.Expect(base.Get(ctx, key, ops)).To(Succeed())
 			if next == "external reset" {
 				g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))

@@ -501,3 +501,26 @@ func TestPatchRunningStatusRejectsStaleResult(t *testing.T) {
 	g.Expect(ops.Status.Progress).To(Equal("2/3"))
 	g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "stale result returned %v", err)
 }
+
+func TestProgressConflictWithUnchangedCount(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	scheme := runtime.NewScheme()
+	g.Expect(opsv1alpha1.AddToScheme(scheme)).To(Succeed())
+	op := &opsv1alpha1.OpsRequest{ObjectMeta: metav1.ObjectMeta{Name: "batch", Namespace: "default", UID: "first"}}
+	op.Status.Phase = opsv1alpha1.OpsCreatingPhase
+	op.Status.Progress = "-/-"
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(op).WithObjects(op).Build()
+	key := client.ObjectKeyFromObject(op)
+	g.Expect(cli.Get(ctx, key, op)).To(Succeed())
+	before := op.Status.DeepCopy()
+	op.Status.Components = map[string]opsv1alpha1.OpsRequestComponentStatus{"db": {Reason: reconfigureSubmitted}}
+	stale := op.DeepCopy()
+	op.Status.Components["peer"] = opsv1alpha1.OpsRequestComponentStatus{Reason: reconfigureSubmitted}
+	g.Expect(patchOpsProgress(ctx, cli, op, before)).To(Succeed())
+
+	err := patchOpsProgress(ctx, cli, stale, before)
+	g.Expect(apierrors.IsConflict(err)).To(BeTrue())
+	g.Expect(cli.Get(ctx, key, op)).To(Succeed())
+	g.Expect(op.Status.Components).To(HaveLen(2))
+}

@@ -244,7 +244,7 @@ var _ = Describe("OpsUtil functions", func() {
 				})()).Should(Succeed())
 			}
 			_, _ = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
-			Expect(opsRes.OpsRequest.Status.Phase).Should(Equal(opsv1alpha1.OpsCreatingPhase))
+			Expect(opsRes.OpsRequest.Status.Phase).Should(Equal(opsv1alpha1.OpsRunningPhase))
 		})
 
 		It("covers in-place rebuild pvc and pv metadata helpers", func() {
@@ -947,15 +947,22 @@ var _ = Describe("OpsUtil functions", func() {
 				_, err := GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 				Expect(err).ShouldNot(HaveOccurred())
 			}
-			Expect(opsRes.OpsRequest.Status.Phase).Should(Equal(opsv1alpha1.OpsCreatingPhase))
-			Expect(testapps.ChangeObjStatus(&testCtx, opsRes.OpsRequest, func() {
-				opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
-			})).Should(Succeed())
+			Expect(opsRes.OpsRequest.Status.Phase).Should(Equal(opsv1alpha1.OpsRunningPhase))
+
+			By("retry the scale-out if its Cluster update conflicted")
+			newer := opsRes.Cluster.DeepCopy()
+			Expect(k8sClient.Patch(ctx, newer, client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":{"owner":"db"}}}`)))).To(Succeed())
+			_, err := GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
+			Expect(apierrors.IsConflict(err)).To(BeTrue())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(newer), opsRes.Cluster)).To(Succeed())
+			Expect(opsRes.Cluster.Spec.GetComponentByName(defaultCompName).Replicas).To(BeEquivalentTo(3))
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(opsRes.OpsRequest), opsRes.OpsRequest)).To(Succeed())
+			Expect(opsRes.OpsRequest.Status.Components[defaultCompName].ProgressDetails).To(BeEmpty())
 
 			By("preserve the replacement mapping across a concurrent metadata edit")
 			updated := opsRes.OpsRequest.DeepCopy()
 			Expect(k8sClient.Patch(ctx, updated, client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":{"owner":"db"}}}`)))).To(Succeed())
-			_, err := GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
+			_, err = GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(opsRes.Cluster.Spec.GetComponentByName(defaultCompName).Replicas).Should(BeEquivalentTo(5))
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(updated), updated)).To(Succeed())

@@ -3637,6 +3637,145 @@ func TestRestartRejectsStalePending(t *testing.T) {
 	})
 }
 
+func TestHorizontalScalingReplacedTarget(t *testing.T) {
+	for _, stage := range []string{"running", "cancelling", "retry-cancel"} {
+		t.Run(stage, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			cluster, scale := pendingTargetOps(opsv1alpha1.HorizontalScalingType)
+			def := testapps.NewComponentDefinitionFactory("database").SetDefaultSpec().GetObject()
+			def.Namespace = cluster.Namespace
+			scale.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{{
+				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "db"},
+				ScaleOut:     &opsv1alpha1.ScaleOut{ReplicaChanger: opsv1alpha1.ReplicaChanger{ReplicaChanges: ptr.To(int32(1))}},
+			}}
+			dependent := queueTestExpose()
+			dependent.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] = scale.Name
+			r := ownerTestReconciler(t, cluster, def, scale, dependent)
+			step := preemptionStep(t, r)
+			step(scale, opsv1alpha1.OpsCreatingPhase)
+			step(scale, opsv1alpha1.OpsRunningPhase)
+			step(scale, opsv1alpha1.OpsRunningPhase)
+			step(dependent, opsv1alpha1.OpsPendingPhase)
+			key := client.ObjectKeyFromObject(cluster)
+			g.Expect(r.Get(ctx, key, cluster)).To(Succeed())
+			g.Expect(cluster.Spec.ComponentSpecs[0].Replicas).To(Equal(int32(2)))
+			replacement := int32(1)
+			if stage != "running" {
+				scale.Spec.Cancel = true
+				g.Expect(r.Update(ctx, scale)).To(Succeed())
+				if stage == "retry-cancel" {
+					// The rollback reaches the Cluster but its phase update conflicts.
+					base := r.Client.(client.WithWatch)
+					r.Client = interceptor.NewClient(base, interceptor.Funcs{
+						SubResourcePatch: func(ctx context.Context, cli client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+							if obj.(*opsv1alpha1.OpsRequest).Status.Phase == opsv1alpha1.OpsCancellingPhase {
+								return apierrors.NewConflict(opsv1alpha1.GroupVersion.WithResource("opsrequests").GroupResource(), scale.Name, errors.New("conflict"))
+							}
+							return cli.SubResource(sub).Patch(ctx, obj, patch, opts...)
+						},
+					})
+					_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(scale)})
+					g.Expect(apierrors.IsConflict(err)).To(BeTrue())
+					r.Client = base
+				} else {
+					step(scale, opsv1alpha1.OpsCancellingPhase)
+				}
+				g.Expect(r.Get(ctx, key, cluster)).To(Succeed())
+				g.Expect(cluster.Spec.ComponentSpecs[0].Replicas).To(Equal(int32(1)))
+				replacement = 3
+			}
+
+			// Only the replacement configuration has converged.
+			cluster.Spec.ComponentSpecs[0].Replicas = replacement
+			g.Expect(r.Update(ctx, cluster)).To(Succeed())
+			cluster.Status.Components["db"] = appsv1.ClusterComponentStatus{
+				Phase: appsv1.RunningComponentPhase, ObservedGeneration: cluster.Generation, UpToDate: true,
+			}
+			g.Expect(r.Status().Update(ctx, cluster)).To(Succeed())
+			its := &workloads.InstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "demo-db", Namespace: cluster.Namespace}}
+			its.Spec.Replicas = &replacement
+			for i := range replacement {
+				its.Status.InstanceStatus = append(its.Status.InstanceStatus, workloads.InstanceStatus{
+					PodName: fmt.Sprintf("demo-db-%d", i), TemplateName: ptr.To(""),
+					DesiredState: workloads.InstanceDesiredStateActive, CurrentState: workloads.InstanceCurrentStatePresent,
+					Ready: true, Available: true, UpToDate: true,
+				})
+			}
+			g.Expect(r.Create(ctx, its)).To(Succeed())
+			before := scale.Status.DeepCopy()
+			if stage == "retry-cancel" {
+				step(scale, opsv1alpha1.OpsCancellingPhase)
+				g.Expect(r.Get(ctx, key, cluster)).To(Succeed())
+				g.Expect(cluster.Spec.ComponentSpecs[0].Replicas).To(Equal(replacement))
+			}
+			step(scale, opsv1alpha1.OpsAbortedPhase)
+			g.Expect(scale.Status.Progress).To(Equal(before.Progress))
+			g.Expect(scale.Status.Components).To(Equal(before.Components))
+			step(scale, opsv1alpha1.OpsAbortedPhase)
+			step(dependent, opsv1alpha1.OpsCancelledPhase)
+			g.Expect(r.Get(ctx, key, cluster)).To(Succeed())
+			g.Expect(cluster.Spec.ComponentSpecs[0].Replicas).To(Equal(replacement))
+			g.Expect(cluster.Spec.Services).To(BeEmpty())
+		})
+	}
+}
+
+func TestHorizontalScalingAfterValidationAnnotationRemoved(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%t", cancel), func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			cluster, ops := pendingTargetOps(opsv1alpha1.HorizontalScalingType)
+			def := testapps.NewComponentDefinitionFactory("database").SetDefaultSpec().GetObject()
+			def.Namespace = cluster.Namespace
+			ops.Annotations = map[string]string{constant.IgnoreHscaleValidateAnnoKey: "true"}
+			ops.Spec.HorizontalScalingList = []opsv1alpha1.HorizontalScaling{{
+				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "db"},
+				ScaleOut: &opsv1alpha1.ScaleOut{
+					ReplicaChanger:           opsv1alpha1.ReplicaChanger{ReplicaChanges: ptr.To(int32(1))},
+					OfflineInstancesToOnline: []string{"demo-db-1"},
+				},
+			}}
+			its := &workloads.InstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "demo-db", Namespace: cluster.Namespace}}
+			its.Status.InstanceStatus = []workloads.InstanceStatus{{
+				PodName: "demo-db-0", TemplateName: ptr.To(""), DesiredState: workloads.InstanceDesiredStateActive,
+				CurrentState: workloads.InstanceCurrentStatePresent, Ready: true, Available: true, UpToDate: true,
+			}}
+			r := ownerTestReconciler(t, cluster, def, ops, its)
+			step := preemptionStep(t, r)
+			step(ops, opsv1alpha1.OpsCreatingPhase)
+			step(ops, opsv1alpha1.OpsRunningPhase)
+			key := client.ObjectKeyFromObject(cluster)
+			g.Expect(r.Get(ctx, key, cluster)).To(Succeed())
+			g.Expect(cluster.Spec.ComponentSpecs[0].Replicas).To(Equal(int32(2)))
+
+			// No named instance was offline. Only the explicit replica change was applied.
+			delete(ops.Annotations, constant.IgnoreHscaleValidateAnnoKey)
+			ops.Spec.Cancel = cancel
+			g.Expect(r.Update(ctx, ops)).To(Succeed())
+			want := opsv1alpha1.OpsSucceedPhase
+			if cancel {
+				step(ops, opsv1alpha1.OpsCancellingPhase)
+				g.Expect(r.Get(ctx, key, cluster)).To(Succeed())
+				g.Expect(cluster.Spec.ComponentSpecs[0].Replicas).To(Equal(int32(1)))
+				want = opsv1alpha1.OpsCancelledPhase
+			} else {
+				second := its.Status.InstanceStatus[0]
+				second.PodName = "demo-db-1"
+				its.Status.InstanceStatus = append(its.Status.InstanceStatus, second)
+			}
+			its.Spec.Replicas = ptr.To(cluster.Spec.ComponentSpecs[0].Replicas)
+			g.Expect(r.Update(ctx, its)).To(Succeed())
+			cluster.Status.Components["db"] = appsv1.ClusterComponentStatus{
+				Phase: appsv1.RunningComponentPhase, ObservedGeneration: cluster.Generation, UpToDate: true,
+			}
+			g.Expect(r.Status().Update(ctx, cluster)).To(Succeed())
+			step(ops, want)
+		})
+	}
+}
+
 func TestHorizontalScalingPreparesConfigurationBeforeCreating(t *testing.T) {
 	for _, cancel := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cancel=%t", cancel), func(t *testing.T) {

@@ -225,7 +225,8 @@ func handleSwitchovers(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes 
 			}
 		}
 		// Repeated targets share a detail. Only a full pass can count those requests.
-		if details == expectCount {
+		// Writing 0/N here can invalidate a retry that still sees the initial progress.
+		if completed > 0 && details == expectCount {
 			opsRequest.Status.Progress = fmt.Sprintf("%d/%d", completed, expectCount)
 		}
 	}

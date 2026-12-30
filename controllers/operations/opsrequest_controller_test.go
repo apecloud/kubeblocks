@@ -2735,7 +2735,7 @@ func switchShardRoles(t *testing.T, r *OpsRequestReconciler, namespace string, t
 }
 
 func TestOpsRequestSwitchoverTracksEachShard(t *testing.T) {
-	for _, scenario := range []string{"success", "retry", "second fails"} {
+	for _, scenario := range []string{"success", "retry first lookup", "retry second lookup", "second fails"} {
 		t.Run(scenario, func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
@@ -2756,12 +2756,16 @@ func TestOpsRequestSwitchoverTracksEachShard(t *testing.T) {
 				g.Expect(ops.Status.Phase).To(Equal(phase))
 				g.Expect(ops.Status.Progress).To(Equal(progress))
 			}
-			if scenario == "retry" {
+			if scenario == "retry first lookup" || scenario == "retry second lookup" {
+				unavailable := second.ComponentObjectName
+				if scenario == "retry first lookup" {
+					unavailable = first.ComponentObjectName
+				}
 				base := r.Client.(client.WithWatch)
 				lookupErr := errors.New("component unavailable")
 				r.Client = interceptor.NewClient(base, interceptor.Funcs{
 					Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-						if _, ok := obj.(*appsv1.Component); ok && key.Name == second.ComponentObjectName {
+						if _, ok := obj.(*appsv1.Component); ok && key.Name == unavailable {
 							return lookupErr
 						}
 						return cli.Get(ctx, key, obj, opts...)
@@ -2769,7 +2773,15 @@ func TestOpsRequestSwitchoverTracksEachShard(t *testing.T) {
 				})
 				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ops)})
 				g.Expect(err).To(MatchError(lookupErr))
-				g.Expect(calls).To(Equal([]string{first.InstanceName}))
+				if scenario == "retry first lookup" {
+					g.Expect(calls).To(BeEmpty())
+					// Retry before the informer has observed any status write from the failed pass.
+					r.Client = withCachedOpsRequest(base, ops)
+					reconcileOwnerTest(t, r, ops)
+					g.Expect(calls).To(Equal([]string{first.InstanceName, second.InstanceName}))
+				} else {
+					g.Expect(calls).To(Equal([]string{first.InstanceName}))
+				}
 				r.Client = base
 			} else {
 				reconcileOwnerTest(t, r, ops)

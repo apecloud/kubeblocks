@@ -20,6 +20,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package instanceset2
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 
@@ -53,7 +54,8 @@ func TestStatusReconcilerUsesParentAvailabilityPolicy(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			its := &workloads.InstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default", Generation: 1},
-				Spec: workloads.InstanceSetSpec{Replicas: ptr.To[int32](1), MinReadySeconds: tc.parent}}
+				Spec:   workloads.InstanceSetSpec{Replicas: ptr.To[int32](1), MinReadySeconds: tc.parent},
+				Status: workloads.InstanceSetStatus{ObservedGeneration: 1}}
 			inst := &workloads.Instance{ObjectMeta: metav1.ObjectMeta{Name: "demo-0", Namespace: its.Namespace, Generation: 1},
 				Spec: workloads.InstanceSpec{MinReadySeconds: tc.child},
 				Status: workloads.InstanceStatus2{ObservedGeneration: 1, CurrentState: workloads.InstanceCurrentStatePresent,
@@ -1200,4 +1202,47 @@ func setInstanceStatusForTest(tree *kubebuilderx.ObjectTree, its *workloads.Inst
 		return err
 	}
 	return setInstanceStatus(tree, its, instances, assignments, templateNames)
+}
+
+func TestConfigObservationWaitsForPresent(t *testing.T) {
+	its, tree, _ := newITS2InstanceStatusFixture(t, []workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("A")}})
+	// The replacement is in the tree, but the last parent status still
+	// describes the terminating Pod. Only a full status pass can publish Present.
+	status := its.FindInstanceStatus("demo-0")
+	status.CurrentState = workloads.InstanceCurrentStateTerminating
+	status.UpToDate = false
+	status.Configs = nil
+	its.Generation++
+	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
+		t.Fatal(err)
+	}
+	if got := its.FindInstanceStatus("demo-0"); got.CurrentState != workloads.InstanceCurrentStateTerminating || len(got.Configs) != 0 {
+		t.Fatalf("replacement hashes exposed on terminating status: %+v", got)
+	}
+	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
+		t.Fatal(err)
+	}
+	if got := its.FindInstanceStatus("demo-0"); got.CurrentState != workloads.InstanceCurrentStatePresent || len(got.Configs) != 1 {
+		t.Fatalf("missing replacement observation: %+v", got)
+	}
+}
+
+func TestConfigObservationBeforeRevisionUpdate(t *testing.T) {
+	its, tree, instances := newITS2InstanceStatusFixture(t, []workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("A")}})
+	// The runtime withdrew its applied hash before the parent observed the change.
+	instances["demo-0"].Status.Configs = nil
+	instances["demo-0"].Status.UpToDate = false
+	its.Generation++
+	its.Spec.Configs[0].ConfigHash = ptr.To("B")
+	before := its.Status.DeepCopy()
+	before.InstanceStatus[0].Configs = nil
+	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, &its.Status) {
+		t.Fatalf("expected only the withdrawn hash to change before revision publication: %+v", its.Status)
+	}
 }

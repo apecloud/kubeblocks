@@ -86,21 +86,15 @@ func (r *revisionUpdateReconciler) invalidateAffectedInstanceStatus(its *workloa
 	}
 	for i := range its.Status.InstanceStatus {
 		status := &its.Status.InstanceStatus[i]
-		if status.EffectiveCurrentState() != workloads.InstanceCurrentStatePresent {
-			status.Configs = nil
-			continue
-		}
-		desired, current := desiredInstances[status.PodName], currentByName[status.PodName]
-		// The child may have invalidated its hash since the last parent status
-		// pass. Never carry that older parent observation into a new target.
-		status.Configs = currentConfigs(desired, current)
-		if !status.UpToDate || status.EffectiveDesiredState() != workloads.InstanceDesiredStateActive {
+		if !status.UpToDate || status.EffectiveDesiredState() != workloads.InstanceDesiredStateActive ||
+			status.EffectiveCurrentState() != workloads.InstanceCurrentStatePresent {
 			continue
 		}
 		if isStopRequested(its) {
 			status.UpToDate = false
 			continue
 		}
+		desired, current := desiredInstances[status.PodName], currentByName[status.PodName]
 		if desired == nil {
 			continue
 		}

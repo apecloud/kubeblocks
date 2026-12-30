@@ -29,7 +29,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	"github.com/apecloud/kubeblocks/pkg/controller/builder"
@@ -47,12 +46,16 @@ var _ = Describe("revision update reconciler test", func() {
 	})
 
 	Context("PreCondition & Reconcile", func() {
-		It("keeps instance status behind revision publication", func() {
+		It("observes configs before publishing revisions without computing runtime status", func() {
 			its.Generation = 2
 			its.Status.ObservedGeneration = 1
 			tree := kubebuilderx.NewObjectTree()
 			tree.SetRoot(its)
-			Expect(NewStatusReconciler().PreCondition(tree)).Should(Equal(kubebuilderx.ConditionUnsatisfied))
+			Expect(NewStatusReconciler().PreCondition(tree)).Should(Equal(kubebuilderx.ConditionSatisfied))
+			_, err := NewStatusReconciler().Reconcile(tree)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(its.Status.InstanceStatus).To(BeEmpty())
+			Expect(its.Status.Conditions).To(BeEmpty())
 			Expect(NewRevisionUpdateReconciler().PreCondition(tree)).Should(Equal(kubebuilderx.ConditionSatisfied))
 
 			its.Status.ObservedGeneration = its.Generation
@@ -193,8 +196,8 @@ func TestRevisionUpdateInvalidatesOnlyAffectedLegacyInstances(t *testing.T) {
 			its.Generation++
 			tt.mutate(its)
 
-			if NewStatusReconciler().PreCondition(tree) != kubebuilderx.ConditionUnsatisfied {
-				t.Fatal("status reconciler must remain before revision update and wait for the new generation target")
+			if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
+				t.Fatal(err)
 			}
 			if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
 				t.Fatal(err)
@@ -227,8 +230,8 @@ func TestRevisionUpdateInvalidatesMissingLegacyPod(t *testing.T) {
 	its.Spec.Instances[0].Resources = &corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
 	}
-	if NewStatusReconciler().PreCondition(tree) != kubebuilderx.ConditionUnsatisfied {
-		t.Fatal("status reconciler must wait for revision publication")
+	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
 		t.Fatal(err)
@@ -241,28 +244,5 @@ func TestRevisionUpdateInvalidatesMissingLegacyPod(t *testing.T) {
 	assertLegacyUpToDate(t, its, "demo-1", true)
 	if !missing.Ready || !missing.Available {
 		t.Fatalf("revision updater changed runtime observations: %#v", missing)
-	}
-}
-
-func TestRevisionUpdateWaitsForPresentConfigObservation(t *testing.T) {
-	its, tree, _ := newLegacyInstanceStatusFixture(t, []workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("A")}})
-	// The replacement is in the tree, but the last parent status still
-	// describes the terminating Pod. Only the status pass can publish Present.
-	status := its.FindInstanceStatus("demo-0")
-	status.CurrentState = workloads.InstanceCurrentStateTerminating
-	status.UpToDate = false
-	status.Configs = nil
-	its.Generation++
-	if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
-		t.Fatal(err)
-	}
-	if got := its.FindInstanceStatus("demo-0"); got.CurrentState != workloads.InstanceCurrentStateTerminating || len(got.Configs) != 0 {
-		t.Fatalf("replacement hashes exposed on terminating status: %+v", got)
-	}
-	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
-		t.Fatal(err)
-	}
-	if got := its.FindInstanceStatus("demo-0"); got.CurrentState != workloads.InstanceCurrentStatePresent || len(got.Configs) != 1 {
-		t.Fatalf("missing replacement observation: %+v", got)
 	}
 }

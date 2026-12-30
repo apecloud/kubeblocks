@@ -530,7 +530,7 @@ func (hs horizontalScalingOpsHandler) preempts(res *OpsResource, earlier *opsv1a
 	for _, old := range earlier.Spec.HorizontalScalingList {
 		target, ok := targets.componentOpsSet[old.ComponentName]
 		if !ok {
-			return false, nil
+			continue
 		}
 		current := target.(opsv1alpha1.HorizontalScaling)
 		if old.Shards != nil && current.Shards != nil {

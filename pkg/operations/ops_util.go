@@ -66,7 +66,7 @@ func patchOpsProgress(ctx context.Context, cli client.Client, ops *opsv1alpha1.O
 	var conflict error
 	var changed bool
 	retryable := func(err error) bool { return !changed && apierrors.IsConflict(err) }
-	return retry.OnError(retry.DefaultRetry, retryable, func() error {
+	return retry.OnError(retry.DefaultBackoff, retryable, func() error {
 		if conflict != nil {
 			latest := &opsv1alpha1.OpsRequest{}
 			if err := cli.Get(ctx, client.ObjectKeyFromObject(ops), latest); err != nil {

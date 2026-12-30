@@ -203,22 +203,37 @@ func handleSwitchovers(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes 
 	opsRequest := opsRes.OpsRequest
 	oldOpsRequestStatus := opsRequest.Status.DeepCopy()
 
+	var reconcileErr error
 	for _, switchover := range opsRequest.Spec.SwitchoverList {
-		if err := handleSwitchover(reqCtx, cli, opsRes, &switchover, opsRequest, &completedCount, &failedCount); err != nil {
-			// Save earlier dispatches even if recording a terminal failure needs a retry.
-			if patchErr := PatchOpsProgress(reqCtx.Ctx, cli, opsRequest, oldOpsRequestStatus); patchErr != nil {
-				return expectCount, completedCount, failedCount, patchErr
-			}
-			return expectCount, completedCount, failedCount, err
+		reconcileErr = handleSwitchover(reqCtx, cli, opsRes, &switchover, opsRequest, &completedCount, &failedCount)
+		if reconcileErr != nil {
+			break
 		}
 	}
 
-	opsRequest.Status.Progress = fmt.Sprintf("%d/%d", completedCount, expectCount)
+	if reconcileErr == nil {
+		opsRequest.Status.Progress = fmt.Sprintf("%d/%d", completedCount, expectCount)
+	} else {
+		// The loop may have stopped before reaching previously completed shards.
+		var details, completed int32
+		for _, status := range opsRequest.Status.Components {
+			for _, detail := range status.ProgressDetails {
+				details++
+				if isCompletedProgressStatus(detail.Status) {
+					completed++
+				}
+			}
+		}
+		// Repeated targets share a detail. Only a full pass can count those requests.
+		if details == expectCount {
+			opsRequest.Status.Progress = fmt.Sprintf("%d/%d", completed, expectCount)
+		}
+	}
 	if err := PatchOpsProgress(reqCtx.Ctx, cli, opsRequest, oldOpsRequestStatus); err != nil {
 		return expectCount, completedCount, failedCount, err
 	}
 
-	return expectCount, completedCount, failedCount, nil
+	return expectCount, completedCount, failedCount, reconcileErr
 }
 
 func handleSwitchover(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource, switchover *opsv1alpha1.Switchover, opsRequest *opsv1alpha1.OpsRequest, completedCount, failedCount *int32) error {

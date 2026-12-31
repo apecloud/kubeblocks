@@ -131,7 +131,6 @@ func (ve volumeExpansionOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli cl
 // the Reconcile function for volume expansion opsRequest.
 func (ve volumeExpansionOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error) {
 	ops := opsRes.OpsRequest
-	oldOps := ops.DeepCopy()
 	if ops.Status.Components == nil {
 		ve.initComponentStatus(ops)
 	}
@@ -208,9 +207,7 @@ func (ve volumeExpansionOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCt
 			complete = false
 		}
 	}
-	if err := patchCurrentProgress(reqCtx, cli, opsRes, oldOps, current, succeeded, expected); err != nil {
-		return opsv1alpha1.OpsRunningPhase, time.Minute, err
-	}
+	setCurrentProgress(opsRes, current, succeeded, expected)
 	if complete {
 		return opsv1alpha1.OpsSucceedPhase, 0, nil
 	}

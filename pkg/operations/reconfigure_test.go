@@ -186,11 +186,8 @@ parameter: {
 			_, err := GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
-			before := opsRes.OpsRequest.DeepCopy()
 			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
-			Expect(k8sClient.Status().Patch(ctx, opsRes.OpsRequest, client.MergeFrom(before))).To(Succeed())
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsRunningPhase))
 			Expect(testCtx.Cli.Get(ctx, client.ObjectKeyFromObject(opsRes.OpsRequest), opsRes.OpsRequest)).Should(Succeed())
 
@@ -264,11 +261,10 @@ parameter: {
 				manager := GetOpsManager()
 				_, err := manager.Do(reqCtx, k8sClient, resource)
 				Expect(err).NotTo(HaveOccurred())
-				creating := resource.OpsRequest.DeepCopy()
 				_, err = manager.Do(reqCtx, k8sClient, resource)
 				Expect(err).NotTo(HaveOccurred())
-				resource.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
-				Expect(k8sClient.Status().Patch(ctx, resource.OpsRequest, client.MergeFrom(creating))).To(Succeed())
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ops), resource.OpsRequest)).To(Succeed())
+				Expect(resource.OpsRequest.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
 				_, err = manager.Reconcile(reqCtx, k8sClient, resource)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
@@ -289,6 +285,9 @@ parameter: {
 					Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("300")))
 				} else {
 					Expect(resource.OpsRequest.Status.Components[defaultCompName].Reason).To(Equal("ParameterActionFailed"))
+					Expect(cp.Generation).To(Equal(failedGeneration))
+					reconcile()
+					Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
 					Expect(cp.Spec.Desired).To(Equal(before))
 					Expect(cp.Generation).To(BeNumerically(">", failedGeneration))
 					reconcile()
@@ -352,11 +351,8 @@ parameter: {
 			_, err := GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
-			before := opsRes.OpsRequest.DeepCopy()
 			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
-			Expect(k8sClient.Status().Patch(ctx, opsRes.OpsRequest, client.MergeFrom(before))).To(Succeed())
 			Eventually(testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(componentParameter), func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
 				g.Expect(cp.Spec.Desired).ShouldNot(BeNil())
 				g.Expect(cp.Spec.Desired.Assignments).Should(HaveKeyWithValue("maxmemory-samples", pointer.String("0")))
@@ -589,6 +585,12 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 		}}).Build()
 	resource := &OpsResource{OpsRequest: ops, Cluster: cluster}
 	reqCtx := intctrlutil.RequestCtx{Ctx: ctx}
+	if phase, _, err := (&reconfigureAction{}).ReconcileAction(reqCtx, cli, resource); err != nil || phase != opsv1alpha1.OpsRunningPhase {
+		t.Fatalf("record rejection: phase = %q, error = %v", phase, err)
+	}
+	if err := cli.Status().Update(ctx, ops); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := (&reconfigureAction{}).ReconcileAction(reqCtx, cli, resource); !apierrors.IsConflict(err) {
 		t.Fatalf("rollback error = %v, want conflict", err)
 	}

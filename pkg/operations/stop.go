@@ -150,7 +150,6 @@ func stopParticipantStatuses(its *workloads.InstanceSet) []workloads.InstanceSta
 func (stop StopOpsHandler) reconcile(reqCtx intctrlutil.RequestCtx, cli client.Client,
 	opsRes *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error) {
 	opsRequest := opsRes.OpsRequest
-	oldOpsRequest := opsRequest.DeepCopy()
 	if opsRequest.Status.Components == nil {
 		opsRequest.Status.Components = map[string]opsv1alpha1.OpsRequestComponentStatus{}
 	}
@@ -211,9 +210,7 @@ func (stop StopOpsHandler) reconcile(reqCtx intctrlutil.RequestCtx, cli client.C
 	if phase == opsv1alpha1.OpsSucceedPhase && (!observationsComplete || completedCount != expectedCount) {
 		phase = opsv1alpha1.OpsRunningPhase
 	}
-	if err := patchCurrentProgress(reqCtx, cli, opsRes, oldOpsRequest, current, completedCount, expectedCount); err != nil {
-		return opsv1alpha1.OpsRunningPhase, 0, err
-	}
+	setCurrentProgress(opsRes, current, completedCount, expectedCount)
 	if phase == opsv1alpha1.OpsRunningPhase {
 		return phase, time.Second, nil
 	}

@@ -116,14 +116,9 @@ func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Cli
 	if err := PatchOpsStatus(reqCtx.Ctx, cli, resource, ops.Status.Phase); err != nil {
 		return err
 	}
-	before := ops.Status.DeepCopy()
 	ready := prepareSubmissions(ops, names, targets)
 	for _, name := range ready {
 		if err := targets[name].submit(reqCtx.Ctx, cli, ops, name); err != nil {
-			// Keep completed submissions when a later target needs a retry.
-			if patchErr := PatchOpsProgress(reqCtx.Ctx, cli, ops, before); patchErr != nil {
-				return patchErr
-			}
 			return err
 		}
 	}
@@ -140,14 +135,7 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 		return "", 0, err
 	}
 
-	// Persist all component results before restoring any rejected changes.
-	before := ops.DeepCopy()
 	phase, rollbacks, resultErr := evaluateReconfigureTargets(&ops.Status, names, targets)
-	if !reflect.DeepEqual(before.Status.Components, ops.Status.Components) {
-		if err := PatchOpsStatusWithOpsDeepCopy(reqCtx.Ctx, cli, resource, before, ops.Status.Phase); err != nil {
-			return "", 0, err
-		}
-	}
 	for _, rollback := range rollbacks {
 		previous := ops.Status.LastConfiguration.Components[rollback.name].Parameters
 		if err := restoreParameterValues(reqCtx.Ctx, cli, targets[rollback.name].parameter, previous, rollback.keys); err != nil {
@@ -254,7 +242,6 @@ func (r *reconfigureAction) loadTargets(ctx context.Context, cli client.Reader, 
 }
 
 // checkSubmissionPreconditions waits only for targets that still need a write.
-// The controller discards in-memory results when Action returns NeedWaiting.
 func checkSubmissionPreconditions(ops *opsv1alpha1.OpsRequest, names []string, targets map[string]reconfigureTarget) error {
 	waiting := false
 	for _, name := range names {
@@ -425,7 +412,8 @@ func (t reconfigureTarget) submissionResult(snapshot *opsv1alpha1.LastParameters
 			if previous.Reason == reconfigureRejected {
 				return rejectedReconfigure(reconfigureRejected, previous.Message, owned)
 			}
-			return rejectedReconfigure(reconfigureRejected, strings.Join(failures, "; "), owned)
+			// OpsManager saves the rejection before the next pass can erase it.
+			return reconfigureResult{phase: opsv1alpha1.OpsRunningPhase, reason: reconfigureRejected, message: strings.Join(failures, "; ")}
 		}
 	}
 	if !reflect.DeepEqual(current, expected) {
@@ -448,8 +436,8 @@ func (t reconfigureTarget) submissionResult(snapshot *opsv1alpha1.LastParameters
 	if failure.unknown {
 		return failedReload(parameterOutcomeUnknown, failure.message)
 	}
-	// Restore all requested keys together to preserve interleaved Remove entries.
-	return reconfigureResult{phase: opsv1alpha1.OpsRunningPhase, reason: parameterActionFailed, message: failure.message, rollbackKeys: t.keys}
+	// Only a subsequent pass with the persisted failure may restore the inputs.
+	return reconfigureResult{phase: opsv1alpha1.OpsRunningPhase, reason: parameterActionFailed, message: failure.message}
 }
 
 func (t reconfigureTarget) parameterResult(status *parametersv1alpha1.ComponentParameterStatus) reconfigureResult {
@@ -791,6 +779,7 @@ func (t reconfigureTarget) rollbackResult(before *opsv1alpha1.LastParameters, or
 		if failure == nil || cp.Status.Validation != nil {
 			return failedReload(parameterRollbackUnconfirmed, "rollback skipped because the reload result changed")
 		}
+		// Restore all requested keys together to preserve interleaved Remove entries.
 		pending.rollbackKeys = t.keys
 		return pending
 	}

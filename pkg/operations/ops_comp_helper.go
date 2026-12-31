@@ -22,7 +22,6 @@ package operations
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -234,7 +233,6 @@ func (c componentOpsHelper) reconcileRunningAction(reqCtx intctrlutil.RequestCtx
 		return "", 0, nil
 	}
 	opsRequest := opsRes.OpsRequest
-	oldOpsRequest := opsRequest.DeepCopy()
 	if opsRequest.Status.Components == nil {
 		opsRequest.Status.Components = map[string]opsv1alpha1.OpsRequestComponentStatus{}
 	}
@@ -279,9 +277,7 @@ func (c componentOpsHelper) reconcileRunningAction(reqCtx intctrlutil.RequestCtx
 		(!observationsComplete || completedCount != expectedCount || succeededCount != expectedCount) {
 		phase = opsv1alpha1.OpsRunningPhase
 	}
-	if err := patchCurrentProgress(reqCtx, cli, opsRes, oldOpsRequest, current, completedCount, expectedCount); err != nil {
-		return opsv1alpha1.OpsRunningPhase, 0, err
-	}
+	setCurrentProgress(opsRes, current, completedCount, expectedCount)
 	if phase == opsv1alpha1.OpsRunningPhase {
 		return phase, time.Second, nil
 	}
@@ -371,16 +367,10 @@ func syncCurrentProgressDetails(opsRes *OpsResource, current map[string][]opsv1a
 	}
 }
 
-func patchCurrentProgress(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource,
-	oldOpsRequest *opsv1alpha1.OpsRequest, current map[string][]opsv1alpha1.ProgressStatusDetail,
-	completedCount, expectedCount int32) error {
+func setCurrentProgress(opsRes *OpsResource, current map[string][]opsv1alpha1.ProgressStatusDetail,
+	completedCount, expectedCount int32) {
 	syncCurrentProgressDetails(opsRes, current)
 	opsRes.OpsRequest.Status.Progress = fmt.Sprintf("%d/%d", completedCount, expectedCount)
-	if reflect.DeepEqual(opsRes.OpsRequest.Status, oldOpsRequest.Status) {
-		return nil
-	}
-	patch := client.MergeFromWithOptions(oldOpsRequest, client.MergeFromWithOptimisticLock{})
-	return cli.Status().Patch(reqCtx.Ctx, opsRes.OpsRequest, patch)
 }
 
 func rollingActionGenerationPending(opsRes *OpsResource) bool {

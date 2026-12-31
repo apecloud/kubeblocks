@@ -357,7 +357,6 @@ func clusterOwnerReference(opsRequest *opsv1alpha1.OpsRequest) *metav1.OwnerRefe
 func (r *OpsRequestReconciler) doOpsRequestAction(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
 	// process opsRequest entry function
 	opsRequest := opsRes.OpsRequest
-	before := opsRequest.Status.DeepCopy()
 	res, err := operations.GetOpsManager().Do(reqCtx, r.Client, opsRes)
 	if err != nil {
 		if !apierrors.IsConflict(err) {
@@ -365,13 +364,7 @@ func (r *OpsRequestReconciler) doOpsRequestAction(reqCtx intctrlutil.RequestCtx,
 		}
 		return intctrlutil.ResultToP(intctrlutil.RequeueWithError(err, reqCtx.Log, ""))
 	}
-
-	if res != nil {
-		return res, nil
-	}
-	opsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
-	opsRequest.Status.ClusterGeneration = opsRes.Cluster.Generation
-	return &ctrl.Result{}, operations.PatchOpsProgress(reqCtx.Ctx, r.Client, opsRequest, before)
+	return res, nil
 }
 
 // handleOpsReqDeletedDuringRunning handles the cluster annotation if the OpsRequest is deleted during running.

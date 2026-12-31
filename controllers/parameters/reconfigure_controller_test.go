@@ -355,7 +355,7 @@ var _ = Describe("Reconfigure Controller", func() {
 				Reconfigure: &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload"}}},
 			}}
 		})()).To(Succeed())
-		report := func(result workloads.ReconfigureResult, want, diagnostic string) {
+		report := func(code, want, diagnostic string) {
 			GinkgoHelper()
 			Expect(testapps.GetAndChangeObjStatus(&testCtx, itsKey, func(o *workloads.InstanceSet) {
 				o.Status.ObservedGeneration = o.Generation
@@ -364,7 +364,7 @@ var _ = Describe("Reconfigure Controller", func() {
 					PodName: its.Name + "-0",
 					Configs: []workloads.InstanceConfigStatus{{
 						Name:        configSpecName,
-						Reconfigure: &workloads.ReconfigureStatus{ConfigHash: *target.ConfigHash, Result: result, Message: diagnostic},
+						Reconfigure: &workloads.ReconfigureStatus{ConfigHash: *target.ConfigHash, Error: code, Message: diagnostic},
 					}},
 				}}
 			})()).To(Succeed())
@@ -382,10 +382,11 @@ var _ = Describe("Reconfigure Controller", func() {
 				g.Expect(configItemFailureMessage(&item, "")).To(Equal(item.ReconcileDetail.ErrMessage))
 			})).Should(Succeed())
 		}
-		report(workloads.ReconfigureFailed, parametersv1alpha1.ExecResultActionFailed, "general_log: removal rejected")
+		report("failed", parametersv1alpha1.ExecResultActionFailed, "general_log: removal rejected")
 		By("refreshing a diagnostic even when the execution result does not change")
-		report(workloads.ReconfigureFailed, parametersv1alpha1.ExecResultActionFailed, "general_log: permission denied")
-		report(workloads.ReconfigureUnknown, parametersv1alpha1.ExecResultOutcomeUnknown, "general_log: connection lost")
+		report("failed", parametersv1alpha1.ExecResultActionFailed, "general_log: permission denied")
+		report("timedOut", parametersv1alpha1.ExecResultOutcomeUnknown, "general_log: connection lost")
+		report("futureError", parametersv1alpha1.ExecResultOutcomeUnknown, "general_log: action failed")
 
 		By("clearing the override and applying the concrete template value")
 		Eventually(testapps.GetAndChangeObj(&testCtx, key, func(cp *parametersv1alpha1.ComponentParameter) {
@@ -2146,7 +2147,7 @@ func TestSkippedReload(t *testing.T) {
 			its.Spec.Configs = []workloads.ConfigTemplate{{Name: name, ConfigHash: restored.ConfigHash, Reconfigure: template.Reconfigure, ReconfigureArgs: restored.ReconfigureArgs}}
 			its.Status.InstanceStatus = []workloads.InstanceStatus{
 				{PodName: comp.Name + "-0", Configs: []workloads.InstanceConfigStatus{{Name: name,
-					Reconfigure: &workloads.ReconfigureStatus{ConfigHash: *old.ConfigHash, Result: workloads.ReconfigureFailed}}}},
+					Reconfigure: &workloads.ReconfigureStatus{ConfigHash: *old.ConfigHash, Error: "failed"}}}},
 				{PodName: comp.Name + "-1", Configs: []workloads.InstanceConfigStatus{{Name: name, ConfigHash: restored.ConfigHash}}},
 			}
 			g.Expect(cli.Update(ctx, its)).To(Succeed())
@@ -2336,7 +2337,7 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 	failedHash := target().ConfigHash
 	its.Status.InstanceStatus = []workloads.InstanceStatus{
 		{PodName: "db-mysql-0", UpToDate: true, Configs: []workloads.InstanceConfigStatus{{Name: name, ConfigHash: failedHash}}},
-		{PodName: "db-mysql-1", Configs: []workloads.InstanceConfigStatus{{Name: name, Reconfigure: &workloads.ReconfigureStatus{ConfigHash: *failedHash, Result: workloads.ReconfigureFailed}}}},
+		{PodName: "db-mysql-1", Configs: []workloads.InstanceConfigStatus{{Name: name, Reconfigure: &workloads.ReconfigureStatus{ConfigHash: *failedHash, Error: "failed"}}}},
 	}
 	propagate()
 	if tc.restart || tc.mandatoryRestart {
@@ -2362,7 +2363,7 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 	g.Expect(cm.Annotations[constant.DisableUpgradeInsConfigurationAnnotationKey]).NotTo(Equal("true"))
 	g.Expect(cm.Annotations[constant.LastAppliedConfigAnnotationKey]).To(Equal(string(applied)))
 	its.Status.InstanceStatus[0].UpToDate = false
-	its.Status.InstanceStatus[0].Configs[0] = workloads.InstanceConfigStatus{Name: name, Reconfigure: &workloads.ReconfigureStatus{ConfigHash: *failedHash, Result: workloads.ReconfigureUnknown}}
+	its.Status.InstanceStatus[0].Configs[0] = workloads.InstanceConfigStatus{Name: name, Reconfigure: &workloads.ReconfigureStatus{ConfigHash: *failedHash, Error: "unknown"}}
 	g.Expect(cli.Update(ctx, its)).To(Succeed())
 	unknown := run()
 	g.Expect(unknown.ExecResult).To(Equal("OutcomeUnknown"))
@@ -2397,7 +2398,7 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 		case "failed":
 			its.Status.InstanceStatus[0].Configs[0] = applied
 			its.Status.InstanceStatus[1].Configs[0] = workloads.InstanceConfigStatus{Name: name, Reconfigure: &workloads.ReconfigureStatus{
-				ConfigHash: *target().ConfigHash, Result: workloads.ReconfigureFailed,
+				ConfigHash: *target().ConfigHash, Error: "failed",
 			}}
 			propagate()
 			g.Expect(run().ExecResult).To(Equal("ActionFailed"))

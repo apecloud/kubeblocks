@@ -432,36 +432,42 @@ func TestObserveTargetDiagnostics(t *testing.T) {
 	}
 	ctx.ITS.Spec.Configs = []workloads.ConfigTemplate{{Name: "config", ConfigHash: target.ConfigHash,
 		Reconfigure: action, ReconfigureArgs: target.ReconfigureArgs}}
-	instance := func(pod, hash string, result workloads.ReconfigureResult, message string) workloads.InstanceStatus {
+	instance := func(pod, hash, code, message string) workloads.InstanceStatus {
 		return workloads.InstanceStatus{PodName: pod, Configs: []workloads.InstanceConfigStatus{{
 			Name: "config", Reconfigure: &workloads.ReconfigureStatus{
-				ConfigHash: hash, Result: result, Reason: "internal-reason", Message: message,
+				ConfigHash: hash, Error: code, Message: message,
 			},
 		}}}
 	}
 	ctx.ITS.Status.InstanceStatus = []workloads.InstanceStatus{
-		instance("db-2", "old", workloads.ReconfigureUnknown, "obsolete diagnostic"),
-		instance("db-1", "current", workloads.ReconfigureFailed, " \n"),
-		instance("db-0", "current", workloads.ReconfigureFailed, "option: unknown parameter"),
+		instance("db-2", "old", "unknown", "obsolete diagnostic"),
+		instance("db-1", "current", "failed", " \n"),
+		instance("db-0", "current", "failed", "option: unknown parameter"),
 	}
 	failed := ObserveTarget(ctx, target)
 	g.Expect(failed.Status).To(Equal(parametersv1alpha1.ExecResultActionFailed))
 	g.Expect(failed.Reason).To(Equal("reload failed on db-0: option: unknown parameter; db-1"))
 
-	ctx.ITS.Status.InstanceStatus[2] = instance("db-0", "current", workloads.ReconfigureUnknown, "option: "+strings.Repeat("\u65ad\u5f00", 1000))
+	// An unrecognized error remains unconfirmed even when the message says "failed".
+	ctx.ITS.Status.InstanceStatus[0] = instance("db-2", "current", "futureError", "  action failed\n")
 	mixed := ObserveTarget(ctx, target)
 	g.Expect(mixed.Status).To(Equal(parametersv1alpha1.ExecResultOutcomeUnknown))
-	g.Expect(mixed.Reason).To(ContainSubstring("db-0: option: \u65ad\u5f00"))
-	g.Expect(mixed.Reason).To(HaveSuffix("..., failed on db-1"))
+	g.Expect(mixed.Reason).To(Equal("reload outcome unknown on db-2:   action failed\n, failed on db-0: option: unknown parameter; db-1"))
+
+	ctx.ITS.Status.InstanceStatus[0] = instance("db-2", "current", "timedOut", "option: "+strings.Repeat("\u65ad\u5f00", 1000))
+	mixed = ObserveTarget(ctx, target)
+	g.Expect(mixed.Status).To(Equal(parametersv1alpha1.ExecResultOutcomeUnknown))
+	g.Expect(mixed.Reason).To(ContainSubstring("db-2: option: \u65ad\u5f00"))
+	g.Expect(mixed.Reason).To(HaveSuffix("..., failed on db-0: option: unknown parameter; db-1"))
 	g.Expect(len(mixed.Reason)).To(BeNumerically("<=", 4096))
 	g.Expect(utf8.ValidString(mixed.Reason)).To(BeTrue())
 
 	// Two long addon diagnostics must not crowd out a third affected Pod.
 	long := "option: " + strings.Repeat("\u62d2\u7edd", 168)
 	ctx.ITS.Status.InstanceStatus = []workloads.InstanceStatus{
-		instance("db-2", "current", workloads.ReconfigureFailed, "another: denied"),
-		instance("db-1", "current", workloads.ReconfigureFailed, long),
-		instance("db-0", "current", workloads.ReconfigureFailed, long),
+		instance("db-2", "current", "failed", "another: denied"),
+		instance("db-1", "current", "failed", long),
+		instance("db-0", "current", "failed", long),
 	}
 	group := ObserveTarget(ctx, target)
 	g.Expect(group.Reason).To(ContainSubstring("db-0: option: \u62d2\u7edd"))
@@ -473,8 +479,8 @@ func TestObserveTargetDiagnostics(t *testing.T) {
 	ctx.ClusterComponent.Replicas = 20
 	for i := range 10 {
 		ctx.ITS.Status.InstanceStatus = append(ctx.ITS.Status.InstanceStatus,
-			instance(fmt.Sprintf("db-%d", i), "current", workloads.ReconfigureFailed, long),
-			instance(fmt.Sprintf("db-%d", i+10), "current", workloads.ReconfigureUnknown, long))
+			instance(fmt.Sprintf("db-%d", i), "current", "failed", long),
+			instance(fmt.Sprintf("db-%d", i+10), "current", "unknown", long))
 	}
 	large := ObserveTarget(ctx, target)
 	g.Expect(large.Status).To(Equal(parametersv1alpha1.ExecResultOutcomeUnknown))

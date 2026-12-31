@@ -88,7 +88,7 @@ var _ = Describe("cluster component status transformer", func() {
 		cluster := transCtx.Cluster
 		cluster.Generation = 5
 		cluster.UID = "cluster"
-		newComp := func(name, shard, reason string) *appsv1.Component {
+		newComp := func(name, shard, reason, message string) *appsv1.Component {
 			labels := constant.GetClusterLabels(cluster.Name)
 			if shard != "" {
 				labels[constant.KBAppShardingNameLabelKey] = shard
@@ -103,14 +103,19 @@ var _ = Describe("cluster component status transformer", func() {
 					Phase: appsv1.UpdatingComponentPhase, ObservedGeneration: 2,
 					Conditions: []metav1.Condition{{
 						Type: appsv1.ComponentConditionProgressing, Status: metav1.ConditionTrue,
-						Reason: reason, Message: "reconfigure " + name, ObservedGeneration: 2,
+						Reason: reason, Message: message, ObservedGeneration: 2,
 					}},
 				},
 			}
 		}
-		ordinary := newComp("comp1", "", "ReconfigureFailed")
-		first := newComp("sharding1-0", "sharding1", "ReconfigureResultUnknown")
-		second := newComp("sharding1-1", "sharding1", "ReconfigureFailed")
+		const (
+			ordinaryMessage = "Pod comp1-0, configuration main: Unknown system variable."
+			firstMessage    = "Pod sharding1-0-0, configuration main: Timed out waiting for a response."
+			secondMessage   = "Pod sharding1-1-0, configuration main: Invalid value."
+		)
+		ordinary := newComp("comp1", "", "ReconfigureFailed", ordinaryMessage)
+		first := newComp("sharding1-0", "sharding1", "ReconfigureResultUnknown", firstMessage)
+		second := newComp("sharding1-1", "sharding1", "ReconfigureFailed", secondMessage)
 		ordinary.Status.Message = map[string]string{"existing": "keep"}
 		first.Status.Conditions = append(first.Status.Conditions, metav1.Condition{
 			Type: appsv1.ComponentConditionProvisioningStarted, Status: metav1.ConditionFalse,
@@ -119,19 +124,19 @@ var _ = Describe("cluster component status transformer", func() {
 		transCtx.Client = model.NewGraphClient(&appsutil.MockReader{Objects: []client.Object{ordinary, first, second}})
 		transformer := &clusterComponentStatusTransformer{}
 		Expect(transformer.Transform(transCtx, dag)).To(Succeed())
-		Expect(cluster.Status.Components["comp1"].Message).To(HaveKeyWithValue("Component/"+ordinary.Name, "reconfigure comp1"))
+		Expect(cluster.Status.Components["comp1"].Message).To(HaveKeyWithValue("Component/"+ordinary.Name, ordinaryMessage))
 		Expect(ordinary.Status.Message).To(Equal(map[string]string{"existing": "keep"}))
 		messages := cluster.Status.Shardings["sharding1"].Message
 		Expect(messages["Component/"+first.Name]).To(ContainSubstring("missing image"))
-		Expect(messages["Component/"+first.Name]).To(ContainSubstring("reconfigure sharding1-0"))
-		Expect(messages["Component/"+second.Name]).To(Equal("reconfigure sharding1-1"))
+		Expect(messages["Component/"+first.Name]).To(ContainSubstring(firstMessage))
+		Expect(messages["Component/"+second.Name]).To(Equal(secondMessage))
 
 		ordinary.Annotations[constant.KubeBlocksGenerationKey] = "4"
 		first.Status.Conditions[0].Reason = "WorkloadNotUpdated"
 		Expect(transformer.Transform(transCtx, dag)).To(Succeed())
 		Expect(cluster.Status.Shardings["sharding1"].Message).To(Equal(map[string]string{
 			"Component/" + first.Name:  "missing image",
-			"Component/" + second.Name: "reconfigure sharding1-1",
+			"Component/" + second.Name: secondMessage,
 		}))
 
 		second.Generation++

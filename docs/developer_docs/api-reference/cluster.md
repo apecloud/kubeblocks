@@ -21501,27 +21501,6 @@ Members with different priorities may update together.</p>
 </td>
 </tr></tbody>
 </table>
-<h3 id="workloads.kubeblocks.io/v1.ReconfigureResult">ReconfigureResult
-(<code>string</code> alias)</h3>
-<p>
-(<em>Appears on:</em><a href="#workloads.kubeblocks.io/v1.ReconfigureStatus">ReconfigureStatus</a>)
-</p>
-<div>
-<p>ReconfigureResult distinguishes a confirmed reconfigure action failure from an unknown outcome.</p>
-</div>
-<table>
-<thead>
-<tr>
-<th>Value</th>
-<th>Description</th>
-</tr>
-</thead>
-<tbody><tr><td><p>&#34;Failed&#34;</p></td>
-<td></td>
-</tr><tr><td><p>&#34;Unknown&#34;</p></td>
-<td></td>
-</tr></tbody>
-</table>
 <h3 id="workloads.kubeblocks.io/v1.ReconfigureStatus">ReconfigureStatus
 </h3>
 <p>
@@ -21551,27 +21530,14 @@ string
 </tr>
 <tr>
 <td>
-<code>result</code><br/>
-<em>
-<a href="#workloads.kubeblocks.io/v1.ReconfigureResult">
-ReconfigureResult
-</a>
-</em>
-</td>
-<td>
-<p>Result distinguishes an explicit failure from an unknown outcome.</p>
-</td>
-</tr>
-<tr>
-<td>
-<code>reason</code><br/>
+<code>error</code><br/>
 <em>
 string
 </em>
 </td>
 <td>
-<em>(Optional)</em>
-<p>Reason is a machine-readable cause of the error.</p>
+<p>Error is the error code of the reconfigure action.
+Only &ldquo;failed&rdquo; confirms failure. Any other code indicates an unconfirmed outcome.</p>
 </td>
 </tr>
 <tr>

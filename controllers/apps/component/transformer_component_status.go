@@ -42,6 +42,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	"github.com/apecloud/kubeblocks/pkg/controller/graph"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
+	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
 const (
@@ -509,7 +510,7 @@ func (t *componentStatusTransformer) checkNSetCondition(
 		Message:            message,
 	}
 	if meta.SetStatusCondition(&t.comp.Status.Conditions, cond) {
-		eventRecorder.Event(t.comp, corev1.EventTypeNormal, reason, message)
+		intctrlutil.SendEvent(eventRecorder, t.comp, corev1.EventTypeNormal, reason, message)
 	}
 	return nil
 }
@@ -556,18 +557,26 @@ func (t *componentStatusTransformer) reconfigureDiagnostic() (string, string) {
 			if !matchesReconfigureTarget(&its.Spec, inst.TemplateName, cfg) {
 				continue
 			}
-			switch cfg.Reconfigure.Result {
-			case workloads.ReconfigureFailed:
-				return appsutil.ReasonReconfigureFailed, fmt.Sprintf("Reconfigure action failed for configuration %s.", cfg.Name)
-			case workloads.ReconfigureUnknown:
-				unknown = cfg.Name
+			if cfg.Reconfigure.IsFailed() {
+				return appsutil.ReasonReconfigureFailed, reconfigureMessage(inst.PodName, cfg, "Reconfigure action failed.")
+			}
+			if unknown == "" {
+				unknown = reconfigureMessage(inst.PodName, cfg, "Could not confirm the reconfigure result.")
 			}
 		}
 	}
 	if unknown != "" {
-		return appsutil.ReasonReconfigureResultUnknown, fmt.Sprintf("Could not confirm the reconfigure result for configuration %s.", unknown)
+		return appsutil.ReasonReconfigureResultUnknown, unknown
 	}
 	return "", ""
+}
+
+func reconfigureMessage(podName string, cfg workloads.InstanceConfigStatus, fallback string) string {
+	message := cfg.Reconfigure.Message
+	if message == "" {
+		message = fallback
+	}
+	return intctrlutil.TruncateConditionMessage(fmt.Sprintf("Pod %s, configuration %s: %s", podName, cfg.Name, message))
 }
 
 func (t *componentStatusTransformer) reconcileProgressingCondition(transCtx *componentTransformContext) error {

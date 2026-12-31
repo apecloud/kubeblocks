@@ -400,13 +400,12 @@ func ObserveTarget(ctx Context, target *appsv1.ClusterComponentConfig) Status {
 				// Workloads supplies the user-facing diagnostic. Never reconstruct it
 				// from the arguments or infer the result from the text.
 				detail := inst.PodName
-				if msg := strings.TrimSpace(failure.Message); msg != "" {
-					detail += ": " + msg
+				if strings.TrimSpace(failure.Message) != "" {
+					detail += ": " + failure.Message
 				}
-				switch failure.Result {
-				case workloads.ReconfigureFailed:
+				if failure.IsFailed() {
 					failed = append(failed, detail)
-				case workloads.ReconfigureUnknown:
+				} else {
 					unknown = append(unknown, detail)
 				}
 			} else if ptr.Equal(cfg.ConfigHash, configHash) && (!syncExec || inst.UpToDate) {

@@ -13983,23 +13983,18 @@ spec:
                                 description: ConfigHash identifies the target configuration
                                   for the reconfigure action.
                                 type: string
+                              error:
+                                description: |-
+                                  Error is the error code of the reconfigure action.
+                                  Only "failed" confirms failure. Any other code indicates an unconfirmed outcome.
+                                minLength: 1
+                                type: string
                               message:
                                 description: Message describes the error.
                                 type: string
-                              reason:
-                                description: Reason is a machine-readable cause of
-                                  the error.
-                                type: string
-                              result:
-                                description: Result distinguishes an explicit failure
-                                  from an unknown outcome.
-                                enum:
-                                - Failed
-                                - Unknown
-                                type: string
                             required:
                             - configHash
-                            - result
+                            - error
                             type: object
                         required:
                         - name

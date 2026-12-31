@@ -867,17 +867,17 @@ func TestDirectConfigOverridesUpdateRouting(t *testing.T) {
 		wantCalls []string
 		deleted   bool
 	}{
-		{"source switch preserves other bound reload", func(tpl *workloads.InstanceTemplate) {
+		{"source switch preserves reconfigure on the other mount", func(tpl *workloads.InstanceTemplate) {
 			tpl.Configs[0].Volume.ConfigMapName = "main-new"
 			tpl.Configs[0].ConfigHash = ptr.To("new")
 			tpl.Configs[1].ConfigHash = ptr.To("aux-new")
 			tpl.Configs[1].Restart = ptr.To(true)
 		}, []string{"aux"}, true},
-		{"same mount reload then restart", func(tpl *workloads.InstanceTemplate) {
+		{"reconfigure on the same mount before restart", func(tpl *workloads.InstanceTemplate) {
 			tpl.Configs[0].ConfigHash = ptr.To("new")
 			tpl.Configs[0].Restart = ptr.To(true)
 		}, []string{"main"}, true},
-		{"same mount reload only", func(tpl *workloads.InstanceTemplate) { tpl.Configs[0].ConfigHash = ptr.To("new") }, []string{"main"}, false},
+		{"reconfigure on the same mount without restart", func(tpl *workloads.InstanceTemplate) { tpl.Configs[0].ConfigHash = ptr.To("new") }, []string{"main"}, false},
 		{"removed overrides return to inherited mounts", func(tpl *workloads.InstanceTemplate) { tpl.Configs = nil }, nil, true},
 	}
 	for _, tc := range cases {
@@ -895,7 +895,7 @@ func TestDirectConfigOverridesUpdateRouting(t *testing.T) {
 				runDirectReconciler(t, NewUpdateReconciler(), tree)
 			}
 			if !reflect.DeepEqual(spy.configs, tc.wantCalls) {
-				t.Fatalf("reload calls %v, want %v", spy.configs, tc.wantCalls)
+				t.Fatalf("reconfigure calls %v, want %v", spy.configs, tc.wantCalls)
 			}
 			obj, err := tree.Get(pods[member])
 			if err != nil {
@@ -1005,10 +1005,11 @@ func TestDirectConfigOverrideMemberPlan(t *testing.T) {
 	}
 }
 
-func TestDirectAnyReloadTargetsReportedMember(t *testing.T) {
+func TestDirectAnyReconfigureTargetsReportedMember(t *testing.T) {
 	its, tree, _, member := newDirectConfigFixture(t, "named")
 	spy := installDirectConfigSpy(t)
-	spy.reloadErr = lifecycle.ErrActionFailed
+	// The spy has no agent response. A Go error alone cannot supply its code.
+	spy.reconfigureErr = lifecycle.ErrActionFailed
 	mutateDirectTemplate(t, its, tree, func(tpl *workloads.InstanceTemplate) {
 		cfg := &tpl.Configs[0]
 		cfg.ConfigHash = ptr.To("new")
@@ -1017,7 +1018,7 @@ func TestDirectAnyReloadTargetsReportedMember(t *testing.T) {
 		cfg.Reconfigure = &kbappsv1.Action{
 			TargetPodSelector: kbappsv1.AnyReplica,
 			Exec: &kbappsv1.ExecAction{
-				Command: []string{"reload"}, TargetPodSelector: kbappsv1.OrdinalSelector, MatchingKey: "9",
+				Command: []string{"reconfigure"}, TargetPodSelector: kbappsv1.OrdinalSelector, MatchingKey: "9",
 			},
 		}
 	})
@@ -1031,23 +1032,23 @@ func TestDirectAnyReloadTargetsReportedMember(t *testing.T) {
 	}
 	if !slices.ContainsFunc(status.Configs, func(cfg workloads.InstanceConfigStatus) bool {
 		return cfg.Name == "main" && cfg.ConfigHash == nil && cfg.Reconfigure != nil &&
-			cfg.Reconfigure.ConfigHash == "new" && cfg.Reconfigure.Result == workloads.ReconfigureFailed
+			cfg.Reconfigure.ConfigHash == "new" && cfg.Reconfigure.Error == "unknown" && cfg.Reconfigure.Message == ""
 	}) {
-		t.Fatalf("missing failure on %s: %+v", member, status.Configs)
+		t.Fatalf("missing unconfirmed outcome on %s: %+v", member, status.Configs)
 	}
 }
 
 type directConfigSpy struct {
 	lifecycleCallSpy
-	configs   []string
-	opts      *lifecycle.Options
-	reloadErr error
+	configs        []string
+	opts           *lifecycle.Options
+	reconfigureErr error
 }
 
 func (s *directConfigSpy) UserDefined(_ context.Context, _ client.Reader, opts *lifecycle.Options,
 	_ string, _ *kbappsv1.Action, _ map[string]string) error {
 	s.opts = opts
-	return s.reloadErr
+	return s.reconfigureErr
 }
 
 func (s *directConfigSpy) Reconfigure(_ context.Context, _ client.Reader, _ *lifecycle.Options, params map[string]string) error {
@@ -1066,14 +1067,14 @@ func installDirectConfigSpy(t *testing.T) *directConfigSpy {
 	return spy
 }
 
-func TestDirectLegacyConfigReloadOnUnrelatedMountChange(t *testing.T) {
+func TestDirectLegacyConfigReconfigureOnUnrelatedMountChange(t *testing.T) {
 	its := legacyInstanceStatusSet(1)
 	addConfigAgent(its)
 	its.Spec.Instances = nil
 	its.Spec.FlatInstanceOrdinal = false
 	its.Spec.PodUpdatePolicy = kbappsv1.PreferInPlacePodUpdatePolicyType
 	its.Spec.PodUpgradePolicy = kbappsv1.PreferInPlacePodUpdatePolicyType
-	action := &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reload"}}}
+	action := &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reconfigure"}}}
 	its.Spec.LifecycleActions = &workloads.LifecycleActions{Switchover: action}
 	its.Spec.Configs = []workloads.ConfigTemplate{{Name: "aux", ConfigHash: ptr.To("aux-old"), Reconfigure: action, Parameters: map[string]string{"id": "aux"}}}
 	its.Spec.Template.Spec.Volumes = []corev1.Volume{
@@ -1099,6 +1100,7 @@ func TestDirectLegacyConfigReloadOnUnrelatedMountChange(t *testing.T) {
 		t.Fatalf("fixture created %d pods", len(objects))
 	}
 	pod := objects[0].(*corev1.Pod)
+	pod.Status.PodIP = "127.0.0.1"
 	pod.Status.Phase = corev1.PodRunning
 	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 	run(NewStatusReconciler())
@@ -1117,11 +1119,11 @@ func TestDirectLegacyConfigReloadOnUnrelatedMountChange(t *testing.T) {
 		t.Fatal("changed ConfigMap source did not recreate member")
 	}
 	if !reflect.DeepEqual(spy.configs, []string{"aux"}) {
-		t.Fatalf("reloads=%v want inherited aux reload before restart", spy.configs)
+		t.Fatalf("reconfigure calls=%v, want inherited aux action before restart", spy.configs)
 	}
 }
 
-func TestDirectConfigRollbackPreservesExplicitSameMountReload(t *testing.T) {
+func TestDirectConfigRollbackPreservesExplicitSameMountReconfigure(t *testing.T) {
 	for _, layout := range []string{"named", "compressed flat"} {
 		t.Run(layout, func(t *testing.T) {
 			its, tree, pods, member := newDirectConfigFixture(t, layout)
@@ -1184,7 +1186,7 @@ func TestDirectConfigSourceChangePolicyBoundaries(t *testing.T) {
 	}
 }
 
-func TestDirectConfigRollbackPreservesInheritedSameMountReload(t *testing.T) {
+func TestDirectConfigRollbackPreservesInheritedSameMountReconfigure(t *testing.T) {
 	for _, layout := range []string{"named", "compressed flat"} {
 		t.Run(layout, func(t *testing.T) {
 			its, tree, pods, member := newDirectConfigFixture(t, layout)
@@ -1206,6 +1208,7 @@ func TestDirectConfigRollbackPreservesInheritedSameMountReload(t *testing.T) {
 				t.Fatal("starting member creation failed")
 			}
 			pod := obj.(*corev1.Pod)
+			pod.Status.PodIP = "127.0.0.1"
 			pod.Status.Phase = corev1.PodRunning
 			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 			if pod.Spec.Volumes[0].ConfigMap.Name != "main-a" || pod.Spec.Volumes[1].ConfigMap.Name != "aux" {
@@ -1247,7 +1250,7 @@ func TestDirectConfigRollbackPreservesInheritedSameMountReload(t *testing.T) {
 				t.Fatal("replacement did not start with desired config hashes")
 			}
 			if !reflect.DeepEqual(spy.configs, []string{"global-aux"}) {
-				t.Fatalf("reloads=%v; want inherited B reload for overridden member before restart", spy.configs)
+				t.Fatalf("reconfigure calls=%v, want inherited B action for overridden member before restart", spy.configs)
 			}
 		})
 	}

@@ -1205,13 +1205,13 @@ func setInstanceStatusForTest(tree *kubebuilderx.ObjectTree, its *workloads.Inst
 
 func TestConfigObservationDuringInstanceHandoff(t *testing.T) {
 	its, tree, instances := newITS2InstanceStatusFixture(t, []workloads.ConfigTemplate{
-		{Name: "main", ConfigHash: ptr.To("A"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reload"}}}},
+		{Name: "main", ConfigHash: ptr.To("A"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reconfigure"}}}},
 		{Name: "other", ConfigHash: ptr.To("unchanged")},
 	})
 	inst := instances["demo-0"]
 	inst.Status.UpToDate = false
 	inst.Status.Configs[0] = workloads.InstanceConfigStatus{
-		Name: "main", Reconfigure: &workloads.ReconfigureStatus{ConfigHash: "A", Result: workloads.ReconfigureFailed},
+		Name: "main", Reconfigure: &workloads.ReconfigureStatus{ConfigHash: "A", Error: "failed"},
 	}
 	// The parent handed off B, but the child still reports its observation of A.
 	its.Generation++

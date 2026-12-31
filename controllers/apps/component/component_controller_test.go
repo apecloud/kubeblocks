@@ -2836,7 +2836,7 @@ var _ = Describe("Component Controller", func() {
 					PodName: its.Name + "-0",
 					Configs: []workloads.InstanceConfigStatus{{
 						Name: fileTemplate, Reconfigure: &workloads.ReconfigureStatus{
-							ConfigHash: "first-reconfigure", Result: workloads.ReconfigureFailed,
+							ConfigHash: "first-reconfigure", Error: "failed", Message: "Unknown system variable.",
 						},
 					}},
 				}}
@@ -2845,7 +2845,7 @@ var _ = Describe("Component Controller", func() {
 				progress := meta.FindStatusCondition(comp.Status.Conditions, kbappsv1.ComponentConditionProgressing)
 				g.Expect(progress).NotTo(BeNil())
 				g.Expect(progress.Reason).To(Equal("ReconfigureFailed"))
-				g.Expect(progress.Message).To(ContainSubstring(fileTemplate))
+				g.Expect(progress.Message).To(Equal("Pod " + initial.Name + "-0, configuration " + fileTemplate + ": Unknown system variable."))
 			})).Should(Succeed())
 
 			updateConfig("skip-reconfigure", false, nil, "")

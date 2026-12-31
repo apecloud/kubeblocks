@@ -486,7 +486,7 @@ func (a *kbagent) serverEndpoint(pod *corev1.Pod) (string, int32, error) {
 func (a *kbagent) formatError(lfa lifecycleAction, rsp proto.ActionResponse, podName string) error {
 	wrapError := func(err error) error {
 		wrapped := errors.Wrapf(err, "action: %s, executed on pod: %s, error: %s", lfa.name(), podName, rsp.Message)
-		return &actionError{error: wrapped, message: rsp.Message}
+		return &actionError{error: wrapped, code: rsp.Error, message: rsp.Message}
 	}
 	err := proto.Type2Error(rsp.Error)
 	switch {

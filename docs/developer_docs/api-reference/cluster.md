@@ -19679,8 +19679,8 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>ConfigHash identifies the applied configuration. It is omitted while the applied
-configuration cannot be confirmed.</p>
+<p>ConfigHash identifies the configuration observed as applied to the instance.
+It is omitted when the applied configuration cannot be confirmed.</p>
 </td>
 </tr>
 <tr>
@@ -19694,8 +19694,7 @@ ReconfigureStatus
 </td>
 <td>
 <em>(Optional)</em>
-<p>Reconfigure reports a failure or an unknown outcome of the synchronous reconfigure action
-for the current target. It is cleared when the action succeeds or the target changes.
+<p>Reconfigure reports a failure or an unknown outcome of a reconfigure action.
 Its absence alone does not indicate that the configuration has been applied.</p>
 </td>
 </tr>
@@ -21077,7 +21076,7 @@ bool
 </td>
 <td>
 <em>(Optional)</em>
-<p>Represents the config status observed from the running pod of this instance.</p>
+<p>Configs represents the configuration status of this instance.</p>
 </td>
 </tr>
 </tbody>

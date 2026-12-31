@@ -153,7 +153,8 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 			break
 		}
 
-		updatePolicy, specUpdatePolicy, recreateReason, err := getPodUpdatePolicy(its, pod, nameToTemplateMap[pod.Name])
+		template := nameToTemplateMap[pod.Name]
+		updatePolicy, specUpdatePolicy, recreateReason, err := getPodUpdatePolicy(its, pod, template)
 		if err != nil {
 			return kubebuilderx.Continue, err
 		}
@@ -172,26 +173,16 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 			recreateReason = "the API required"
 		}
 
-		desiredPod, err := buildInstancePodByTemplateForUpdate(pod, nameToTemplateMap[pod.Name], its)
+		desiredPod, err := buildInstancePodByTemplateForUpdate(pod, template, its)
 		if err != nil {
 			return kubebuilderx.Continue, err
 		}
-		mounted := instancetemplate.ConfigsForMountedVolumes(nameToTemplateMap[pod.Name].Configs, pod, desiredPod)
-		pending, err := workloadctrl.ConfigsToUpdate(mounted, pod)
-		if err != nil {
-			return kubebuilderx.Continue, err
+		configPending, res, err := r.reconfigure(tree, its, pod, desiredPod, template.Configs, oldPodList, updatePolicy)
+		if err != nil || res != kubebuilderx.Continue {
+			return res, err
 		}
-		if len(pending) > 0 {
-			if res, err := workloadctrl.CheckReloadTargets(pending, oldPodList); err != nil || res != kubebuilderx.Continue {
-				return res, err
-			}
-			res, err := r.reconfigure(tree, its, pod, pending, updatePolicy == recreatePolicy)
-			if err != nil || res != kubebuilderx.Continue {
-				return res, err
-			}
-			if updatePolicy == noOpsPolicy {
-				updatingPods++
-			}
+		if configPending && updatePolicy == noOpsPolicy {
+			updatingPods++
 		}
 
 		switch updatePolicy {
@@ -299,8 +290,17 @@ func (r *updateReconciler) isPodCanBeUpdated(tree *kubebuilderx.ObjectTree, its 
 	return true, false
 }
 
-func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet, pod *corev1.Pod,
-	pending []workloads.ConfigTemplate, recreate bool) (kubebuilderx.Result, error) {
+func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet, pod, desiredPod *corev1.Pod,
+	configs []workloads.ConfigTemplate, pods []*corev1.Pod, policy podUpdatePolicy) (bool, kubebuilderx.Result, error) {
+	mounted := instancetemplate.ConfigsForMountedVolumes(configs, pod, desiredPod)
+	pending, err := workloadctrl.ConfigsToUpdate(mounted, pod)
+	if err != nil || len(pending) == 0 {
+		return false, kubebuilderx.Continue, err
+	}
+	if res, err := workloadctrl.CheckReloadTargets(pending, pods); err != nil || res != kubebuilderx.Continue {
+		return true, res, err
+	}
+
 	var observed *[]workloads.InstanceConfigStatus
 	if status := its.FindInstanceStatus(pod.Name); status != nil {
 		observed = &status.Configs
@@ -313,7 +313,8 @@ func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, its *workl
 		itsCopy.Spec.LifecycleActions.Reconfigure = action
 		return newLifecycleAction(itsCopy, tree, pod)
 	}
-	return workloadctrl.ReconcileConfigs(tree, pod, pending, recreate, observed, newAction)
+	res, err := workloadctrl.ReconcileConfigs(tree, pod, pending, policy == recreatePolicy, observed, newAction)
+	return true, res, err
 }
 
 func (r *updateReconciler) switchover(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet, pod *corev1.Pod) error {

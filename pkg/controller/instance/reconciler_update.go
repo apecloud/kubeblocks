@@ -146,16 +146,9 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 			updatePolicy = recreatePolicy
 		}
 
-		mounted := instancetemplate.ConfigsForMountedVolumes(inst.Spec.Configs, pod, desiredPod)
-		pending, err := workloadctrl.ConfigsToUpdate(mounted, pod)
-		if err != nil {
-			return kubebuilderx.Continue, err
-		}
-		if len(pending) > 0 {
-			res, err := r.reconfigure(tree, inst, pod, pending, updatePolicy == recreatePolicy)
-			if err != nil || res != kubebuilderx.Continue {
-				return res, err
-			}
+		res, err := r.reconfigure(tree, inst, pod, desiredPod, updatePolicy)
+		if err != nil || res != kubebuilderx.Continue {
+			return res, err
 		}
 
 		switch updatePolicy {
@@ -201,8 +194,14 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 	return kubebuilderx.Continue, nil
 }
 
-func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, inst *workloads.Instance, pod *corev1.Pod,
-	pending []workloads.ConfigTemplate, recreate bool) (kubebuilderx.Result, error) {
+func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, inst *workloads.Instance, pod, desiredPod *corev1.Pod,
+	policy podUpdatePolicy) (kubebuilderx.Result, error) {
+	mounted := instancetemplate.ConfigsForMountedVolumes(inst.Spec.Configs, pod, desiredPod)
+	pending, err := workloadctrl.ConfigsToUpdate(mounted, pod)
+	if err != nil || len(pending) == 0 {
+		return kubebuilderx.Continue, err
+	}
+
 	newAction := func(action *kbappsv1.Action) (lifecycle.Lifecycle, error) {
 		instCopy := inst.DeepCopy()
 		if instCopy.Spec.LifecycleActions == nil {
@@ -212,7 +211,7 @@ func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, inst *work
 
 		return newLifecycleAction(instCopy, []*corev1.Pod{pod}, pod)
 	}
-	return workloadctrl.ReconcileConfigs(tree, pod, pending, recreate, &inst.Status.Configs, newAction)
+	return workloadctrl.ReconcileConfigs(tree, pod, pending, policy == recreatePolicy, &inst.Status.Configs, newAction)
 }
 
 func (r *updateReconciler) switchover(tree *kubebuilderx.ObjectTree, inst *workloads.Instance, pod *corev1.Pod) error {

@@ -204,7 +204,9 @@ func TestCurrentReloadError(t *testing.T) {
 	if got := ConfigStatusWithErrors(desired, nil, previous); len(got) != 0 {
 		t.Fatalf("published B error for C: %+v", got)
 	}
-	if got := ConfigStatusForTarget(nil, previous); len(got) != 0 {
+	inst := &workloadsv1.Instance{}
+	inst.Status.Configs = previous
+	if got := ConfigsFromInstance(inst, nil); len(got) != 0 {
 		t.Fatalf("retained removed target: %+v", got)
 	}
 }

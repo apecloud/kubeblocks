@@ -79,14 +79,25 @@ func readConfigHashes(pod *corev1.Pod) (map[string]string, error) {
 	return hashes, nil
 }
 
-func invalidateConfigHashes(hashes map[string]string, configs []workloadsv1.ConfigTemplate) bool {
+// Withdraw both the Pod hashes and their status observations before the first
+// action, since a batch can fail after changing some values.
+func invalidateConfigHashes(hashes map[string]string, configs []workloadsv1.ConfigTemplate, observed *[]workloadsv1.InstanceConfigStatus) bool {
 	before := len(hashes)
 	for _, config := range configs {
 		if synchronousReload(config) {
 			delete(hashes, config.Name)
 		}
 	}
-	return len(hashes) != before
+	if len(hashes) == before {
+		return false
+	}
+	if observed != nil {
+		*observed = slices.DeleteFunc(*observed, func(status workloadsv1.InstanceConfigStatus) bool {
+			_, applied := hashes[status.Name]
+			return status.ConfigHash != nil && !applied
+		})
+	}
+	return true
 }
 
 // ConfigsFromPod returns only configurations with an applied hash.
@@ -157,12 +168,7 @@ func ReconcileConfigs(tree *kubebuilderx.ObjectTree, pod *corev1.Pod, pending []
 		if err != nil {
 			return kubebuilderx.Continue, err
 		}
-		// A batch can fail after changing some values. Commit invalidation
-		// before the first call, even when the old Pod is due for replacement.
-		if invalidateConfigHashes(hashes, configs) {
-			if observed != nil {
-				discardInvalidated(observed, hashes)
-			}
+		if invalidateConfigHashes(hashes, configs, observed) {
 			return updateConfigHashes(tree, pod, hashes)
 		}
 	}
@@ -420,11 +426,14 @@ func ConfigStatusWithErrors(desired []workloadsv1.ConfigTemplate, applied, previ
 	return result
 }
 
-// ConfigStatusForTarget excludes errors from an Instance that still has the previous target.
-func ConfigStatusForTarget(desired []workloadsv1.ConfigTemplate, observed []workloadsv1.InstanceConfigStatus) []workloadsv1.InstanceConfigStatus {
+// ConfigsFromInstance keeps observed hashes and only errors for the desired target.
+func ConfigsFromInstance(inst, desired *workloadsv1.Instance) []workloadsv1.InstanceConfigStatus {
+	if intctrlutil.IsInstanceTerminating(inst) {
+		return nil
+	}
 	var result []workloadsv1.InstanceConfigStatus
-	for _, status := range observed {
-		if status.Reconfigure == nil || matchesTarget(desired, status) {
+	for _, status := range inst.Status.Configs {
+		if status.Reconfigure == nil || (desired != nil && matchesTarget(desired.Spec.Configs, status)) {
 			result = append(result, status)
 		}
 	}
@@ -443,15 +452,6 @@ func matchesTarget(desired []workloadsv1.ConfigTemplate, status workloadsv1.Inst
 func sortConfigs(configs []workloadsv1.InstanceConfigStatus) {
 	slices.SortFunc(configs, func(a, b workloadsv1.InstanceConfigStatus) int {
 		return strings.Compare(a.Name, b.Name)
-	})
-}
-
-// The Pod update commits before the owner's status. Withdraw the corresponding
-// observations in that same pass, even if a later action result cannot be saved.
-func discardInvalidated(observed *[]workloadsv1.InstanceConfigStatus, hashes map[string]string) {
-	*observed = slices.DeleteFunc(*observed, func(status workloadsv1.InstanceConfigStatus) bool {
-		_, applied := hashes[status.Name]
-		return status.ConfigHash != nil && !applied
 	})
 }
 

@@ -1293,6 +1293,30 @@ func validateContinuousBackup(backup *dpv1alpha1.Backup, reqCtx intctrlutil.Requ
 		Namespace: backup.Namespace}, backupSchedule); err != nil {
 		return err
 	}
+	matched := false
+	allRunning := true
+	for i := range backupSchedule.Spec.Schedules {
+		schedulePolicy := &backupSchedule.Spec.Schedules[i]
+		if schedulePolicy.BackupMethod != backup.Spec.BackupMethod {
+			continue
+		}
+		matched = true
+		scheduleStatus, ok := backupSchedule.Status.Schedules[schedulePolicy.GetScheduleName()]
+		if !ok || scheduleStatus.Phase != dpv1alpha1.ScheduleRunning {
+			allRunning = false
+		}
+		if ok && scheduleStatus.Phase == dpv1alpha1.ScheduleFailed {
+			if scheduleStatus.FailureReason != "" {
+				return fmt.Errorf("create continuous backup by failed backupschedule %s/%s: %s",
+					backupSchedule.Namespace, backupSchedule.Name, scheduleStatus.FailureReason)
+			}
+			return fmt.Errorf("create continuous backup by failed backupschedule %s/%s",
+				backupSchedule.Namespace, backupSchedule.Name)
+		}
+	}
+	if matched && allRunning {
+		return nil
+	}
 	if backupSchedule.Status.Phase != dpv1alpha1.BackupSchedulePhaseAvailable {
 		return fmt.Errorf("create continuous backup by failed backupschedule %s/%s",
 			backupSchedule.Namespace, backupSchedule.Name)

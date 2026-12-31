@@ -58,53 +58,76 @@ type Scheduler struct {
 }
 
 func (s *Scheduler) Schedule() error {
+	s.BackupSchedule.Status.Schedules = nil
 	if err := s.validate(); err != nil {
 		return err
 	}
 
-	for i := range s.BackupSchedule.Spec.Schedules {
-		if err := s.handleSchedulePolicy(i); err != nil {
-			return err
+	schedules := s.BackupSchedule.Spec.Schedules
+	scheduleStatuses := make(map[string]dpv1alpha1.ScheduleStatus, len(schedules))
+	var scheduleErr, requeueErr error
+	for i := range schedules {
+		schedulePolicy := &schedules[i]
+		name := schedulePolicy.GetScheduleName()
+		if err := s.validateSchedulePolicy(schedulePolicy); err != nil {
+			scheduleStatuses[name] = dpv1alpha1.ScheduleStatus{
+				Phase:         dpv1alpha1.ScheduleFailed,
+				FailureReason: err.Error(),
+			}
+			if scheduleErr == nil {
+				scheduleErr = err
+			}
+			continue
+		}
+		err := s.handleSchedulePolicy(i)
+		if err == nil {
+			scheduleStatuses[name] = dpv1alpha1.ScheduleStatus{Phase: dpv1alpha1.ScheduleRunning}
+			continue
+		}
+		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeRequeue) {
+			scheduleStatuses[name] = dpv1alpha1.ScheduleStatus{Phase: dpv1alpha1.ScheduleRunning}
+			if requeueErr == nil {
+				requeueErr = err
+			}
+			continue
+		}
+		scheduleStatuses[name] = dpv1alpha1.ScheduleStatus{
+			Phase:         dpv1alpha1.ScheduleFailed,
+			FailureReason: err.Error(),
+		}
+		if scheduleErr == nil {
+			scheduleErr = err
 		}
 	}
-	return nil
+	s.BackupSchedule.Status.Schedules = scheduleStatuses
+	if scheduleErr != nil {
+		return scheduleErr
+	}
+	return requeueErr
 }
 
 // validate validates the backup schedule.
 func (s *Scheduler) validate() error {
-	methodInBackupPolicy := func(name string) *dpv1alpha1.BackupMethod {
-		for i, method := range s.BackupPolicy.Spec.BackupMethods {
-			if method.Name == name {
-				return &s.BackupPolicy.Spec.BackupMethods[i]
-			}
-		}
-		return nil
-	}
+	return dputils.ValidateScheduleNames(s.BackupSchedule.Spec.Schedules)
+}
 
-	// validate schedule names
-	if err := dputils.ValidateScheduleNames(s.BackupSchedule.Spec.Schedules); err != nil {
-		return err
+func (s *Scheduler) validateSchedulePolicy(schedulePolicy *dpv1alpha1.SchedulePolicy) error {
+	method := dputils.GetBackupMethodByName(schedulePolicy.BackupMethod, s.BackupPolicy)
+	if method == nil {
+		// backup method name is not in backup policy
+		return fmt.Errorf("backup method %s is not in backup policy %s/%s",
+			schedulePolicy.BackupMethod, s.BackupPolicy.Namespace, s.BackupPolicy.Name)
 	}
-
-	for _, sp := range s.BackupSchedule.Spec.Schedules {
-		method := methodInBackupPolicy(sp.BackupMethod)
-		if method == nil {
-			// backup method name is not in backup policy
-			return fmt.Errorf("backup method %s is not in backup policy %s/%s",
-				sp.BackupMethod, s.BackupPolicy.Namespace, s.BackupPolicy.Name)
+	// validate schedule parameters
+	if len(method.ActionSetName) > 0 && len(schedulePolicy.Parameters) > 0 {
+		actionSet, err := dputils.GetActionSetByName(s.RequestCtx, s.Client, method.ActionSetName)
+		if err != nil {
+			return err
 		}
-		// validate schedule parameters
-		if len(method.ActionSetName) > 0 && len(sp.Parameters) > 0 {
-			actionSet, err := dputils.GetActionSetByName(s.RequestCtx, s.Client, method.ActionSetName)
-			if err != nil {
-				return err
-			}
-			if err := dputils.ValidateParameters(actionSet, sp.Parameters, true); err != nil {
-				return fmt.Errorf("fails to validate parameters of backupMethod %s: %v", sp.BackupMethod, err)
-			}
+		if err := dputils.ValidateParameters(actionSet, schedulePolicy.Parameters, true); err != nil {
+			return fmt.Errorf("fails to validate parameters of backupMethod %s: %v", schedulePolicy.BackupMethod, err)
 		}
 	}
-
 	return nil
 }
 
@@ -470,7 +493,10 @@ func (s *Scheduler) reconfigure(schedulePolicy *dpv1alpha1.SchedulePolicy) error
 	updateParameterPairs := string(updateParameterPairsBytes)
 	if updateParameterPairs == lastAppliedConfigsMap[schedulePolicy.BackupMethod] {
 		// reconcile the config job if finished
-		return s.reconcileReconfigure(s.BackupSchedule)
+		return s.reconcileReconfigure(s.BackupSchedule, reconfigureFilter{
+			method:     schedulePolicy.BackupMethod,
+			parameters: parameters,
+		})
 	}
 	targets := dputils.GetBackupTargets(s.BackupPolicy, dputils.GetBackupMethodByName(schedulePolicy.BackupMethod, s.BackupPolicy))
 	if len(targets) == 0 {
@@ -500,6 +526,7 @@ func (s *Scheduler) reconfigure(schedulePolicy *dpv1alpha1.SchedulePolicy) error
 			Namespace: s.BackupSchedule.Namespace,
 			Labels: map[string]string{
 				dptypes.BackupScheduleLabelKey: s.BackupSchedule.Name,
+				dptypes.BackupMethodLabelKey:   schedulePolicy.BackupMethod,
 			},
 		},
 		Spec: opsv1alpha1.OpsRequestSpec{
@@ -540,12 +567,27 @@ func (s *Scheduler) reconfigure(schedulePolicy *dpv1alpha1.SchedulePolicy) error
 	return intctrlutil.NewErrorf(intctrlutil.ErrorTypeRequeue, "requeue to waiting for ops %s finished.", ops.Name)
 }
 
-func (s *Scheduler) reconcileReconfigure(backupSchedule *dpv1alpha1.BackupSchedule) error {
+type reconfigureFilter struct {
+	method     string
+	parameters []opsv1alpha1.ParameterPair
+}
+
+func (s *Scheduler) reconcileReconfigure(backupSchedule *dpv1alpha1.BackupSchedule,
+	filter reconfigureFilter) error {
 	opsList := opsv1alpha1.OpsRequestList{}
 	if err := s.Client.List(s.Ctx, &opsList,
 		client.InNamespace(backupSchedule.Namespace),
 		client.MatchingLabels{dptypes.BackupScheduleLabelKey: backupSchedule.Name}); err != nil {
 		return err
+	}
+	if filter.method != "" || len(filter.parameters) > 0 {
+		filtered := opsList.Items[:0]
+		for i := range opsList.Items {
+			if opsRequestMatchesReconfigure(&opsList.Items[i], filter) {
+				filtered = append(filtered, opsList.Items[i])
+			}
+		}
+		opsList.Items = filtered
 	}
 	if len(opsList.Items) > 0 {
 		sort.Slice(opsList.Items, func(i, j int) bool {
@@ -560,6 +602,21 @@ func (s *Scheduler) reconcileReconfigure(backupSchedule *dpv1alpha1.BackupSchedu
 		}
 	}
 	return nil
+}
+
+func opsRequestMatchesReconfigure(ops *opsv1alpha1.OpsRequest, filter reconfigureFilter) bool {
+	if filter.method != "" {
+		if method, ok := ops.Labels[dptypes.BackupMethodLabelKey]; ok {
+			return method == filter.method
+		}
+	}
+	// shortcut: pre-upgrade OpsRequests have no backup-method label and are matched only by parameters, which is ambiguous when two methods reconfigure with identical parameters; remove the fallback once pre-upgrade OpsRequests are no longer reconciled.
+	for i := range ops.Spec.Reconfigures {
+		if reflect.DeepEqual(ops.Spec.Reconfigures[i].Parameters, filter.parameters) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Scheduler) buildCheckCommand(schedulePolicy *dpv1alpha1.SchedulePolicy) (string, error) {

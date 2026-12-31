@@ -132,9 +132,9 @@ var _ = Describe("VerticalScaling OpsRequest", func() {
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
 
 			By("test vertical scale action function")
-			vsHandler := verticalScalingHandler{}
-			Expect(vsHandler.Action(reqCtx, k8sClient, opsRes)).Should(Succeed())
-			_, _, err = vsHandler.ReconcileAction(reqCtx, k8sClient, opsRes)
+			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
+			Expect(err).ShouldNot(HaveOccurred())
+			_, err = GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
 			return opsRes
 		}
@@ -258,10 +258,6 @@ var _ = Describe("VerticalScaling OpsRequest", func() {
 			}
 			By("mock ops running")
 			mockComponentIsOperating(opsRes.Cluster, appsv1.UpdatingComponentPhase, defaultCompName)
-			Expect(testapps.ChangeObjStatus(&testCtx, opsRes.OpsRequest, func() {
-				opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
-				opsRes.OpsRequest.Status.ClusterGeneration = opsRes.Cluster.Generation
-			})).ShouldNot(HaveOccurred())
 			Expect(opsRes.OpsRequest.Status.Progress).Should(Equal("0/3"))
 
 			By("publishing one applied instance")

@@ -21,15 +21,13 @@ package operations
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"reflect"
 	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
@@ -51,36 +49,19 @@ func (e *WaitForClusterPhaseErr) Error() string {
 	return fmt.Sprintf("wait for cluster %s to reach phase %v, current status is :%s", e.clusterName, e.expectedPhase, e.currentPhase)
 }
 
-// PatchOpsProgress records work already dispatched by Action or ReconcileAction.
-// Guard the request and its execution phase without making an unrelated label
-// update cause a second Backup or Switchover. Leave conditions and results alone.
-func PatchOpsProgress(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest, before *opsv1alpha1.OpsRequestStatus) error {
-	after := &ops.Status
-	componentsChanged := !reflect.DeepEqual(before.Components, after.Components)
-	if before.Phase == after.Phase && before.Progress == after.Progress && !componentsChanged {
+// patchOpsProgress saves confirmed work even if the handler returned an error.
+// A failed write must stop this pass before any terminal result is published.
+func patchOpsProgress(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest, old *opsv1alpha1.OpsRequestStatus) error {
+	if old.Phase == ops.Status.Phase && old.Progress == ops.Status.Progress &&
+		apiequality.Semantic.DeepEqual(old.Components, ops.Status.Components) {
 		return nil
 	}
-	patch := []map[string]any{
-		{"op": "test", "path": "/metadata/uid", "value": ops.UID},
-		{"op": "test", "path": "/status/phase", "value": before.Phase},
-		{"op": "test", "path": "/status/progress", "value": before.Progress},
-	}
-	if before.Phase != after.Phase {
-		patch = append(patch,
-			map[string]any{"op": "replace", "path": "/status/phase", "value": after.Phase},
-			map[string]any{"op": "add", "path": "/status/clusterGeneration", "value": after.ClusterGeneration})
-	}
-	if before.Progress != after.Progress {
-		patch = append(patch, map[string]any{"op": "add", "path": "/status/progress", "value": after.Progress})
-	}
-	if componentsChanged {
-		patch = append(patch, map[string]any{"op": "add", "path": "/status/components", "value": after.Components})
-	}
-	data, err := json.Marshal(patch)
-	if err != nil {
-		return err
-	}
-	return cli.Status().Patch(ctx, ops, client.RawPatch(types.JSONPatchType, data))
+
+	// Use the version returned by any guarded write during Action.
+	before := *ops
+	before.Status = *old
+	patch := client.MergeFromWithOptions(&before, client.MergeFromWithOptimisticLock{})
+	return cli.Status().Patch(ctx, ops, patch)
 }
 
 // PatchOpsStatusWithOpsDeepCopy patches OpsRequest.status with the deepCopy opsRequest.

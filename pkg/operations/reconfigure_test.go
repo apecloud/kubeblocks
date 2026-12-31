@@ -185,11 +185,8 @@ parameter: {
 			_, err := GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
-			before := opsRes.OpsRequest.DeepCopy()
 			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
-			Expect(k8sClient.Status().Patch(ctx, opsRes.OpsRequest, client.MergeFrom(before))).To(Succeed())
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsRunningPhase))
 			Expect(testCtx.Cli.Get(ctx, client.ObjectKeyFromObject(opsRes.OpsRequest), opsRes.OpsRequest)).Should(Succeed())
 
@@ -257,11 +254,8 @@ parameter: {
 			_, err := GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
-			before := opsRes.OpsRequest.DeepCopy()
 			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
-			Expect(k8sClient.Status().Patch(ctx, opsRes.OpsRequest, client.MergeFrom(before))).To(Succeed())
 			Eventually(testapps.CheckObj(&testCtx, client.ObjectKeyFromObject(componentParameter), func(g Gomega, cp *parametersv1alpha1.ComponentParameter) {
 				g.Expect(cp.Spec.Desired).ShouldNot(BeNil())
 				g.Expect(cp.Spec.Desired.Assignments).Should(HaveKeyWithValue("maxmemory-samples", pointer.String("0")))
@@ -494,6 +488,12 @@ func TestReconfigureRestoresConfirmedChangesAfterRollbackConflict(t *testing.T) 
 		}}).Build()
 	resource := &OpsResource{OpsRequest: ops, Cluster: cluster}
 	reqCtx := intctrlutil.RequestCtx{Ctx: ctx}
+	if phase, _, err := (&reconfigureAction{}).ReconcileAction(reqCtx, cli, resource); err != nil || phase != opsv1alpha1.OpsRunningPhase {
+		t.Fatalf("record rejection: phase = %q, error = %v", phase, err)
+	}
+	if err := cli.Status().Update(ctx, ops); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := (&reconfigureAction{}).ReconcileAction(reqCtx, cli, resource); !apierrors.IsConflict(err) {
 		t.Fatalf("rollback error = %v, want conflict", err)
 	}

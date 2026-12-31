@@ -100,6 +100,8 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 		return intctrlutil.ResultToP(intctrlutil.Reconciled())
 	}
 
+	// Target checks may initialize progress before Action runs.
+	before := opsRequest.Status.DeepCopy()
 	stopped, err := checkOpsTargets(reqCtx, cli, opsRes)
 	if stopped != "" {
 		return &ctrl.Result{}, patchValidateErrorCondition(reqCtx.Ctx, cli, opsRes, stoppedTargetMessage(opsRequest, stopped))
@@ -117,6 +119,13 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 			return nil, err
 		}
 		err = opsBehaviour.OpsHandler.Action(reqCtx, cli, opsRes)
+		if err == nil {
+			opsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
+			opsRequest.Status.ClusterGeneration = opsRes.Cluster.Generation
+		}
+		if patchErr := patchOpsProgress(reqCtx.Ctx, cli, opsRequest, before); patchErr != nil {
+			return nil, patchErr
+		}
 	}
 	if err != nil {
 		// patch the status.phase to Failed when the error is Fatal, which means the operation is failed and there is no need to retry
@@ -128,7 +137,7 @@ func (opsMgr *OpsManager) Do(reqCtx intctrlutil.RequestCtx, cli client.Client, o
 		}
 		return nil, err
 	}
-	return nil, nil
+	return &ctrl.Result{}, nil
 }
 
 func (opsMgr *OpsManager) doPreConditionAndTransPhaseToCreating(reqCtx intctrlutil.RequestCtx,
@@ -247,7 +256,11 @@ func (opsMgr *OpsManager) Reconcile(reqCtx intctrlutil.RequestCtx, cli client.Cl
 			return requeueAfter, err
 		}
 	}
+	before := opsRequest.Status.DeepCopy()
 	opsRequestPhase, requeueAfter, err = opsBehaviour.OpsHandler.ReconcileAction(reqCtx, cli, opsRes)
+	if patchErr := patchOpsProgress(reqCtx.Ctx, cli, opsRequest, before); patchErr != nil {
+		return 0, patchErr
+	}
 	if err != nil && opsRequestPhase != opsv1alpha1.OpsFailedPhase && opsRequestPhase != opsv1alpha1.OpsAbortedPhase {
 		if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal) {
 			return requeueAfter, opsMgr.handleOpsCompleted(reqCtx, cli, opsRes, opsv1alpha1.OpsFailedPhase,

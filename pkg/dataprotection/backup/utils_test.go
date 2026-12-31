@@ -21,21 +21,26 @@ package backup
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/version"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/pointer"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	dpv1alpha1 "github.com/apecloud/kubeblocks/apis/dataprotection/v1alpha1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
+	"github.com/apecloud/kubeblocks/pkg/dataprotection/action"
 	dptypes "github.com/apecloud/kubeblocks/pkg/dataprotection/types"
 	viper "github.com/apecloud/kubeblocks/pkg/viperx"
 )
@@ -274,6 +279,68 @@ func TestBackupNameAndPathHelpers(t *testing.T) {
 	assert.Equal(t, "/repo/ns/path/backup-name/target/pod-0", BuildBackupPathByTarget(backup, target, "/repo/", "/path/", "pod-0"))
 	assert.Equal(t, "target/pod-0", BuildTargetRelativePath(target, "pod-0"))
 	assert.Equal(t, "/repo/ns/path/kopia", BuildKopiaRepoPath(backup, "/repo/", "/path/"))
+}
+
+func TestGenerateBackupJobNameForLongNames(t *testing.T) {
+	const prefix = BackupDataJobNamePrefix + "-shard-x7k-0"
+	newBackup := func(name, uid string) *dpv1alpha1.Backup {
+		return &dpv1alpha1.Backup{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns", UID: types.UID(uid)}}
+	}
+	// two backups of one schedule, their names differ only in the timestamp.
+	first := newBackup("orders-service-mongodb-pbm-physical-20261221020000", "aaaaaaaa-1111")
+	second := newBackup("orders-service-mongodb-pbm-physical-20261222020000", "bbbbbbbb-2222")
+	recreated := newBackup(first.Name, "cccccccc-3333")
+
+	names := map[string]bool{}
+	for _, b := range []*dpv1alpha1.Backup{first, second, recreated} {
+		name := GenerateBackupJobName(b, prefix)
+		assert.Empty(t, validation.IsDNS1123Label(name))
+		assert.Equal(t, name, GenerateBackupJobName(b, prefix))
+		names[name] = true
+	}
+	assert.Len(t, names, 3, "every backup must have its own job")
+
+	// the boundary of the length limit: 63 characters are kept as they are.
+	exact := newBackup(strings.Repeat("a", 63-len("dp-backup-0--12345678")), "12345678-4444")
+	assert.Equal(t, "dp-backup-0-"+exact.Name+"-12345678", GenerateBackupJobName(exact, "dp-backup-0"))
+	exact.Name += "a"
+	assert.Len(t, GenerateBackupJobName(exact, "dp-backup-0"), 63)
+
+	t.Run("a running backup keeps the job recorded in its status", func(t *testing.T) {
+		const recorded = "dp-backup-shard-x7k-0-orders-service-mongodb-pbm-physical-20261"
+		running := first.DeepCopy()
+		running.Status.Actions = []dpv1alpha1.ActionStatus{
+			{Name: "prebackup-0-0"},
+			{Name: prefix, ObjectRef: &corev1.ObjectReference{Kind: constant.JobKind, Name: recorded}},
+		}
+		assert.Equal(t, recorded, GenerateBackupJobName(running, prefix))
+		assert.NotEqual(t, recorded, GenerateBackupJobName(running, "postbackup-0-0"))
+		assert.NotEqual(t, recorded, GenerateBackupJobName(running, "prebackup-0-0"))
+	})
+}
+
+func TestBackupDoesNotTakeJobOfAnotherBackup(t *testing.T) {
+	const prefix = BackupDataJobNamePrefix + "-shard-x7k-0"
+	finished := &dpv1alpha1.Backup{ObjectMeta: metav1.ObjectMeta{Name: "orders-service-mongodb-pbm-physical-20261221020000", Namespace: "ns", UID: "aaaaaaaa-1111"}}
+	backup := &dpv1alpha1.Backup{ObjectMeta: metav1.ObjectMeta{Name: "orders-service-mongodb-pbm-physical-20261222020000", Namespace: "ns", UID: "bbbbbbbb-2222"}}
+	for _, result := range []batchv1.JobConditionType{batchv1.JobComplete, batchv1.JobFailed} {
+		t.Run(string(result), func(t *testing.T) {
+			scheme := newSchedulerTestScheme(t)
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&batchv1.Job{
+				ObjectMeta: *buildBackupJobObjMeta(finished, prefix),
+				Status:     batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: result, Status: corev1.ConditionTrue}}},
+			}).Build()
+
+			act := &action.JobAction{Name: prefix, ObjectMeta: *buildBackupJobObjMeta(backup, prefix), Owner: backup, PodSpec: &corev1.PodSpec{}}
+			status, err := act.Execute(action.ActionContext{Ctx: context.Background(), Client: cli, Scheme: scheme, Recorder: record.NewFakeRecorder(10)})
+			assert.NoError(t, err)
+			assert.Equal(t, dpv1alpha1.ActionPhaseRunning, status.Phase)
+
+			jobs := &batchv1.JobList{}
+			assert.NoError(t, cli.List(context.Background(), jobs))
+			assert.Len(t, jobs.Items, 2)
+		})
+	}
 }
 
 func TestBackupScheduleNameHelpers(t *testing.T) {

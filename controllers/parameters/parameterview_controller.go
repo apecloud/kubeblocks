@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -289,7 +290,7 @@ func (r *ParameterViewReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return intctrlutil.NewControllerManagedBy(mgr).
 		For(&parametersv1alpha1.ParameterView{}).
 		Watches(&parametersv1alpha1.ComponentParameter{}, handler.EnqueueRequestsFromMapFunc(r.enqueueByComponentParameter)).
-		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.enqueueByConfigMap)).
+		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.enqueueByConfigMap), builder.OnlyMetadata).
 		Complete(r)
 }
 
@@ -304,17 +305,15 @@ func (r *ParameterViewReconciler) enqueueByComponentParameter(_ context.Context,
 }
 
 func (r *ParameterViewReconciler) enqueueByConfigMap(ctx context.Context, object client.Object) []reconcile.Request {
-	configMap, ok := object.(*corev1.ConfigMap)
-	if !ok {
-		return nil
-	}
-	clusterName := configMap.Labels[constant.AppInstanceLabelKey]
-	componentName := configMap.Labels[constant.KBAppComponentLabelKey]
-	templateName := configMap.Labels[constant.CMConfigurationSpecProviderLabelKey]
+	// only the metadata of ConfigMaps is watched
+	labels := object.GetLabels()
+	clusterName := labels[constant.AppInstanceLabelKey]
+	componentName := labels[constant.KBAppComponentLabelKey]
+	templateName := labels[constant.CMConfigurationSpecProviderLabelKey]
 	if clusterName == "" || componentName == "" || templateName == "" {
 		return nil
 	}
-	return r.listParameterViewRequests(ctx, configMap.Namespace, client.MatchingLabels(
+	return r.listParameterViewRequests(ctx, object.GetNamespace(), client.MatchingLabels(
 		buildParameterViewLabels(clusterName, componentName, "", templateName),
 	))
 }

@@ -60,6 +60,34 @@ import (
 	"github.com/apecloud/kubeblocks/test/testdata"
 )
 
+func TestParameterViewEnqueueByConfigMapMetadata(t *testing.T) {
+	labels := buildParameterViewLabels("test-cluster", "mysql", "", "mysql-config")
+	reconciler, _ := newParameterViewTestReconciler(t, &parametersv1alpha1.ParameterView{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      parameterViewName,
+			Namespace: parameterViewNamespace,
+			Labels:    labels,
+		},
+	})
+
+	// the ConfigMap informer only delivers metadata
+	requests := reconciler.enqueueByConfigMap(context.Background(), &metav1.PartialObjectMetadata{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-cluster-mysql-mysql-config",
+			Namespace: parameterViewNamespace,
+			Labels: map[string]string{
+				constant.AppInstanceLabelKey:                 "test-cluster",
+				constant.KBAppComponentLabelKey:              "mysql",
+				constant.CMConfigurationSpecProviderLabelKey: "mysql-config",
+			},
+		},
+	})
+	expected := []ctrl.Request{{NamespacedName: types.NamespacedName{Namespace: parameterViewNamespace, Name: parameterViewName}}}
+	if !reflect.DeepEqual(requests, expected) {
+		t.Fatalf("expected requests %v, got %v", expected, requests)
+	}
+}
+
 func TestParameterViewReconcileInitializesPlainTextContent(t *testing.T) {
 	reconciler, cli := newParameterViewTestReconciler(t, newParameterViewTestObjects(
 		"max_connections=1000\n",

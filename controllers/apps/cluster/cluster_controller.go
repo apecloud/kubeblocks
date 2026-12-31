@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -176,7 +177,7 @@ func (r *ClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			MaxConcurrentReconciles: viper.GetInt(constant.CfgKBReconcileWorkers),
 		}).
 		Owns(&appsv1.Component{}).
-		Owns(&corev1.Service{}). // cluster services
-		Owns(&corev1.Secret{}).  // sharding account secret
+		Owns(&corev1.Service{}).                      // cluster services
+		Owns(&corev1.Secret{}, builder.OnlyMetadata). // sharding account secret
 		Complete(r)
 }

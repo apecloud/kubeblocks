@@ -1225,6 +1225,7 @@ func bindSetStopClaims(t *testing.T, cli client.Client) []corev1.PersistentVolum
 func markSetStopPodsReady(t *testing.T, cli client.Client) {
 	t.Helper()
 	for _, pod := range listSetStopPods(t, cli) {
+		pod.Status.PodIP = "127.0.0.1"
 		pod.Status.Phase = corev1.PodRunning
 		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Now().Add(-2 * time.Hour))}}
 		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "db", Image: pod.Spec.Containers[0].Image, Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}

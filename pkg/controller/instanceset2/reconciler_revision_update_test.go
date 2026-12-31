@@ -266,7 +266,7 @@ func TestRevisionUpdateInvalidatesUnobservedITS2InstanceHandoff(t *testing.T) {
 
 func TestTemplateConfigRevisionsPreserveUnaffectedITS2Status(t *testing.T) {
 	for _, changeMount := range []bool{false, true} {
-		t.Run(map[bool]string{false: "reload hash", true: "ConfigMap mount"}[changeMount], func(t *testing.T) {
+		t.Run(map[bool]string{false: "config hash", true: "ConfigMap mount"}[changeMount], func(t *testing.T) {
 			its, tree, member := newITS2ConfigFixture(t, false)
 			if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
 				t.Fatal(err)

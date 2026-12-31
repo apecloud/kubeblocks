@@ -33,32 +33,32 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 )
 
-func TestConfigsFromPod(t *testing.T) {
+func TestConfigStatusFromPod(t *testing.T) {
 	pod := &corev1.Pod{}
-	if got, err := ConfigsFromPod(pod); err != nil || got != nil {
-		t.Fatalf("empty ConfigsFromPod() = %#v, %v; want nil, nil", got, err)
+	if got, err := ConfigStatusFromPod(pod, nil, nil); err != nil || got != nil {
+		t.Fatalf("empty ConfigStatusFromPod() = %#v, %v; want nil, nil", got, err)
 	}
 
-	if err := ConfigsToPod([]workloadsv1.ConfigTemplate{
+	if err := InitPodConfigHashes([]workloadsv1.ConfigTemplate{
 		{Name: "z-config", ConfigHash: ptr.To("z")},
 		{Name: "a-config", ConfigHash: ptr.To("a")},
 	}, pod); err != nil {
-		t.Fatalf("ConfigsToPod() error = %v", err)
+		t.Fatalf("InitPodConfigHashes() error = %v", err)
 	}
-	got, err := ConfigsFromPod(pod)
+	got, err := ConfigStatusFromPod(pod, nil, nil)
 	if err != nil {
-		t.Fatalf("ConfigsFromPod() error = %v", err)
+		t.Fatalf("ConfigStatusFromPod() error = %v", err)
 	}
 	want := []workloadsv1.InstanceConfigStatus{
 		{Name: "a-config", ConfigHash: ptr.To("a")},
 		{Name: "z-config", ConfigHash: ptr.To("z")},
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("ConfigsFromPod() = %#v, want %#v", got, want)
+		t.Fatalf("ConfigStatusFromPod() = %#v, want %#v", got, want)
 	}
 
 	pod.Annotations[constant.CMInsConfigurationHashLabelKey] = "not-json"
-	if _, err := ConfigsFromPod(pod); err == nil {
+	if _, err := ConfigStatusFromPod(pod, nil, nil); err == nil {
 		t.Fatal("expected invalid config hash annotation error")
 	}
 }
@@ -66,14 +66,14 @@ func TestConfigsFromPod(t *testing.T) {
 func TestConfigsRequireRestart(t *testing.T) {
 	desired := []workloadsv1.ConfigTemplate{
 		{Name: "restart-conf", ConfigHash: ptr.To("new"), Restart: ptr.To(true)},
-		{Name: "reload-conf", ConfigHash: ptr.To("new"), Restart: ptr.To(false)},
+		{Name: "dynamic-conf", ConfigHash: ptr.To("new"), Restart: ptr.To(false)},
 	}
 	pod := &corev1.Pod{}
-	if err := ConfigsToPod([]workloadsv1.ConfigTemplate{
+	if err := InitPodConfigHashes([]workloadsv1.ConfigTemplate{
 		{Name: "restart-conf", ConfigHash: ptr.To("old")},
-		{Name: "reload-conf", ConfigHash: ptr.To("old")},
+		{Name: "dynamic-conf", ConfigHash: ptr.To("old")},
 	}, pod); err != nil {
-		t.Fatalf("ConfigsToPod() error = %v", err)
+		t.Fatalf("InitPodConfigHashes() error = %v", err)
 	}
 
 	needRestart, names, err := ConfigsRequireRestart(desired, pod)
@@ -92,7 +92,7 @@ func TestConfigsRequireRestart(t *testing.T) {
 
 func TestConfigsToUpdate(t *testing.T) {
 	pod := &corev1.Pod{}
-	if err := ConfigsToPod([]workloadsv1.ConfigTemplate{
+	if err := InitPodConfigHashes([]workloadsv1.ConfigTemplate{
 		{Name: "empty", ConfigHash: ptr.To("")},
 		{Name: "changed", ConfigHash: ptr.To("")},
 	}, pod); err != nil {
@@ -133,18 +133,18 @@ func TestReconfigureOptions(t *testing.T) {
 	}
 }
 
-func TestUntrackedActionRetainsSelector(t *testing.T) {
+func TestReconfigureWithoutPodNameRetainsSelector(t *testing.T) {
 	config := workloadsv1.ConfigTemplate{Reconfigure: &kbappsv1.Action{TargetPodSelector: kbappsv1.AllReplicas}}
 	if got := reconfigureOptions(config, ""); got != nil {
 		t.Fatalf("unexpected options for an action without per-Pod targeting: %+v", got)
 	}
 }
 
-func TestInvalidateRoleDelivery(t *testing.T) {
+func TestInvalidateConfigHashesOnRoleChange(t *testing.T) {
 	action := &kbappsv1.Action{TargetPodSelector: kbappsv1.RoleSelector, MatchingKey: "primary",
 		Exec: &kbappsv1.ExecAction{TargetPodSelector: kbappsv1.AllReplicas}}
 	configs := []workloadsv1.ConfigTemplate{
-		{Name: "reload", ConfigHash: ptr.To("B"), Reconfigure: action},
+		{Name: "dynamic", ConfigHash: ptr.To("B"), Reconfigure: action},
 		{Name: "restart", ConfigHash: ptr.To("B"), Reconfigure: action, Restart: ptr.To(true)},
 	}
 	for _, tc := range []struct {
@@ -161,50 +161,56 @@ func TestInvalidateRoleDelivery(t *testing.T) {
 		{"secondary", "", "", true},
 	} {
 		pod := &corev1.Pod{}
-		if err := ConfigsToPod(configs, pod); err != nil {
+		if err := InitPodConfigHashes(configs, pod); err != nil {
 			t.Fatal(err)
 		}
-		changed, err := InvalidateRoleDelivery(pod, configs, tc.from, tc.to, tc.policy)
+		changed, err := InvalidateConfigHashesOnRoleChange(pod, configs, tc.from, tc.to, tc.policy)
 		if err != nil || changed != tc.want {
 			t.Fatalf("transition %+v: changed=%t err=%v", tc, changed, err)
 		}
 		pending, err := ConfigsToUpdate(configs, pod)
-		if err != nil || (tc.want && (len(pending) != 1 || pending[0].Name != "reload")) || (!tc.want && len(pending) != 0) {
+		if err != nil || (tc.want && (len(pending) != 1 || pending[0].Name != "dynamic")) || (!tc.want && len(pending) != 0) {
 			t.Fatalf("transition %+v: pending=%v err=%v", tc, pending, err)
 		}
 	}
 }
 
-func TestReloadWithoutAgent(t *testing.T) {
+func TestReconfigureWithoutAgent(t *testing.T) {
 	pod := &corev1.Pod{}
 	pending := []workloadsv1.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("B"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{}}}}
 	var observed []workloadsv1.InstanceConfigStatus
-	newAction := func(*kbappsv1.Action) (lifecycle.Lifecycle, error) {
+	newLifecycle := func(*kbappsv1.Action) (lifecycle.Lifecycle, error) {
 		t.Fatal("unexpected call without an agent")
 		return nil, nil
 	}
-	result, err := ReconcileConfigs(kubebuilderx.NewObjectTree(), pod, pending, false, &observed, newAction)
+	result, err := ExecuteReconfigureActions(kubebuilderx.NewObjectTree(), pod, pending, false, &observed, newLifecycle)
 	if err != nil || result.RetryAfter <= 0 || len(observed) != 0 || len(pod.Annotations) != 0 {
 		t.Fatalf("missing agent should wait, got %+v %v %+v", result, err, observed)
 	}
 }
 
-func TestCurrentReloadError(t *testing.T) {
+func TestCurrentReconfigureError(t *testing.T) {
 	desired := []workloadsv1.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("B"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{}}}}
 	var previous []workloadsv1.InstanceConfigStatus
-	updateReloadError(&previous, desired[0], lifecycle.ErrActionFailed)
-	if got := ConfigStatusWithErrors(desired, nil, previous); !reflect.DeepEqual(got, previous) {
-		t.Fatalf("lost current error: %+v", got)
+	updateReconfigureError(&previous, desired[0], lifecycle.ErrActionFailed)
+	pod := &corev1.Pod{}
+	if got, err := ConfigStatusFromPod(pod, desired, previous); err != nil || !reflect.DeepEqual(got, previous) {
+		t.Fatalf("lost current error: %+v, %v", got, err)
+	}
+	if err := InitPodConfigHashes(desired, pod); err != nil {
+		t.Fatal(err)
 	}
 	applied := []workloadsv1.InstanceConfigStatus{{Name: "main", ConfigHash: ptr.To("B")}}
-	if got := ConfigStatusWithErrors(desired, applied, previous); !reflect.DeepEqual(got, applied) {
-		t.Fatalf("stale error after success: %+v", got)
+	if got, err := ConfigStatusFromPod(pod, desired, previous); err != nil || !reflect.DeepEqual(got, applied) {
+		t.Fatalf("stale error after success: %+v, %v", got, err)
 	}
 	desired[0].ConfigHash = ptr.To("C")
-	if got := ConfigStatusWithErrors(desired, nil, previous); len(got) != 0 {
-		t.Fatalf("published B error for C: %+v", got)
+	if got, err := ConfigStatusFromPod(&corev1.Pod{}, desired, previous); err != nil || len(got) != 0 {
+		t.Fatalf("published B error for C: %+v, %v", got, err)
 	}
-	if got := ConfigStatusForTarget(nil, previous); len(got) != 0 {
+	inst := &workloadsv1.Instance{}
+	inst.Status.Configs = previous
+	if got := ConfigStatusFromInstance(inst, nil); len(got) != 0 {
 		t.Fatalf("retained removed target: %+v", got)
 	}
 }

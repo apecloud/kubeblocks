@@ -158,20 +158,21 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 	priorities := composeRolePriorityMap(its.Spec.Roles)
 	sortInstanceObjects(oldInstanceList, priorities, false)
 
-	canBeUpdated := func(inst *workloads.Instance) bool {
+	canBeUpdated := func(inst, desired *workloads.Instance) (bool, kubebuilderx.Result, error) {
 		if !intctrlutil.IsInstanceReady(inst) {
 			tree.Logger.Info(fmt.Sprintf("InstanceSet %s/%s blocks on update as the instance %s is not ready", its.Namespace, its.Name, inst.Name))
-			return false
+			return false, kubebuilderx.Continue, nil
 		}
 		if !intctrlutil.IsInstanceAvailable(inst) {
 			tree.Logger.Info(fmt.Sprintf("InstanceSet %s/%s blocks on update as the instance %s is not available", its.Namespace, its.Name, inst.Name))
-			return false
+			return false, kubebuilderx.Continue, nil
 		}
 		if !intctrlutil.IsInstanceReadyWithRole(inst) {
 			tree.Logger.Info(fmt.Sprintf("InstanceSet %s/%s blocks on update as the role of instance %s is not ready", its.Namespace, its.Name, inst.Name))
-			return false
+			return false, kubebuilderx.Continue, nil
 		}
-		return true
+		res, err := workloadctrl.CheckInstanceReconfigureTargets(inst, desired, oldInstanceList)
+		return err == nil && res == kubebuilderx.Continue, res, err
 	}
 
 	for _, inst := range oldInstanceList {
@@ -185,16 +186,13 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 			break
 		}
 
-		if !canBeUpdated(inst) {
-			break
+		newInst := desiredInstanceMap[inst.Name]
+		if ok, res, err := canBeUpdated(inst, newInst); !ok {
+			return res, err
 		}
 
-		newInst := desiredInstanceMap[inst.Name]
 		mergedInst := copyAndMergeInstance(inst, newInst)
 		if mergedInst != nil {
-			if res, err := workloadctrl.CheckInstanceReloadTargets(inst, newInst, oldInstanceList); err != nil || res != kubebuilderx.Continue {
-				return res, err
-			}
 			err = tree.Update(mergedInst)
 			if err != nil {
 				return kubebuilderx.Continue, err

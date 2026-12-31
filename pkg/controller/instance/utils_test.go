@@ -233,11 +233,11 @@ func TestSafeMetadataOnlyInPlaceUpdate(t *testing.T) {
 		AddLabels("app", "valkey").
 		SetContainers([]corev1.Container{{Name: "valkey", Image: "valkey:9"}}).
 		GetObject()
-	if err := workloadctrl.ConfigsToPod([]workloads.ConfigTemplate{{
+	if err := workloadctrl.InitPodConfigHashes([]workloads.ConfigTemplate{{
 		Name:       "valkey-replication-config",
 		ConfigHash: ptr.To("old-hash"),
 	}}, basePod); err != nil {
-		t.Fatalf("workloadctrl.ConfigsToPod() error = %v", err)
+		t.Fatalf("workloadctrl.InitPodConfigHashes() error = %v", err)
 	}
 
 	positiveCases := []struct {
@@ -246,11 +246,11 @@ func TestSafeMetadataOnlyInPlaceUpdate(t *testing.T) {
 	}{{
 		name: "config-hash annotation patch",
 		mutate: func(pod *corev1.Pod) {
-			if err := workloadctrl.ConfigsToPod([]workloads.ConfigTemplate{{
+			if err := workloadctrl.InitPodConfigHashes([]workloads.ConfigTemplate{{
 				Name:       "valkey-replication-config",
 				ConfigHash: ptr.To("new-hash"),
 			}}, pod); err != nil {
-				t.Fatalf("workloadctrl.ConfigsToPod() error = %v", err)
+				t.Fatalf("workloadctrl.InitPodConfigHashes() error = %v", err)
 			}
 		},
 	}, {

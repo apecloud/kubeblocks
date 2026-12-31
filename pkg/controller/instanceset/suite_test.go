@@ -284,7 +284,7 @@ func newDirectConfigFixture(t *testing.T, layout string) (*workloads.InstanceSet
 	its.Spec.PodManagementPolicy = apps.ParallelPodManagement
 	its.Spec.PodUpdatePolicy = kbappsv1.PreferInPlacePodUpdatePolicyType
 	its.Spec.PodUpgradePolicy = kbappsv1.PreferInPlacePodUpdatePolicyType
-	action := &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reload"}}}
+	action := &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reconfigure"}}}
 	its.Spec.LifecycleActions = &workloads.LifecycleActions{Switchover: action}
 	its.Spec.Configs = []workloads.ConfigTemplate{
 		{Name: "main", ConfigHash: ptr.To("global"), Volume: &workloads.ConfigVolumeBinding{VolumeName: "config", ConfigMapName: "main"}, Reconfigure: action, Parameters: map[string]string{"id": "global-main"}},
@@ -318,6 +318,7 @@ func newDirectConfigFixture(t *testing.T, layout string) (*workloads.InstanceSet
 	pods := map[string]*corev1.Pod{}
 	for _, obj := range tree.List(&corev1.Pod{}) {
 		pod := obj.(*corev1.Pod)
+		pod.Status.PodIP = "127.0.0.1"
 		pod.Status.Phase = corev1.PodRunning
 		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 		pods[pod.Name] = pod

@@ -452,14 +452,8 @@ func setInstanceStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet
 				Ready:           intctrlutil.IsInstanceReady(inst),
 				Available:       available,
 				Failed:          meta.IsStatusConditionTrue(inst.Status.Conditions, string(workloads.InstanceFailure)),
+				Configs:         workloadctrl.ConfigStatusFromInstance(inst, desiredInstances[inst.Name]),
 				VolumeExpansion: inst.Status.VolumeExpansion,
-			}
-			if !intctrlutil.IsInstanceTerminating(inst) {
-				var configs []workloads.ConfigTemplate
-				if desired := desiredInstances[inst.Name]; desired != nil {
-					configs = desired.Spec.Configs
-				}
-				observation.Configs = workloadctrl.ConfigStatusForTarget(configs, inst.Status.Configs)
 			}
 			if inst.Status.Ready {
 				if role, ok := roleMap[getInstanceRoleName(inst)]; ok {

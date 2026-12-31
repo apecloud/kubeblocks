@@ -710,7 +710,7 @@ func TestLegacyInstanceStatusTracksConfigAndPVCConvergence(t *testing.T) {
 		assertLegacyUpToDate(t, its, "demo-1", false)
 
 		for _, pod := range pods {
-			if err := workloadctrl.ConfigsToPod(its.Spec.Configs, pod); err != nil {
+			if err := workloadctrl.InitPodConfigHashes(its.Spec.Configs, pod); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1014,7 +1014,7 @@ func TestDirectConfigOverridesCreationAndConvergence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			hashes, err := workloadctrl.ConfigsFromPod(specific)
+			hashes, err := workloadctrl.ConfigStatusFromPod(specific, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1051,7 +1051,7 @@ func TestDirectConfigOverridesCreationAndConvergence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := workloadctrl.ConfigsToPod(desired[member].Configs, specific); err != nil {
+			if err := workloadctrl.InitPodConfigHashes(desired[member].Configs, specific); err != nil {
 				t.Fatal(err)
 			}
 			runDirectReconciler(t, NewStatusReconciler(), tree)

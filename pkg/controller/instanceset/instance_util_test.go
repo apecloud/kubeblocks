@@ -92,7 +92,7 @@ var _ = Describe("instance util test", func() {
 				AddLabels("app", "valkey").
 				SetContainers(template.Spec.Containers).
 				GetObject()
-			Expect(workloadctrl.ConfigsToPod([]workloads.ConfigTemplate{{
+			Expect(workloadctrl.InitPodConfigHashes([]workloads.ConfigTemplate{{
 				Name:       "valkey-replication-config",
 				ConfigHash: ptr.To("old-hash"),
 			}}, basePod)).Should(Succeed())
@@ -103,7 +103,7 @@ var _ = Describe("instance util test", func() {
 			}{{
 				name: "config-hash annotation patch",
 				mutate: func(pod *corev1.Pod) {
-					Expect(workloadctrl.ConfigsToPod([]workloads.ConfigTemplate{{
+					Expect(workloadctrl.InitPodConfigHashes([]workloads.ConfigTemplate{{
 						Name:       "valkey-replication-config",
 						ConfigHash: ptr.To("new-hash"),
 					}}, pod)).Should(Succeed())

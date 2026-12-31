@@ -802,15 +802,11 @@ type ReconfigureStatus struct {
 	// ConfigHash identifies the target configuration for the reconfigure action.
 	ConfigHash string `json:"configHash"`
 
-	// Result distinguishes an explicit failure from an unknown outcome.
+	// Error is the error code of the reconfigure action.
+	// Only "failed" confirms failure. Any other code indicates an unconfirmed outcome.
 	//
-	// +kubebuilder:validation:Enum=Failed;Unknown
-	Result ReconfigureResult `json:"result"`
-
-	// Reason is a machine-readable cause of the error.
-	//
-	// +optional
-	Reason string `json:"reason,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	Error string `json:"error"`
 
 	// Message describes the error.
 	//
@@ -818,13 +814,10 @@ type ReconfigureStatus struct {
 	Message string `json:"message,omitempty"`
 }
 
-// ReconfigureResult distinguishes a confirmed reconfigure action failure from an unknown outcome.
-type ReconfigureResult string
-
-const (
-	ReconfigureFailed  ReconfigureResult = "Failed"
-	ReconfigureUnknown ReconfigureResult = "Unknown"
-)
+// IsFailed reports whether the reconfigure action explicitly failed.
+func (s *ReconfigureStatus) IsFailed() bool {
+	return s != nil && s.Error == "failed"
+}
 
 // InstanceTemplateStatus aggregates the status of replicas for each InstanceTemplate
 type InstanceTemplateStatus struct {

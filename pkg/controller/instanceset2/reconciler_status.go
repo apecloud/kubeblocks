@@ -22,7 +22,6 @@ package instanceset2
 import (
 	"encoding/json"
 	"fmt"
-	"slices"
 	"sort"
 	"time"
 
@@ -61,7 +60,12 @@ func (r *statusReconciler) PreCondition(tree *kubebuilderx.ObjectTree) *kubebuil
 func (r *statusReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilderx.Result, error) {
 	its, _ := tree.GetRoot().(*workloads.InstanceSet)
 
-	instanceList := instancesForStatus(tree, its)
+	instances := tree.List(&workloads.Instance{})
+	var instanceList []*workloads.Instance
+	for _, object := range instances {
+		inst, _ := object.(*workloads.Instance)
+		instanceList = append(instanceList, inst)
+	}
 	// A child may have withdrawn its applied hash since the last status pass.
 	// Refresh configs before publishing the new generation, even if the child
 	// has not received the new target yet.
@@ -509,45 +513,6 @@ func observationNames(observations []instancestatus.Observation) []string {
 		names = append(names, observation.InstanceName)
 	}
 	return names
-}
-
-// A demoted Instance may finish delivery while the new primary is still
-// unknown. Do not publish delivery as a completed role reload in that gap.
-// Keep the underlying Instance observations intact for rolling admission.
-func instancesForStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet) []*workloads.Instance {
-	var instances []*workloads.Instance
-	roles := sets.New[string]()
-	for _, obj := range tree.List(&workloads.Instance{}) {
-		inst := obj.(*workloads.Instance)
-		instances = append(instances, inst)
-		if inst.Status.CurrentState == workloads.InstanceCurrentStatePresent && !intctrlutil.IsInstanceTerminating(inst) {
-			roles.Insert(inst.Status.Role)
-		}
-	}
-	if len(its.Spec.Roles) == 0 {
-		return instances
-	}
-	for i, inst := range instances {
-		unconfirmed := func(status workloads.InstanceConfigStatus) bool {
-			if status.ConfigHash == nil {
-				return false
-			}
-			for _, config := range inst.Spec.Configs {
-				if config.Name == status.Name && *status.ConfigHash == ptr.Deref(config.ConfigHash, "") {
-					role := workloadctrl.InPlaceReloadRole(config, inst.Spec.PodUpdatePolicy)
-					return role != "" && !roles.Has(role)
-				}
-			}
-			return false
-		}
-		if slices.ContainsFunc(inst.Status.Configs, unconfirmed) {
-			view := inst.DeepCopy()
-			view.Status.UpToDate = false
-			view.Status.Configs = slices.DeleteFunc(view.Status.Configs, unconfirmed)
-			instances[i] = view
-		}
-	}
-	return instances
 }
 
 func refreshConfigStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet, instances []*workloads.Instance) error {

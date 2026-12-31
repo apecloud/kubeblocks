@@ -284,9 +284,9 @@ func selectiveReload(config workloadsv1.ConfigTemplate) bool {
 	return selector == kbappsv1.RoleSelector || selector == kbappsv1.OrdinalSelector
 }
 
-// InPlaceReloadRole returns the role that needs an action for this delivery.
+// inPlaceReloadRole returns the role that needs an action for this delivery.
 // A replacement Pod starts with the desired configuration independently of role.
-func InPlaceReloadRole(config workloadsv1.ConfigTemplate, policy workloadsv1.PodUpdatePolicyType) string {
+func inPlaceReloadRole(config workloadsv1.ConfigTemplate, policy workloadsv1.PodUpdatePolicyType) string {
 	if policy == kbappsv1.ReCreatePodUpdatePolicyType || ptr.Deref(config.Restart, false) || !synchronousReload(config) ||
 		reloadSelector(config.Reconfigure) != kbappsv1.RoleSelector {
 		return ""
@@ -306,7 +306,7 @@ func InvalidateRoleDelivery(pod *corev1.Pod, configs []workloadsv1.ConfigTemplat
 	}
 	var affected []workloadsv1.ConfigTemplate
 	for _, config := range configs {
-		role := InPlaceReloadRole(config, policy)
+		role := inPlaceReloadRole(config, policy)
 		if role != "" && previous != role && (current == "" || current == role) {
 			affected = append(affected, config)
 		}

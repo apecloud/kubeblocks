@@ -1552,26 +1552,22 @@ func waitForSecondaryDelivery(t *testing.T, cli client.Client, reconcile func(in
 			break
 		}
 	}
-	status := readSetStop(t, cli).FindInstanceStatus(peer)
-	if !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "B" {
-		t.Fatalf("expected delivery on secondary: %+v", status)
-	}
+	assertReloadDelivered(t, readSetStop(t, cli), peer)
 	if electionGap {
 		setReloadPrimary(t, cli, "")
-		for range 4 {
-			reconcile(1)
-			observed := readSetStop(t, cli)
-			applied := 0
-			for _, inst := range observed.Status.InstanceStatus {
-				for _, cfg := range inst.Configs {
-					if cfg.Name == "main" && ptr.Deref(cfg.ConfigHash, "") == "B" {
-						applied++
-					}
-				}
-			}
-			if applied == 2 || observed.Status.UpdatedReplicas == 2 {
-				t.Fatalf("unexpected progress during election: %+v", observed.Status.InstanceStatus)
-			}
+		reconcile(4)
+		// An Instance already handed the target may finish delivery during
+		// election. The secondary's observed delivery must remain visible.
+		assertReloadDelivered(t, readSetStop(t, cli), peer)
+	}
+}
+
+func assertReloadDelivered(t *testing.T, set *workloads.InstanceSet, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		status := set.FindInstanceStatus(name)
+		if status == nil || status.Role != "secondary" || !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "B" {
+			t.Fatalf("expected delivery of B on %s: %+v", name, status)
 		}
 	}
 }
@@ -1659,6 +1655,15 @@ func checkSelectedReload(t *testing.T, child bool, selector kbappsv1.TargetPodSe
 	set = readSetStop(t, cli)
 	if calls != before+1 || set.Status.UpdatedReplicas != 2 || set.FindInstanceStatus(target).Configs[0].Reconfigure != nil {
 		t.Fatalf("expected a single successful retry, calls=%d, status=%+v", calls-before, set.Status)
+	}
+	if transition == "reelection" {
+		setReloadPrimary(t, cli, "")
+		reconcile(4)
+		set = readSetStop(t, cli)
+		assertReloadDelivered(t, set, target, peer)
+		if set.Status.UpdatedReplicas != 2 || calls != before+1 {
+			t.Fatalf("election changed completed delivery: updated=%d calls=%d", set.Status.UpdatedReplicas, calls-before)
+		}
 	}
 }
 

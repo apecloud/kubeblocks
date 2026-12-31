@@ -1622,7 +1622,7 @@ func TestOpsRequestMissingRestoreTarget(t *testing.T) {
 	g.Expect(validated.Reason).To(Equal(opsv1alpha1.ReasonClusterNotFound))
 }
 
-func TestOpsRequestBackupCommitsAfterMetadataChange(t *testing.T) {
+func TestOpsRequestBackupReturnsProgressConflict(t *testing.T) {
 	g := NewWithT(t)
 	ctx := t.Context()
 	cluster, ops := pendingTargetOps(opsv1alpha1.BackupType)
@@ -1636,34 +1636,21 @@ func TestOpsRequestBackupCommitsAfterMetadataChange(t *testing.T) {
 	reconcileOwnerTest(t, r, ops)
 	key := client.ObjectKeyFromObject(ops)
 	base := r.Client.(client.WithWatch)
-	var stale []*opsv1alpha1.OpsRequest
 	r.Client = interceptor.NewClient(base, interceptor.Funcs{
-		Get: func(ctx context.Context, cli client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if op, ok := obj.(*opsv1alpha1.OpsRequest); ok && len(stale) > 0 {
-				stale[0].DeepCopyInto(op)
-				stale = stale[1:]
-				return nil
-			}
-			return cli.Get(ctx, k, obj, opts...)
-		},
 		Create: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			if err := cli.Create(ctx, obj, opts...); err != nil {
 				return err
 			}
 			g.Expect(cli.Get(ctx, key, ops)).To(Succeed())
-			// The informer observes two consecutive label changes with a delay.
-			stale = append(stale, ops.DeepCopy())
-			ops.Labels["owner"] = "old"
-			g.Expect(cli.Update(ctx, ops)).To(Succeed())
-			stale = append(stale, ops.DeepCopy())
 			ops.Labels["owner"] = "db"
 			return cli.Update(ctx, ops)
 		},
 	})
-	reconcileOwnerTest(t, r, ops)
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
 	g.Expect(base.Get(ctx, key, ops)).To(Succeed())
 	g.Expect(ops.Labels).To(HaveKeyWithValue("owner", "db"))
-	g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+	g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
 	g.Expect(base.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: "one-backup"}, &dpv1alpha1.Backup{})).To(Succeed())
 }
 
@@ -3783,7 +3770,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		})
 	}
 
-	for _, next := range []string{"wait", "external reset", "delete"} {
+	for _, next := range []string{"wait", "external reset", "delete", "progress conflict"} {
 		t.Run("partial submission then "+next, func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
@@ -3795,10 +3782,11 @@ func TestReconfigureSubmission(t *testing.T) {
 			r.Client = interceptor.NewClient(base, interceptor.Funcs{Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
 				writes[obj.GetName()]++
 				if obj.GetName() == peer.Name && writes[peer.Name] == 1 {
-					// A metadata edit must not discard the successful db submission.
-					g.Expect(cli.Get(ctx, key, ops)).To(Succeed())
-					ops.Labels["owner"] = "db"
-					g.Expect(cli.Update(ctx, ops)).To(Succeed())
+					if next == "progress conflict" {
+						g.Expect(cli.Get(ctx, key, ops)).To(Succeed())
+						ops.Labels["owner"] = "db"
+						g.Expect(cli.Update(ctx, ops)).To(Succeed())
+					}
 					return apierrors.NewConflict(schema.GroupResource{}, peer.Name, errors.New("peer conflict"))
 				}
 				return cli.Patch(ctx, obj, p, opts...)
@@ -3806,7 +3794,12 @@ func TestReconfigureSubmission(t *testing.T) {
 			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 			g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
 			g.Expect(base.Get(ctx, key, ops)).To(Succeed())
-			g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureSubmitted"))
+			if next == "progress conflict" {
+				// Recover the submission from ComponentParameter on the next pass.
+				g.Expect(ops.Status.Components).NotTo(HaveKey("db"))
+			} else {
+				g.Expect(ops.Status.Components["db"].Reason).To(Equal("ReconfigureSubmitted"))
+			}
 			g.Expect(ops.Status.Components).NotTo(HaveKey("peer"))
 			g.Expect(base.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
 			g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
@@ -3853,7 +3846,7 @@ func TestReconfigureSubmission(t *testing.T) {
 			g.Expect(writes[db.Name]).To(Equal(1))
 			r.Client = base
 			reconcileOwnerTest(t, r, ops)
-			if next == "wait" {
+			if next == "wait" || next == "progress conflict" {
 				reconcileOwnerTest(t, r, ops)
 			}
 			g.Expect(base.Get(ctx, key, ops)).To(Succeed())

@@ -27,9 +27,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
@@ -59,32 +57,11 @@ func patchOpsProgress(ctx context.Context, cli client.Client, ops *opsv1alpha1.O
 		return nil
 	}
 
-	// Use the version returned by any guarded write during Action. If only
-	// metadata changed after dispatch, retry the write without repeating work.
+	// Use the version returned by any guarded write during Action.
 	before := *ops
 	before.Status = *old
-	var conflict error
-	var changed bool
-	retryable := func(err error) bool { return !changed && apierrors.IsConflict(err) }
-	return retry.OnError(retry.DefaultBackoff, retryable, func() error {
-		if conflict != nil {
-			latest := &opsv1alpha1.OpsRequest{}
-			if err := cli.Get(ctx, client.ObjectKeyFromObject(ops), latest); err != nil {
-				return err
-			}
-			changed = latest.UID != ops.UID || latest.Generation != ops.Generation || !apiequality.Semantic.DeepEqual(old, &latest.Status)
-			if changed {
-				return conflict
-			}
-			if latest.ResourceVersion == before.ResourceVersion {
-				return conflict // the cache has not caught up yet
-			}
-			before.ResourceVersion = latest.ResourceVersion
-		}
-		patch := client.MergeFromWithOptions(&before, client.MergeFromWithOptimisticLock{})
-		conflict = cli.Status().Patch(ctx, ops, patch)
-		return conflict
-	})
+	patch := client.MergeFromWithOptions(&before, client.MergeFromWithOptimisticLock{})
+	return cli.Status().Patch(ctx, ops, patch)
 }
 
 // PatchOpsStatusWithOpsDeepCopy patches OpsRequest.status with the deepCopy opsRequest.

@@ -959,15 +959,12 @@ var _ = Describe("OpsUtil functions", func() {
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(opsRes.OpsRequest), opsRes.OpsRequest)).To(Succeed())
 			Expect(opsRes.OpsRequest.Status.Components[defaultCompName].ProgressDetails).To(BeEmpty())
 
-			By("preserve the replacement mapping across a concurrent metadata edit")
-			updated := opsRes.OpsRequest.DeepCopy()
-			Expect(k8sClient.Patch(ctx, updated, client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":{"owner":"db"}}}`)))).To(Succeed())
+			By("record the replacement mapping after the scale-out succeeds")
 			_, err = GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(opsRes.Cluster.Spec.GetComponentByName(defaultCompName).Replicas).Should(BeEquivalentTo(5))
-			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(updated), updated)).To(Succeed())
-			Expect(updated.Status.Components[defaultCompName].ProgressDetails).To(HaveLen(2))
-			opsRes.OpsRequest = updated
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(opsRes.OpsRequest), opsRes.OpsRequest)).To(Succeed())
+			Expect(opsRes.OpsRequest.Status.Components[defaultCompName].ProgressDetails).To(HaveLen(2))
 
 			By("its have expected nodeSelector")
 			podPrefix := constant.GenerateWorkloadNamePattern(clusterName, defaultCompName)

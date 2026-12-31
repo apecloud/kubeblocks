@@ -31,7 +31,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -196,9 +195,6 @@ var _ = Describe("", func() {
 
 			testapps.MockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
 				recorder.Action(gomock.Any(), gomock.Any()).Times(1).DoAndReturn(func(ctx context.Context, req kbagentproto.ActionRequest) (kbagentproto.ActionResponse, error) {
-					// An unrelated label edit during the call must not cause a second switchover.
-					updated := opsRes.OpsRequest.DeepCopy()
-					Expect(k8sClient.Patch(ctx, updated, client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":{"owner":"db"}}}`)))).To(Succeed())
 					GinkgoWriter.Printf("ActionRequest: %#v\n", req)
 					Expect(req.Parameters["KB_SWITCHOVER_CURRENT_NAME"]).Should(Equal(instanceName))
 					rsp := kbagentproto.ActionResponse{Message: "mock success"}

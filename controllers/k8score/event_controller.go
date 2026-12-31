@@ -21,6 +21,7 @@ package k8score
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -85,6 +86,10 @@ func (r *EventReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	handled := false
 	for _, handler := range r.handlers() {
 		ok, err := handler.Handle(r.Client, reqCtx, r.Recorder, event)
+		var requeue intctrlutil.RequeueError
+		if errors.As(err, &requeue) {
+			return intctrlutil.RequeueAfter(requeue.RequeueAfter(), reqCtx.Log, requeue.Reason())
+		}
 		if err != nil && !apierrors.IsNotFound(err) {
 			return intctrlutil.RequeueWithError(err, reqCtx.Log, "handleEventError")
 		}

@@ -44,19 +44,27 @@ func IgnoreNotDefined(err error) error {
 
 type actionError struct {
 	error
+	code    string
 	message string
 }
 
 func (e *actionError) Unwrap() error { return e.error }
 
+// ActionErrorDetails returns the original error code and message from a single
+// agent response. The code is empty for local errors and multi-Pod aggregates.
+func ActionErrorDetails(err error) (code, message string) {
+	var result *actionError
+	if errors.As(err, &result) {
+		return result.code, result.message
+	}
+	return "", ""
+}
+
 // ActionMessage returns the agent's message for a single action error.
 // The action defines its contents. Callers must decide whether to display it.
 func ActionMessage(err error) string {
-	var result *actionError
-	if errors.As(err, &result) {
-		return result.message
-	}
-	return ""
+	_, message := ActionErrorDetails(err)
+	return message
 }
 
 // IsActionFailure reports whether err contains at least one real action

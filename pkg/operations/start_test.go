@@ -504,23 +504,16 @@ var _ = Describe("Start OpsRequest", func() {
 				client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsSucceedPhase))
 		})
 
-		It("Test abort running 'Stop' opsRequest", func() {
-			By("init operations resources with topology")
+		It("a queued Stop yields to an admitted Start on the same component", func() {
 			opsRes, _, _ := initOperationsResourcesWithTopology(clusterDefName, compDefName, clusterName)
 			reqCtx := intctrlutil.RequestCtx{Ctx: ctx}
-
-			By("create 'Stop' opsRequest for all components")
-			stopOps := createStopOpsRequest(opsRes, defaultCompName)
-			runAction(reqCtx, opsRes, opsv1alpha1.OpsCreatingPhase)
-
-			By("create a start opsRequest")
 			createStartOpsRequest(opsRes, defaultCompName)
-			startHandler := StartOpsHandler{}
-			err := startHandler.Action(reqCtx, k8sClient, opsRes)
-			Expect(err).ShouldNot(HaveOccurred())
-
-			By("expect the 'Stop' OpsRequest to be Aborted")
-			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(stopOps))).Should(Equal(opsv1alpha1.OpsAbortedPhase))
+			runAction(reqCtx, opsRes, opsv1alpha1.OpsCreatingPhase)
+			createStopOpsRequest(opsRes, defaultCompName)
+			opsRes.OpsRequest.Status.Progress = "-/-"
+			Expect(k8sClient.Status().Update(ctx, opsRes.OpsRequest)).To(Succeed())
+			runAction(reqCtx, opsRes, opsv1alpha1.OpsPendingPhase)
+			runAction(reqCtx, opsRes, opsv1alpha1.OpsAbortedPhase)
 		})
 	})
 })

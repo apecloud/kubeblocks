@@ -23,9 +23,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
@@ -51,163 +55,468 @@ func RemoveFromQueue(ctx context.Context, cli client.Client, cluster *appsv1.Clu
 	return opsutil.UpdateClusterOpsAnnotations(ctx, cli, cluster, slices.Delete(queue, index, index+1))
 }
 
-// enqueueOpsRequestToClusterAnnotation adds the OpsRequest Annotation to Cluster.metadata.Annotations to acquire the lock.
-func enqueueOpsRequestToClusterAnnotation(ctx context.Context, cli client.Client, opsRes *OpsResource, opsBehaviour OpsBehaviour) (*opsv1alpha1.OpsRecorder, error) {
-	var (
-		opsRequestSlice []opsv1alpha1.OpsRecorder
-		err             error
-	)
-	if !opsBehaviour.QueueByCluster && !opsBehaviour.QueueBySelf {
-		return nil, nil
+// Keep the queue order used for preemption. A Pending request can
+// change only its own grant, and never holds one while waiting for success.
+func admitOpsRequest(ctx context.Context, cli client.Client, res *OpsResource, behaviour OpsBehaviour) (bool, error) {
+	op := res.OpsRequest
+	if !op.DeletionTimestamp.IsZero() {
+		return false, nil
 	}
-	// if the running opsRequest is deleted, do not enqueue the opsRequest to cluster annotation.
-	if !opsRes.OpsRequest.DeletionTimestamp.IsZero() {
-		return nil, nil
-	}
-	if opsRequestSlice, err = opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster); err != nil {
-		return nil, err
-	}
-
-	index, opsRecorder := GetOpsRecorderFromSlice(opsRequestSlice, opsRes.OpsRequest.Name)
-	currentIndex := index
-	if currentIndex == -1 {
-		currentIndex = len(opsRequestSlice)
-	}
-	inQueue := func() bool {
-		if hasStopQueueConflict(opsRequestSlice, currentIndex, opsRes.OpsRequest.Spec.Type, opsBehaviour.QueueWithStop) {
-			return true
+	var queue []opsv1alpha1.OpsRecorder
+	index := -1
+	added := false
+	if behaviour.QueueByCluster || behaviour.QueueBySelf {
+		var err error
+		queue, err = opsutil.GetOpsRequestSliceFromCluster(res.Cluster)
+		if err != nil {
+			return false, err
 		}
-		if opsRes.OpsRequest.Force() && !opsRes.OpsRequest.Spec.EnqueueOnForce {
-			return false
+		index, _ = GetOpsRecorderFromSlice(queue, op.Name)
+		if index < 0 {
+			if len(queue) >= opsRequestQueueLimitSize {
+				return false, intctrlutil.NewFatalError(fmt.Sprintf("The opsRequest queue is limited to a size of %d", opsRequestQueueLimitSize))
+			}
+			added = true
+			index = len(queue)
+			queue = append(queue, opsv1alpha1.OpsRecorder{
+				Name: op.Name, Type: op.Spec.Type, QueueBySelf: behaviour.QueueBySelf, InQueue: true,
+			})
 		}
-		return existOtherRunningOps(opsRequestSlice, opsRes.OpsRequest, opsBehaviour)
 	}
 
-	switch index {
-	case -1:
-		// if not exists but reach the queue limit size, throw an error
-		if len(opsRequestSlice) >= opsRequestQueueLimitSize {
-			return nil, intctrlutil.NewFatalError(fmt.Sprintf("The opsRequest queue is limited to a size of %d", opsRequestQueueLimitSize))
-		}
-		// if not exists, enqueue
-		if opsRequestSlice == nil {
-			opsRequestSlice = make([]opsv1alpha1.OpsRecorder, 0)
-		}
-		opsRecorder = opsv1alpha1.OpsRecorder{
-			Name:        opsRes.OpsRequest.Name,
-			Type:        opsRes.OpsRequest.Spec.Type,
-			QueueBySelf: opsBehaviour.QueueBySelf,
-			// check if the opsRequest should be in the queue.
-			InQueue: inQueue(),
-		}
-		opsRequestSlice = append(opsRequestSlice, opsRecorder)
-	default:
-		var doSwap bool
-		opsRequestSlice, doSwap = swapOpsWithDependentBefore(opsRequestSlice, index, opsRes)
-		// check if dependent ops are after current ops in the slice, if so swap positions and update the queue in the cluster annotation.
-		if doSwap {
-			// the opsRequest has been moved behind its dependent opsRequests and put back into the queue by
-			// swapOpsWithDependentBefore, so it can not be handled now.
-			_, opsRecorder = GetOpsRecorderFromSlice(opsRequestSlice, opsRes.OpsRequest.Name)
-			return &opsRecorder, opsutil.UpdateClusterOpsAnnotations(ctx, cli, opsRes.Cluster, opsRequestSlice)
-		}
-		if !opsRecorder.InQueue {
-			// the opsRequest is already running.
-			return &opsRecorder, nil
-		}
-		if hasStopQueueConflict(opsRequestSlice, index, opsRes.OpsRequest.Spec.Type, opsBehaviour.QueueWithStop) {
-			return &opsRecorder, nil
-		}
-		if !opsRes.OpsRequest.Spec.Force && existOtherRunningOps(opsRequestSlice, opsRes.OpsRequest, opsBehaviour) {
-			// if exists other running opsRequest, return.
-			return &opsRecorder, nil
-		}
-		// mark to handle the next opsRequest
-		opsRequestSlice[index].InQueue = false
+	deps := forAdmission.graph(cli, res, queue)
+	node, err := deps.visit(ctx, op, nil)
+	if err != nil {
+		return false, err
 	}
-	return &opsRecorder, opsutil.UpdateClusterOpsAnnotations(ctx, cli, opsRes.Cluster, opsRequestSlice)
+	wait := node.waiting
+	if index >= 0 {
+		if !wait && queue[index].InQueue {
+			if err := deps.loadQueue(ctx); err != nil {
+				return false, err
+			}
+			wait = queueBlocked(queue, index, deps.nodes)
+		}
+		if added || queue[index].InQueue != wait {
+			queue[index].InQueue = wait
+			if err := opsutil.UpdateClusterOpsAnnotations(ctx, cli, res.Cluster, queue); err != nil {
+				return false, err
+			}
+		}
+	}
+	if wait {
+		return false, nil
+	}
+	return node.checkPrerequisites(ctx, cli, res)
 }
 
-func hasStopQueueConflict(queue []opsv1alpha1.OpsRecorder, index int, opsType opsv1alpha1.OpsType, queueWithStop bool) bool {
-	if opsType != opsv1alpha1.StopType && !queueWithStop {
-		return false
-	}
-	for i := 0; i < index; i++ {
-		if opsType == opsv1alpha1.StopType {
-			if behaviour, ok := GetOpsManager().OpsMap[queue[i].Type]; ok && behaviour.QueueWithStop {
-				return true
-			}
+func bypassesQueue(op *opsv1alpha1.OpsRequest) bool {
+	return op != nil && op.Force() && !op.Spec.EnqueueOnForce
+}
+
+func sameQueue(a, b opsv1alpha1.OpsRecorder) bool {
+	return a.Type == b.Type || (!a.QueueBySelf && !b.QueueBySelf)
+}
+
+// Grants are not reordered. Force can bypass older grants, but a request
+// resuming with a later holder can only overlap it in the cases below.
+func queueBlocked(queue []opsv1alpha1.OpsRecorder, index int, deps map[string]*queueDependencies) bool {
+	current := queue[index]
+	op := deps[current.Name].op
+	for i, holder := range queue {
+		if holder.InQueue {
 			continue
 		}
-		if queue[i].Type == opsv1alpha1.StopType {
+		if stopConflict(current.Type, holder.Type) {
 			return true
 		}
+		if !sameQueue(current, holder) {
+			continue
+		}
+		if !bypassesQueue(op) || (i > index && !canRunWithLaterHolder(op, deps[holder.Name].op)) {
+			return true
+		}
+	}
+	return waitsForEarlierRequest(queue, index, deps)
+}
+
+func canRunWithLaterHolder(op, holder *opsv1alpha1.OpsRequest) bool {
+	if holder == nil {
+		return false
+	}
+	if ha := op.Annotations[constant.DisableHAAnnotationKey]; ha != "" && ha == holder.Annotations[constant.DisableHAAnnotationKey] {
+		return false
+	}
+	switch op.Spec.Type {
+	case opsv1alpha1.HorizontalScalingType:
+		return holder.Spec.Type == opsv1alpha1.VerticalScalingType
+	case opsv1alpha1.VerticalScalingType:
+		return holder.Spec.Type == opsv1alpha1.HorizontalScalingType
+	case opsv1alpha1.StopType:
+		return stopCanAbort(newComponentOpsHelper(op.Spec.StopList), holder)
 	}
 	return false
 }
 
-func swapOpsWithDependentBefore(opsRequestSlice []opsv1alpha1.OpsRecorder, currentIndex int, opsRes *OpsResource) ([]opsv1alpha1.OpsRecorder, bool) {
-	dependentOpsStr := opsRes.OpsRequest.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey]
-	if dependentOpsStr == "" {
-		return opsRequestSlice, false
-	}
-	dependentSet := make(map[string]struct{})
-	for _, name := range strings.Split(dependentOpsStr, ",") {
-		dependentSet[name] = struct{}{}
-	}
-	var doSwap bool
-	for i := currentIndex + 1; i < len(opsRequestSlice); i++ {
-		if _, ok := dependentSet[opsRequestSlice[i].Name]; ok {
-			opsRequestSlice[currentIndex], opsRequestSlice[i] = opsRequestSlice[i], opsRequestSlice[currentIndex]
-			currentIndex = i
-			doSwap = true
-		}
-	}
-	if doSwap {
-		// the opsRequest has been moved behind its dependent opsRequests, and the opsRequests before it
-		// are waiting for the queue lock. It must be put back into the queue (InQueue=true) instead of
-		// keeping holding the queue lock, otherwise the opsRequests before it can never be handled
-		// while it is waiting for them to succeed, which deadlocks the queue.
-		opsRequestSlice[currentIndex].InQueue = true
-	}
-	return opsRequestSlice, doSwap
+type preemptionDecision struct {
+	by       string
+	wait     bool
+	matchErr error // Checked after the request handles incoming preemption and validates its targets.
 }
 
-// existOtherRunningOps checks if exists other running opsRequest.
-func existOtherRunningOps(opsRecorderSlice []opsv1alpha1.OpsRecorder, opsRequest *opsv1alpha1.OpsRequest, opsBehaviour OpsBehaviour) bool {
-	// the dependent opsRequests of the current one are still in the queue, so it can not acquire
-	// the queue lock now, otherwise it holds the lock while waiting for the opsRequests in front
-	// of it, and the queue is deadlocked.
-	if anyDependentOpsInQueue(opsRecorderSlice, opsRequest) {
+// preemption returns an error only when the queue or dependencies cannot be read.
+// An outgoing match error does not prevent another request from preempting us.
+func preemption(ctx context.Context, cli client.Reader, res *OpsResource) (preemptionDecision, error) {
+	var decision preemptionDecision
+	op := res.OpsRequest
+	if !ParticipatesInPreemption(op.Spec.Type) {
+		return decision, nil
+	}
+	queue, err := opsutil.GetOpsRequestSliceFromCluster(res.Cluster)
+	if err != nil || len(queue) < 2 {
+		return decision, err
+	}
+	current, _ := GetOpsRecorderFromSlice(queue, op.Name)
+	if current < 0 {
+		return decision, nil
+	}
+	requests := make([]*opsv1alpha1.OpsRequest, len(queue))
+	for i, record := range queue {
+		if i == current {
+			requests[i] = op
+			continue
+		}
+		if !ParticipatesInPreemption(record.Type) {
+			continue
+		}
+		other := &opsv1alpha1.OpsRequest{}
+		if err := cli.Get(ctx, client.ObjectKey{Namespace: op.Namespace, Name: record.Name}, other); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return decision, err
+		}
+		requests[i] = other
+	}
+
+	deps := forPreemption.graph(cli, res, queue)
+	edges := make([]sets.Set[int], len(queue))
+	for i, source := range requests {
+		if queue[i].InQueue || !canPreempt(res.Cluster, source, i == current) {
+			continue
+		}
+		edges[i] = sets.New[int]()
+		for j, target := range requests {
+			if target == nil || i == j || (j < i && queue[j].InQueue && !bypassesQueue(source)) {
+				continue
+			}
+			// Check every earlier scaling request in queue order. A rejected
+			// scale-in cannot preempt a later shard change, even when a
+			// different request is evaluating the same queue.
+			match, err := matchesPreemption(res, source, target, j < i)
+			if err != nil {
+				if i == current {
+					decision.matchErr = err
+				}
+				break
+			}
+			if !match {
+				continue
+			}
+			if target.Status.Phase == opsv1alpha1.OpsPendingPhase && target.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] != "" {
+				if i != current && j != current {
+					continue // Pending requests cannot be part of a preemption cycle.
+				}
+				// A prerequisite must not abort its own successor or an isolated cycle.
+				node, err := deps.visit(ctx, target, nil)
+				if err != nil {
+					return decision, err
+				}
+				if node.waitsOnCycle || node.before.Has(source.Name) {
+					continue
+				}
+			}
+			edges[i].Insert(j)
+		}
+	}
+	if i := preemptor(edges, current); i >= 0 {
+		decision.by = queue[i].Name
+	}
+	decision.wait = len(edges[current]) != 0
+	return decision, nil
+}
+
+func canPreempt(cluster *appsv1.Cluster, source *opsv1alpha1.OpsRequest, current bool) bool {
+	if source == nil || source.Status.Phase != opsv1alpha1.OpsCreatingPhase || !source.DeletionTimestamp.IsZero() {
+		return false
+	}
+	// A supported cancellation takes precedence over dispatch, even before
+	// the source has reconciled the change to spec.cancel.
+	if source.Spec.Cancel && GetOpsManager().OpsMap[source.Spec.Type].CancelFunc != nil && !changesShardCount(source) {
+		return false
+	}
+	// Stop is a no-op and horizontal scaling is rejected in these phases.
+	if (source.Spec.Type == opsv1alpha1.StopType || source.Spec.Type == opsv1alpha1.HorizontalScalingType) && IsClusterStoppedOrStopping(cluster) {
+		return false
+	}
+	if _, expired := opsTimeout(source); expired && !current {
+		return false
+	}
+	return true
+}
+
+// ParticipatesInPreemption reports whether a request of this type can preempt or be preempted.
+func ParticipatesInPreemption(kind opsv1alpha1.OpsType) bool {
+	switch kind {
+	case opsv1alpha1.StartType, opsv1alpha1.StopType, opsv1alpha1.RestartType,
+		opsv1alpha1.VerticalScalingType, opsv1alpha1.HorizontalScalingType, opsv1alpha1.UpgradeType:
 		return true
 	}
-	for i := range opsRecorderSlice {
-		if opsBehaviour.QueueByCluster && opsRecorderSlice[i].QueueBySelf {
+	return false
+}
+
+// Start and Stop scan both sides of their queue entry. The other actions
+// can only supersede earlier requests, even when admitted out of order.
+func matchesPreemption(res *OpsResource, source, target *opsv1alpha1.OpsRequest, earlier bool) (bool, error) {
+	a, b := &source.Spec, &target.Spec
+	switch a.Type {
+	case opsv1alpha1.StopType:
+		return stopCanAbort(newComponentOpsHelper(a.StopList), target), nil
+	case opsv1alpha1.StartType:
+		return b.Type == opsv1alpha1.StopType && stopCanAbort(newComponentOpsHelper(b.StopList), source), nil
+	}
+	if !earlier {
+		return false, nil
+	}
+	switch a.Type {
+	case opsv1alpha1.RestartType:
+		return b.Type == a.Type && hasIntersectionCompOpsList(newComponentOpsHelper(a.RestartList).componentOpsSet, b.RestartList), nil
+	case opsv1alpha1.VerticalScalingType:
+		return b.Type == a.Type && hasIntersectionCompOpsList(newComponentOpsHelper(a.VerticalScalingList).componentOpsSet, b.VerticalScalingList), nil
+	case opsv1alpha1.UpgradeType:
+		return b.Type == a.Type && a.Upgrade != nil && b.Upgrade != nil &&
+			hasIntersectionCompOpsList(newComponentOpsHelper(a.Upgrade.Components).componentOpsSet, b.Upgrade.Components), nil
+	case opsv1alpha1.HorizontalScalingType:
+		if b.Type == a.Type {
+			candidate := &OpsResource{Cluster: res.Cluster, Runtimes: res.Runtimes, OpsRequest: source}
+			return (horizontalScalingOpsHandler{}).preempts(candidate, target)
+		}
+		return b.Type == opsv1alpha1.StartType, nil
+	}
+	return false, nil
+}
+
+// Only the earliest member of a cycle yields to an internal edge. An
+// incoming edge from outside the cycle always applies. The queue is bounded.
+func preemptor(edges []sets.Set[int], current int) int {
+	if len(edges[current]) == 0 {
+		return slices.IndexFunc(edges, func(targets sets.Set[int]) bool { return targets.Has(current) })
+	}
+	reach := make([]sets.Set[int], len(edges))
+	for i := range edges {
+		reach[i] = edges[i].Clone()
+	}
+	for k := range reach {
+		for i := range reach {
+			if reach[i].Has(k) {
+				maps.Copy(reach[i], reach[k])
+			}
+		}
+	}
+	first := true
+	for i := range current {
+		if reach[i].Has(current) && reach[current].Has(i) {
+			first = false
+			break
+		}
+	}
+	for i, targets := range edges {
+		if targets.Has(current) && (first || !reach[current].Has(i)) {
+			return i
+		}
+	}
+	return -1
+}
+
+func stopConflict(a, b opsv1alpha1.OpsType) bool {
+	if b == opsv1alpha1.StopType {
+		a, b = b, a
+	}
+	return a == opsv1alpha1.StopType && GetOpsManager().OpsMap[b].QueueWithStop
+}
+
+// SuccessfulOpsDependencies returns the names declared by the request in its namespace.
+func SuccessfulOpsDependencies(op *opsv1alpha1.OpsRequest) []string {
+	if names := op.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey]; names != "" {
+		return strings.Split(names, ",")
+	}
+	return nil
+}
+
+type dependencyPurpose int
+
+const (
+	forAdmission dependencyPurpose = iota
+	forPreemption
+)
+
+// Admission stops at the first decisive result in declaration order. For
+// preemption, a failed or missing sibling does not erase a declared successor.
+// That successor must evaluate the failure itself when admitted.
+func (purpose dependencyPurpose) readPrerequisites(ctx context.Context, reader client.Reader, op *opsv1alpha1.OpsRequest) ([]*opsv1alpha1.OpsRequest, *opsv1alpha1.OpsRequest, error) {
+	var unfinished []*opsv1alpha1.OpsRequest
+	seen := sets.New[string]()
+	for _, name := range SuccessfulOpsDependencies(op) {
+		if seen.Has(name) {
 			continue
 		}
-		if opsBehaviour.QueueBySelf && opsRecorderSlice[i].Type != opsRequest.Spec.Type {
+		seen.Insert(name)
+		dep := &opsv1alpha1.OpsRequest{}
+		if err := reader.Get(ctx, client.ObjectKey{Namespace: op.Namespace, Name: name}, dep); err != nil {
+			if purpose == forPreemption && apierrors.IsNotFound(err) {
+				continue
+			}
+			return nil, nil, err
+		}
+		if !dep.IsComplete() {
+			unfinished = append(unfinished, dep)
+		} else if purpose == forAdmission && dep.Status.Phase != opsv1alpha1.OpsSucceedPhase {
+			return nil, dep, nil
+		}
+	}
+	return unfinished, nil, nil
+}
+
+type queueDependencies struct {
+	op           *opsv1alpha1.OpsRequest
+	before       sets.Set[string] // transitive predecessors in this Cluster's queue
+	waitsOnCycle bool             // in a cycle or waiting for one
+	waiting      bool             // at least one unfinished direct prerequisite
+	failed       *opsv1alpha1.OpsRequest
+	missing      error
+}
+
+// One traversal per reconciliation. A nil node marks the active path.
+type dependencyGraph struct {
+	purpose dependencyPurpose
+	reader  client.Reader
+	res     *OpsResource
+	queue   []opsv1alpha1.OpsRecorder
+	nodes   map[string]*queueDependencies
+}
+
+func (purpose dependencyPurpose) graph(reader client.Reader, res *OpsResource, queue []opsv1alpha1.OpsRecorder) *dependencyGraph {
+	return &dependencyGraph{purpose: purpose, reader: reader, res: res, queue: queue, nodes: make(map[string]*queueDependencies)}
+}
+
+// A started operation still precedes its waiters, but no longer waits on
+// its own prerequisites. Follow Pending operations even outside the queue.
+func (g *dependencyGraph) visit(ctx context.Context, op *opsv1alpha1.OpsRequest, path []string) (*queueDependencies, error) {
+	name := op.Name
+	if node, seen := g.nodes[name]; seen {
+		if node == nil {
+			// A back edge to our root proves membership. A cycle farther
+			// upstream only blocks us, and its members report it themselves.
+			if name == g.res.OpsRequest.Name && g.res.Recorder != nil {
+				g.res.Recorder.Eventf(g.res.OpsRequest, corev1.EventTypeWarning, "CircularDependency",
+					"Circular dependency detected: %s -> %s", strings.Join(path, " -> "), name)
+			}
+			return &queueDependencies{waitsOnCycle: true}, nil
+		}
+		return node, nil
+	}
+	node := &queueDependencies{op: op, before: sets.New[string]()}
+	g.nodes[name] = node
+	if op.Status.Phase != "" && op.Status.Phase != opsv1alpha1.OpsPendingPhase {
+		return node, nil
+	}
+	// Only the owner applies cancellation or validation errors after admission.
+	unfinished, failed, err := g.purpose.readPrerequisites(ctx, g.reader, op)
+	node.failed = failed
+	node.waiting = len(unfinished) > 0
+	if err != nil {
+		node.missing = err
+		return node, client.IgnoreNotFound(err)
+	}
+	g.nodes[name] = nil
+	path = append(path, name)
+	for _, dep := range unfinished {
+		parent, err := g.visit(ctx, dep, path)
+		if err != nil {
+			return nil, err
+		}
+		node.waitsOnCycle = node.waitsOnCycle || parent.waitsOnCycle
+		if index, _ := GetOpsRecorderFromSlice(g.queue, dep.Name); index >= 0 {
+			node.before.Insert(dep.Name)
+		}
+		maps.Copy(node.before, parent.before)
+	}
+	g.nodes[name] = node
+	return node, nil
+}
+
+// Only admission needs the other waiters' ordering. Preemption follows the
+// dependencies of its candidates using the same traversal.
+func (g *dependencyGraph) loadQueue(ctx context.Context) error {
+	current := g.res.OpsRequest
+	for _, record := range g.queue {
+		if !record.InQueue && !bypassesQueue(current) {
 			continue
 		}
-		if !opsRecorderSlice[i].InQueue {
-			return true
+		if _, seen := g.nodes[record.Name]; seen {
+			continue
+		}
+		op := &opsv1alpha1.OpsRequest{}
+		if err := g.reader.Get(ctx, client.ObjectKey{Namespace: current.Namespace, Name: record.Name}, op); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return err
+			}
+			g.nodes[record.Name] = &queueDependencies{before: sets.New[string]()}
+			continue
+		}
+		if _, err := g.visit(ctx, op, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Preserve the earliest waiter's priority first. For [A, B, C] where A
+// needs C, keeping A before B means C must also precede B. Neither a FIFO
+// edge nor the Stop/VolumeExpansion order may close a dependency cycle.
+func waitsForEarlierRequest(queue []opsv1alpha1.OpsRecorder, index int, deps map[string]*queueDependencies) bool {
+	for i, first := range queue[:index] {
+		if !first.InQueue || deps[first.Name].waitsOnCycle {
+			continue
+		}
+		for _, next := range queue[i+1:] {
+			if !next.InQueue || deps[next.Name].waitsOnCycle || deps[first.Name].before.Has(next.Name) {
+				continue
+			}
+			ordinary := sameQueue(first, next) && !bypassesQueue(deps[next.Name].op)
+			if !ordinary && !stopConflict(first.Type, next.Type) {
+				continue
+			}
+			if next.Name == queue[index].Name {
+				return true
+			}
+			addQueuePrecedence(queue, deps, first.Name, next.Name)
 		}
 	}
 	return false
 }
 
-// anyDependentOpsInQueue checks whether any dependent opsRequest of the current one is still in the
-// queue. An opsRequest is removed from the queue once it is completed, so an opsRequest in the queue
-// means it has not succeeded yet.
-func anyDependentOpsInQueue(opsRecorderSlice []opsv1alpha1.OpsRecorder, opsRequest *opsv1alpha1.OpsRequest) bool {
-	dependentOpsStr := opsRequest.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey]
-	if dependentOpsStr == "" {
-		return false
-	}
-	dependentOps := strings.Split(dependentOpsStr, ",")
-	for i := range opsRecorderSlice {
-		if slices.Contains(dependentOps, opsRecorderSlice[i].Name) {
-			return true
+// When first precedes next, all waiters that need next inherit the same
+// predecessors. Only queue members participate, including paths via Backup.
+func addQueuePrecedence(queue []opsv1alpha1.OpsRecorder, deps map[string]*queueDependencies, first, next string) {
+	for _, entry := range queue {
+		if !entry.InQueue {
+			continue
+		}
+		before := deps[entry.Name].before
+		if entry.Name == next || before.Has(next) {
+			before.Insert(first)
+			maps.Copy(before, deps[first].before)
 		}
 	}
-	return false
 }

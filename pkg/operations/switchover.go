@@ -22,7 +22,6 @@ package operations
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"time"
 
 	"github.com/pkg/errors"
@@ -68,12 +67,11 @@ func (r switchoverOpsHandler) ActionStartedCondition(reqCtx intctrlutil.RequestC
 	return opsv1alpha1.NewSwitchoveringCondition(opsRes.Cluster.Generation, ""), nil
 }
 
+// Action has no work after target validation. ReconcileAction dispatches the switch.
 func (r switchoverOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
-	return switchoverPreCheck(reqCtx, cli, opsRes, opsRes.OpsRequest.Spec.SwitchoverList)
+	return nil
 }
 
-// ReconcileAction will be performed when action is done and loops till OpsRequest.status.phase is Succeed/Failed.
-// the Reconcile function for switchover opsRequest.
 func (r switchoverOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error) {
 	var (
 		opsRequestPhase = opsv1alpha1.OpsRunningPhase
@@ -94,24 +92,47 @@ func (r switchoverOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli
 	return opsRequestPhase, 5 * time.Second, nil
 }
 
-// SaveLastConfiguration this operation only restart the pods of the component, no changes for Cluster.spec.
-// empty implementation here.
+// Switchover does not change Cluster.spec.
 func (r switchoverOpsHandler) SaveLastConfiguration(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
 	return nil
 }
 
-// switchoverPreCheck checks whether the component need switchover.
-func switchoverPreCheck(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource, switchoverList []opsv1alpha1.Switchover) error {
-	opsRequest := opsRes.OpsRequest
-	if opsRequest.Status.Components == nil {
-		opsRequest.Status.Components = make(map[string]opsv1alpha1.OpsRequestComponentStatus)
-	}
-
-	for _, switchover := range switchoverList {
-		compName, err := getSwitchoverClusterComponentName(reqCtx.Ctx, cli, opsRes.Cluster, switchover)
+func checkSwitchoverTargets(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (string, error) {
+	ops := opsRes.OpsRequest
+	var names []string
+	var lookupErr error
+	for _, sw := range ops.Spec.SwitchoverList {
+		name, err := getSwitchoverClusterComponentName(reqCtx.Ctx, cli, opsRes.Cluster, sw)
 		if err != nil {
-			return err
+			if lookupErr == nil {
+				lookupErr = err
+			}
+			continue
 		}
+		if isTargetStopped(opsRes.Cluster, name) {
+			return name, nil
+		}
+		// Keep scanning for stopped targets, but precheck only the resolved prefix.
+		if lookupErr == nil {
+			names = append(names, name)
+		}
+	}
+	if ops.Status.Phase != opsv1alpha1.OpsCreatingPhase {
+		return "", nil
+	}
+	if err := switchoverPreCheck(reqCtx, cli, opsRes, names); err != nil {
+		return "", err
+	}
+	return "", lookupErr
+}
+
+// Check targets in request order before the manager disables HA.
+func switchoverPreCheck(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource, names []string) error {
+	opsRequest := opsRes.OpsRequest
+	components := make(map[string]opsv1alpha1.OpsRequestComponentStatus)
+
+	for i, compName := range names {
+		switchover := opsRequest.Spec.SwitchoverList[i]
 		synthesizedComp, err := buildSynthesizedComp(reqCtx.Ctx, cli, opsRes, switchover)
 		if err != nil {
 			return err
@@ -149,18 +170,23 @@ func switchoverPreCheck(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes
 			}
 		}
 
-		opsRequest.Status.Components[compName] = opsv1alpha1.OpsRequestComponentStatus{
-			Phase: appsv1.UpdatingComponentPhase,
-			ProgressDetails: []opsv1alpha1.ProgressStatusDetail{
-				{
-					Group:     roleName,
-					ObjectKey: getProgressObjectKey(KBSwitchoverKey, compName),
-					Status:    opsv1alpha1.PendingProgressStatus,
-					Message:   fmt.Sprintf("start to switchover for component %s", compName),
-				},
-			},
+		// The runtime belongs to the sharding, but each shard transfers its own role.
+		status := components[compName]
+		status.Phase = appsv1.UpdatingComponentPhase
+		detail := opsv1alpha1.ProgressStatusDetail{
+			Group:     roleName,
+			ObjectKey: getProgressObjectKey(KBSwitchoverKey, synthesizedComp.Name),
+			Status:    opsv1alpha1.PendingProgressStatus,
+			Message:   fmt.Sprintf("start to switchover for component %s", synthesizedComp.Name),
 		}
+		if existing := findStatusProgressDetail(status.ProgressDetails, detail.ObjectKey); existing != nil {
+			*existing = detail
+		} else {
+			status.ProgressDetails = append(status.ProgressDetails, detail)
+		}
+		components[compName] = status
 	}
+	opsRequest.Status.Components = components
 	return nil
 }
 
@@ -175,23 +201,36 @@ func handleSwitchovers(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes 
 	var completedCount, failedCount int32
 
 	opsRequest := opsRes.OpsRequest
-	oldOpsRequestStatus := opsRequest.Status.DeepCopy()
-	patch := client.MergeFrom(opsRequest.DeepCopy())
 
+	var reconcileErr error
 	for _, switchover := range opsRequest.Spec.SwitchoverList {
-		if err := handleSwitchover(reqCtx, cli, opsRes, &switchover, opsRequest, &completedCount, &failedCount); err != nil {
-			return expectCount, completedCount, failedCount, err
+		reconcileErr = handleSwitchover(reqCtx, cli, opsRes, &switchover, opsRequest, &completedCount, &failedCount)
+		if reconcileErr != nil {
+			break
 		}
 	}
 
-	opsRequest.Status.Progress = fmt.Sprintf("%d/%d", completedCount, expectCount)
-	if !reflect.DeepEqual(*oldOpsRequestStatus, opsRequest.Status) {
-		if err := cli.Status().Patch(reqCtx.Ctx, opsRequest, patch); err != nil {
-			return expectCount, completedCount, failedCount, err
+	if reconcileErr == nil {
+		opsRequest.Status.Progress = fmt.Sprintf("%d/%d", completedCount, expectCount)
+	} else {
+		// The loop may have stopped before reaching previously completed shards.
+		var details, completed int32
+		for _, status := range opsRequest.Status.Components {
+			for _, detail := range status.ProgressDetails {
+				details++
+				if isCompletedProgressStatus(detail.Status) {
+					completed++
+				}
+			}
+		}
+		// Repeated targets share a detail. Only a full pass can count those requests.
+		// Writing 0/N here can invalidate a retry that still sees the initial progress.
+		if completed > 0 && details == expectCount {
+			opsRequest.Status.Progress = fmt.Sprintf("%d/%d", completed, expectCount)
 		}
 	}
 
-	return expectCount, completedCount, failedCount, nil
+	return expectCount, completedCount, failedCount, reconcileErr
 }
 
 func handleSwitchover(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource, switchover *opsv1alpha1.Switchover, opsRequest *opsv1alpha1.OpsRequest, completedCount, failedCount *int32) error {
@@ -218,10 +257,10 @@ func handleSwitchover(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *
 	if err != nil {
 		return err
 	}
-	objectKey := getProgressObjectKey(KBSwitchoverKey, compName)
+	objectKey := getProgressObjectKey(KBSwitchoverKey, synthesizedComp.Name)
 	progressDetail := findStatusProgressDetail(opsRequest.Status.Components[compName].ProgressDetails, objectKey)
 	if progressDetail == nil {
-		return fmt.Errorf("progress detail not found for component %s", compName)
+		return fmt.Errorf("progress detail not found for component %s", synthesizedComp.Name)
 	}
 	runtime, err := opsRes.GetRuntime(compName)
 	if err != nil {

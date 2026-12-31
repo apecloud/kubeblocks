@@ -21,7 +21,6 @@ package operations
 
 import (
 	"fmt"
-	"reflect"
 	"strings"
 	"time"
 
@@ -126,14 +125,12 @@ func validateExposeTargets(exposes []opsv1alpha1.Expose) error {
 
 func (e ExposeOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli client.Client, opsResource *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error) {
 	var (
-		opsRequest          = opsResource.OpsRequest
-		oldOpsRequestStatus = opsRequest.Status.DeepCopy()
-		opsRequestPhase     = opsv1alpha1.OpsRunningPhase
+		opsRequest      = opsResource.OpsRequest
+		opsRequestPhase = opsv1alpha1.OpsRunningPhase
 	)
 	if err := validateExposeTargets(opsRequest.Spec.ExposeList); err != nil {
 		return opsRequestPhase, 0, err
 	}
-	patch := client.MergeFrom(opsRequest.DeepCopy())
 
 	// update component status
 	if opsRequest.Status.Components == nil {
@@ -170,13 +167,6 @@ func (e ExposeOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli cli
 		opsRequest.Status.Components[componentName] = status
 	}
 	opsRequest.Status.Progress = fmt.Sprintf("%d/%d", actualProgressCount, expectProgressCount)
-
-	// patch OpsRequest.status.components
-	if !reflect.DeepEqual(*oldOpsRequestStatus, opsRequest.Status) {
-		if err := cli.Status().Patch(reqCtx.Ctx, opsRequest, patch); err != nil {
-			return opsRequestPhase, 0, err
-		}
-	}
 
 	if actualProgressCount == expectProgressCount {
 		opsRequestPhase = opsv1alpha1.OpsSucceedPhase

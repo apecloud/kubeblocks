@@ -216,7 +216,7 @@ var _ = Describe("", func() {
 				Expect(detail.Status).Should(Equal(detailStatus))
 				opsRes.OpsRequest = persisted
 			}
-			checkProgress(opsv1alpha1.OpsCreatingPhase, "0/1", opsv1alpha1.ProcessingProgressStatus)
+			checkProgress(opsv1alpha1.OpsRunningPhase, "0/1", opsv1alpha1.ProcessingProgressStatus)
 
 			its := &workloads.InstanceSet{}
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: compObj.Name, Namespace: clusterObj.Namespace}, its)).Should(Succeed())
@@ -230,14 +230,14 @@ var _ = Describe("", func() {
 			})).Should(Succeed())
 			_, err = GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			checkProgress(opsv1alpha1.OpsCreatingPhase, "0/1", opsv1alpha1.ProcessingProgressStatus)
+			checkProgress(opsv1alpha1.OpsRunningPhase, "0/1", opsv1alpha1.ProcessingProgressStatus)
 
 			Expect(testapps.ChangeObjStatus(&testCtx, its, func() {
 				its.Status.InstanceStatus[1].Role = testapps.Leader
 			})).Should(Succeed())
 			_, err = GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			checkProgress(opsv1alpha1.OpsCreatingPhase, "0/1", opsv1alpha1.ProcessingProgressStatus)
+			checkProgress(opsv1alpha1.OpsRunningPhase, "0/1", opsv1alpha1.ProcessingProgressStatus)
 
 			Expect(testapps.ChangeObjStatus(&testCtx, its, func() {
 				its.Status.InstanceStatus[0].Role = testapps.Follower

@@ -86,19 +86,7 @@ func (u upgradeOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Clie
 	}); err != nil {
 		return err
 	}
-	// abort earlier running upgrade opsRequest.
-	if err := abortEarlierOpsRequestWithSameKind(reqCtx, cli, opsRes, []opsv1alpha1.OpsType{opsv1alpha1.UpgradeType},
-		func(earlierOps *opsv1alpha1.OpsRequest) (bool, error) {
-			for _, v := range earlierOps.Spec.Upgrade.Components {
-				// abort the earlierOps if exists the same component.
-				if _, ok := compOpsHelper.componentOpsSet[v.ComponentName]; ok {
-					return true, nil
-				}
-			}
-			return false, nil
-		}); err != nil {
-		return err
-	}
+
 	return cli.Update(reqCtx.Ctx, opsRes.Cluster)
 }
 

@@ -26,7 +26,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -49,6 +49,21 @@ func (e *WaitForClusterPhaseErr) Error() string {
 	return fmt.Sprintf("wait for cluster %s to reach phase %v, current status is :%s", e.clusterName, e.expectedPhase, e.currentPhase)
 }
 
+// patchOpsProgress saves confirmed work even if the handler returned an error.
+// A failed write must stop this pass before any terminal result is published.
+func patchOpsProgress(ctx context.Context, cli client.Client, ops *opsv1alpha1.OpsRequest, old *opsv1alpha1.OpsRequestStatus) error {
+	if old.Phase == ops.Status.Phase && old.Progress == ops.Status.Progress &&
+		apiequality.Semantic.DeepEqual(old.Components, ops.Status.Components) {
+		return nil
+	}
+
+	// Use the version returned by any guarded write during Action.
+	before := *ops
+	before.Status = *old
+	patch := client.MergeFromWithOptions(&before, client.MergeFromWithOptimisticLock{})
+	return cli.Status().Patch(ctx, ops, patch)
+}
+
 // PatchOpsStatusWithOpsDeepCopy patches OpsRequest.status with the deepCopy opsRequest.
 func PatchOpsStatusWithOpsDeepCopy(ctx context.Context,
 	cli client.Client,
@@ -57,7 +72,7 @@ func PatchOpsStatusWithOpsDeepCopy(ctx context.Context,
 	phase opsv1alpha1.OpsPhase,
 	condition ...*metav1.Condition) error {
 
-	opsRequest := opsRes.OpsRequest
+	opsRequest := opsRes.OpsRequest.DeepCopy()
 	for _, v := range condition {
 		if v != nil {
 			opsRequest.SetStatusCondition(*v)
@@ -67,24 +82,17 @@ func PatchOpsStatusWithOpsDeepCopy(ctx context.Context,
 	if phase == opsv1alpha1.OpsCreatingPhase && opsRequest.Status.StartTimestamp.IsZero() {
 		opsRequest.Status.StartTimestamp = metav1.Now()
 	}
-	if phase == opsv1alpha1.OpsCreatingPhase || phase == opsv1alpha1.OpsRunningPhase {
-		// A stale reconcile must not replace the saved configuration or execution results.
-		patch := client.MergeFromWithOptions(opsRequestDeepCopy, client.MergeFromWithOptimisticLock{})
-		if err := cli.Status().Patch(ctx, opsRequest, patch); err != nil {
-			return err
-		}
-		recordOpsEvents(opsRes, condition)
-		return nil
+	if opsRequest.IsComplete() {
+		opsRequest.Status.CompletionTimestamp = metav1.Now()
 	}
-
+	// Only a subsequent reconciliation that observes completion may release the queue.
+	patch := client.MergeFromWithOptions(opsRequestDeepCopy, client.MergeFromWithOptimisticLock{})
+	if err := cli.Status().Patch(ctx, opsRequest, patch); err != nil {
+		return err
+	}
+	*opsRes.OpsRequest = *opsRequest
 	recordOpsEvents(opsRes, condition)
-	if opsRequest.IsComplete(phase) {
-		opsRequest.Status.CompletionTimestamp = metav1.Time{Time: time.Now()}
-		if err := RemoveFromQueue(ctx, cli, opsRes.Cluster, opsRequest.Name); err != nil {
-			return err
-		}
-	}
-	return cli.Status().Patch(ctx, opsRequest, client.MergeFrom(opsRequestDeepCopy))
+	return nil
 }
 
 func recordOpsEvents(opsRes *OpsResource, conditions []*metav1.Condition) {
@@ -105,18 +113,17 @@ func PatchOpsStatus(ctx context.Context,
 	opsRes *OpsResource,
 	phase opsv1alpha1.OpsPhase,
 	condition ...*metav1.Condition) error {
-	return PatchOpsStatusWithOpsDeepCopy(ctx, cli, opsRes, opsRes.OpsRequest.DeepCopy(), phase, condition...)
+	return PatchOpsStatusWithOpsDeepCopy(ctx, cli, opsRes, opsRes.OpsRequest, phase, condition...)
 }
 
 // PatchClusterNotFound patches ClusterNotFound condition to the OpsRequest.status.conditions.
 func PatchClusterNotFound(ctx context.Context, cli client.Client, opsRes *OpsResource) error {
-	message := fmt.Sprintf("spec.clusterName %s is not found", opsRes.OpsRequest.Spec.GetClusterName())
-	condition := opsv1alpha1.NewValidateFailedCondition(opsv1alpha1.ReasonClusterNotFound, message)
-	opsPhase := opsv1alpha1.OpsFailedPhase
-	if opsRes.OpsRequest.IsComplete() {
-		opsPhase = opsRes.OpsRequest.Status.Phase
-	}
-	return PatchOpsStatus(ctx, cli, opsRes, opsPhase, condition)
+	return PatchOpsStatus(ctx, cli, opsRes, opsv1alpha1.OpsFailedPhase, clusterNotFoundCondition(opsRes.OpsRequest))
+}
+
+func clusterNotFoundCondition(ops *opsv1alpha1.OpsRequest) *metav1.Condition {
+	message := fmt.Sprintf("spec.clusterName %s is not found", ops.Spec.GetClusterName())
+	return opsv1alpha1.NewValidateFailedCondition(opsv1alpha1.ReasonClusterNotFound, message)
 }
 
 // PatchOpsHandlerNotSupported patches OpsNotSupported condition to the OpsRequest.status.conditions.
@@ -154,24 +161,16 @@ func patchOpsRequestToCreating(reqCtx intctrlutil.RequestCtx,
 	cli client.Client,
 	opsRes *OpsResource,
 	opsHandler OpsHandler) error {
-	// The controller flushes status changes on errors. Keep the whole preparation
-	// private until the Creating patch succeeds.
-	original := opsRes.OpsRequest
-	candidate := *opsRes
-	candidate.OpsRequest = original.DeepCopy()
-	if err := opsHandler.SaveLastConfiguration(reqCtx, cli, &candidate); err != nil {
+	before := opsRes.OpsRequest.DeepCopy()
+	if err := opsHandler.SaveLastConfiguration(reqCtx, cli, opsRes); err != nil {
 		return err
 	}
-	condition, err := opsHandler.ActionStartedCondition(reqCtx, cli, &candidate)
+	condition, err := opsHandler.ActionStartedCondition(reqCtx, cli, opsRes)
 	if err != nil {
 		return err
 	}
-	if err := PatchOpsStatusWithOpsDeepCopy(reqCtx.Ctx, cli, &candidate, original, opsv1alpha1.OpsCreatingPhase,
-		opsv1alpha1.NewValidatePassedCondition(original.Name), condition); err != nil {
-		return err
-	}
-	*original = *candidate.OpsRequest
-	return nil
+	return PatchOpsStatusWithOpsDeepCopy(reqCtx.Ctx, cli, opsRes, before, opsv1alpha1.OpsCreatingPhase,
+		opsv1alpha1.NewValidatePassedCondition(before.Name), condition)
 }
 
 // validateOpsWaitingPhase validates whether the current cluster phase is expected, and whether the waiting time exceeds the limit.
@@ -230,66 +229,6 @@ func needWaitPreConditionDeadline(ops *opsv1alpha1.OpsRequest) bool {
 		}
 	}
 	return time.Now().Before(baseTime.Add(time.Duration(*ops.Spec.PreConditionDeadlineSeconds) * time.Second))
-}
-
-func abortEarlierOpsRequestWithSameKind(reqCtx intctrlutil.RequestCtx,
-	cli client.Client,
-	opsRes *OpsResource,
-	sameKinds []opsv1alpha1.OpsType,
-	matchAbortCondition func(earlierOps *opsv1alpha1.OpsRequest) (bool, error)) error {
-	opsRequestSlice, err := opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)
-	if err != nil {
-		return err
-	}
-	// get the running opsRequest before this opsRequest to running.
-	var earlierRunningOpsSlice []opsv1alpha1.OpsRecorder
-	for i := range opsRequestSlice {
-		if !slices.Contains(sameKinds, opsRequestSlice[i].Type) {
-			continue
-		}
-		if opsRequestSlice[i].Name == opsRes.OpsRequest.Name {
-			break
-		}
-		earlierRunningOpsSlice = append(earlierRunningOpsSlice, opsRequestSlice[i])
-	}
-	if len(earlierRunningOpsSlice) == 0 {
-		return nil
-	}
-	for _, v := range earlierRunningOpsSlice {
-		earlierOps := &opsv1alpha1.OpsRequest{}
-		err = cli.Get(reqCtx.Ctx, client.ObjectKey{Name: v.Name, Namespace: opsRes.OpsRequest.Namespace}, earlierOps)
-		if err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			return err
-		}
-		if slices.Contains([]opsv1alpha1.OpsPhase{opsv1alpha1.OpsSucceedPhase, opsv1alpha1.OpsFailedPhase,
-			opsv1alpha1.OpsCancelledPhase}, earlierOps.Status.Phase) {
-			continue
-		}
-		needAborted, err := matchAbortCondition(earlierOps)
-		if err != nil {
-			return err
-		}
-		if needAborted {
-			// abort the opsRequest that matches the abort condition.
-			patch := client.MergeFrom(earlierOps.DeepCopy())
-			earlierOps.Status.Phase = opsv1alpha1.OpsAbortedPhase
-			abortedCondition := opsv1alpha1.NewAbortedCondition(fmt.Sprintf(`Aborted as a result of the latest opsRequest "%s" being overridden`, earlierOps.Name))
-			earlierOps.SetStatusCondition(*abortedCondition)
-			earlierOps.Status.CompletionTimestamp = metav1.Time{Time: time.Now()}
-			if err = cli.Status().Patch(reqCtx.Ctx, earlierOps, patch); err != nil {
-				return err
-			}
-			opsRes.Recorder.Event(earlierOps, corev1.EventTypeNormal, abortedCondition.Type, abortedCondition.Message)
-			index, _ := GetOpsRecorderFromSlice(opsRequestSlice, earlierOps.Name)
-			if index != -1 {
-				opsRequestSlice = slices.Delete(opsRequestSlice, index, index+1)
-			}
-		}
-	}
-	return opsutil.UpdateClusterOpsAnnotations(reqCtx.Ctx, cli, opsRes.Cluster, opsRequestSlice)
 }
 
 func updateHAConfigIfNecessary(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRequest *opsv1alpha1.OpsRequest, switchBoolStr string) error {

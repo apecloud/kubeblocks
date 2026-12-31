@@ -412,7 +412,9 @@ type ConfigTemplateItemDetailStatus struct {
 	// +optional
 	// CurrentRevision string `json:"currentRevision,omitempty"`
 
-	// Represents the updated revision of the configuration item. This field is optional.
+	// UpdateRevision records the ComponentParameter generation as a decimal string
+	// when the controller publishes this template. Templates that the controller
+	// does not republish can retain an earlier revision.
 	//
 	// +optional
 	UpdateRevision string `json:"updateRevision,omitempty"`
@@ -428,18 +430,32 @@ type ConfigTemplateItemDetailStatus struct {
 	ReconcileDetail *ReconcileDetail `json:"reconcileDetail,omitempty"`
 }
 
+const (
+	// ExecResultActionFailed indicates an explicit synchronous reload failure.
+	ExecResultActionFailed = "ActionFailed"
+	// ExecResultOutcomeUnknown indicates an unconfirmed synchronous reload outcome.
+	ExecResultOutcomeUnknown = "OutcomeUnknown"
+)
+
 type ReconcileDetail struct {
 	// Represents the policy applied during the most recent execution.
 	//
 	// +optional
 	Policy string `json:"policy"`
 
-	// Represents the outcome of the most recent execution.
+	// ExecResult reports the execution outcome for this revision. For synchronous
+	// reloads, `ActionFailed` indicates an explicit failure and `OutcomeUnknown`
+	// indicates an unconfirmed outcome, even if another instance reported failure.
+	// Attribute either result to the current ComponentParameter generation only
+	// when `status.observedGeneration` matches `metadata.generation`, both the
+	// ComponentParameter and the configuration item are in `FailedAndPause`, and
+	// both `updateRevision` and `currentRevision` match that generation in decimal.
 	//
 	// +optional
 	ExecResult string `json:"execResult"`
 
-	// Represents the current revision of the configuration item.
+	// CurrentRevision identifies the template revision that produced this result.
+	// Compare it with the configuration item's `updateRevision` before using the result.
 	//
 	// +optional
 	CurrentRevision string `json:"currentRevision,omitempty"`

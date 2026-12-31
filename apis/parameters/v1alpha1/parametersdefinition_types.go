@@ -135,6 +135,10 @@ type ParametersDefinitionSpec struct {
 	//   The "all" option is for certain engines that require static parameters to be set
 	//   via SQL statements before they can take effect on restart.
 	//
+	// When true, a synchronous template reconfigure ExecAction also processes changed
+	// static parameters before restart. The per-key arguments, results and diagnostics
+	// described under `dynamicParameters` apply even when the only change is a removal.
+	//
 	// +optional
 	ReloadStaticParamsBeforeRestart *bool `json:"reloadStaticParamsBeforeRestart,omitempty"`
 
@@ -146,10 +150,31 @@ type ParametersDefinitionSpec struct {
 	StaticParameters []string `json:"staticParameters,omitempty"`
 
 	// List dynamic parameters.
-	// Modifications to these parameters trigger a configuration reload without requiring a process restart.
-	// When parameter updates are applied through a ComponentDefinition config template reconfigure ExecAction,
-	// the controller invokes the action once for each updated
-	// parameter and appends the parameter name and value as the last arguments.
+	// These parameters can be reloaded without requiring a process restart.
+	// For parameter updates via a ComponentDefinition config template, synchronous
+	// reconfigure Exec receives one argument group per selected key. This includes
+	// static keys when `reloadStaticParamsBeforeRestart` is enabled.
+	//
+	// `[key, value]` sets the rendered value, including a value restored from the template
+	// after clearing an override. `[key, ""]` sets an empty string.
+	// `[key]` requests removal of an explicit setting absent from the rendered file.
+	// The addon decides the runtime effect and may accept the current value.
+	// An empty argument list does not request removal.
+	//
+	// For normal reconfigure Exec exits, 0 means success, 112 through 119 mean explicit
+	// failure (`ActionFailed`, prefer 112), and all other nonzero codes mean an unknown
+	// outcome (`OutcomeUnknown`, prefer 1). The addon must map client errors accordingly.
+	// An unconfirmed result after a timeout, lost response or signal termination is unknown.
+	// Each key is attempted once unless `retryPolicy` enables retries for both outcomes.
+	// Success advances to the next key. Exhausting retries stops the batch and reports
+	// the last attempt's result and diagnostic. Earlier changes may have taken effect.
+	//
+	// Diagnostics are user-visible text and do not determine the outcome. The addon must
+	// sanitize all Exec stderr, including on unexpected exits. Exclude parameter values,
+	// credentials, raw client output and internal errors. The action may include the
+	// parameter name in its sanitized diagnostic. KBAgent limits the message length
+	// and does not infer parameter names from arguments.
+	//
 	// If the config volume mount path can be resolved from the workload pod template,
 	// KubeBlocks also guards the action with the target rendered file checksum.
 	// When the mount path cannot be resolved, the action is invoked without the checksum guard.

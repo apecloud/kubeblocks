@@ -23,23 +23,30 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strconv"
 	"time"
 
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	parametersv1alpha1 "github.com/apecloud/kubeblocks/apis/parameters/v1alpha1"
+	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	"github.com/apecloud/kubeblocks/controllers/parameters/reconfigure"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
@@ -124,19 +131,28 @@ func (r *ReconfigureReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return intctrlutil.RequeueWithError(err, reqCtx.Log,
 			errors.Wrap(err, "failed to fetch related resources").Error())
 	}
+	var skipped *appsv1.ClusterComponentConfig
 	if isAppliedConfigs {
-		target := independentConfigurationTarget(rctx)
+		target := independentConfigurationTarget(rctx.ClusterObj, rctx.ComponentObj, config)
 		if target == nil {
 			return updateConfigPhase(r.Client, reqCtx, config, parametersv1alpha1.CFinishedPhase, configurationNoChangedMessage)
 		}
 		revision := config.Annotations[constant.ConfigurationRevision]
 		result := parseResult(config.Annotations[core.GenerateRevisionPhaseKey(revision)], revision)
 		if ptr.Equal(target.ConfigHash, computeTargetConfigHash(nil, config.Data)) && result.Revision == revision && result.Phase == parametersv1alpha1.CFinishedPhase {
-			return intctrlutil.Reconciled()
+			if result.ExecResult == reconfigure.StatusNone {
+				return intctrlutil.Reconciled()
+			}
+			skipped = target
 		}
 	}
 
 	configSpec, err := r.getConfigSpec(reqCtx, config)
+	// A file-only completion cannot confirm a synchronous action. Keep completed
+	// configurations stable when the owning ComponentParameter is gone.
+	if skipped != nil && (apierrors.IsNotFound(err) || (err == nil && !reconfigure.IsSyncExecTarget(configSpec, skipped))) {
+		return intctrlutil.Reconciled()
+	}
 	if err != nil {
 		return intctrlutil.RequeueWithError(err, reqCtx.Log,
 			errors.Wrap(err, "failed to fetch related resources").Error())
@@ -160,12 +176,33 @@ func (r *ReconfigureReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 // SetupWithManager sets up the controller with the Manager.
 func (r *ReconfigureReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return intctrlutil.NewControllerManagedBy(mgr).
-		For(&corev1.ConfigMap{}).
+		For(&corev1.ConfigMap{}, builder.WithPredicates(predicate.NewPredicateFuncs(checkConfigurationObject))).
+		Watches(&workloads.InstanceSet{}, handler.EnqueueRequestsFromMapFunc(enqueueReloadResults),
+			builder.WithPredicates(predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+				return !reflect.DeepEqual(e.ObjectOld.(*workloads.InstanceSet).Status.InstanceStatus, e.ObjectNew.(*workloads.InstanceSet).Status.InstanceStatus)
+			}})).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: viper.GetInt(constant.CfgKBReconcileWorkers) / 4,
 		}).
-		WithEventFilter(predicate.NewPredicateFuncs(checkConfigurationObject)).
 		Complete(r)
+}
+
+// The update handler maps both old and new objects, including errors that just cleared.
+func enqueueReloadResults(_ context.Context, obj client.Object) []ctrl.Request {
+	its := obj.(*workloads.InstanceSet)
+	cluster, component := its.Labels[constant.AppInstanceLabelKey], its.Labels[constant.KBAppComponentLabelKey]
+	if cluster == "" || component == "" {
+		return nil
+	}
+	var requests []ctrl.Request
+	for _, inst := range its.Status.InstanceStatus {
+		for _, cfg := range inst.Configs {
+			if cfg.Reconfigure != nil {
+				requests = append(requests, ctrl.Request{NamespacedName: client.ObjectKey{Namespace: its.Namespace, Name: core.GetComponentCfgName(cluster, component, cfg.Name)}})
+			}
+		}
+	}
+	return requests
 }
 
 func checkConfigurationObject(object client.Object) bool {
@@ -255,27 +292,26 @@ func (r *ReconfigureReconciler) sync(rctx *reconcileContext, configSpec *appsv1.
 	return r.performUpgrade(rctx, tasks)
 }
 
-func independentConfigurationTarget(rctx *reconcileContext) *appsv1.ClusterComponentConfig {
-	if rctx.ComponentObj == nil {
+func independentConfigurationTarget(cluster *appsv1.Cluster, comp *appsv1.Component, cm *corev1.ConfigMap) *appsv1.ClusterComponentConfig {
+	if comp == nil {
 		return nil
 	}
 	var configs []appsv1.ClusterComponentConfig
-	if rctx.ComponentObj.Labels[constant.KBAppShardingNameLabelKey] == "" {
-		component := rctx.ClusterObj.Spec.GetComponentByName(rctx.ComponentName)
+	if comp.Labels[constant.KBAppShardingNameLabelKey] == "" {
+		component := cluster.Spec.GetComponentByName(cm.Labels[constant.KBAppComponentLabelKey])
 		if component == nil {
 			return nil
 		}
 		configs = component.Configs
 	} else {
-		configs = rctx.ComponentObj.Spec.Configs
+		configs = comp.Spec.Configs
 	}
-	cm := rctx.configMap
 	for i := range configs {
 		config := &configs[i]
 		if ptr.Deref(config.Name, "") == cm.Labels[constant.CMConfigurationSpecProviderLabelKey] && config.ConfigHash != nil &&
 			(config.ConfigMap == nil || config.ConfigMap.Name == cm.Name) {
 			if config.ConfigMap == nil {
-				for _, actual := range rctx.ComponentObj.Spec.Configs {
+				for _, actual := range comp.Spec.Configs {
 					if ptr.Equal(actual.Name, config.Name) && actual.ConfigMap != nil && actual.ConfigMap.Name != cm.Name {
 						return nil
 					}
@@ -288,7 +324,7 @@ func independentConfigurationTarget(rctx *reconcileContext) *appsv1.ClusterCompo
 }
 
 func (r *ReconfigureReconciler) reconcileUnchangedConfig(rctx *reconcileContext, configSpec *appsv1.ComponentFileTemplate, applied bool) (ctrl.Result, error) {
-	config := independentConfigurationTarget(rctx)
+	config := independentConfigurationTarget(rctx.ClusterObj, rctx.ComponentObj, rctx.configMap)
 	if config == nil {
 		if applied {
 			return updateConfigPhase(r.Client, rctx.RequestCtx, rctx.configMap, parametersv1alpha1.CFinishedPhase, configurationNoChangedMessage)
@@ -297,6 +333,10 @@ func (r *ReconfigureReconciler) reconcileUnchangedConfig(rctx *reconcileContext,
 	}
 	task := r.buildTargetTask(reconfigure.NonePolicy, configSpec, rctx)
 	if ptr.Equal(config.ConfigHash, task.Ctx.ConfigHash) {
+		if reconfigure.IsSyncExecTarget(configSpec, config) {
+			// The target already carries the desired arguments. Only observe it.
+			return r.status(rctx, string(task.Policy), reconfigure.ObserveTarget(task.Ctx, config), nil)
+		}
 		desired := false
 		for _, cfg := range rctx.its.Spec.Configs {
 			if cfg.Name == configSpec.Name && ptr.Equal(cfg.ConfigHash, task.Ctx.ConfigHash) {
@@ -326,7 +366,11 @@ func (r *ReconfigureReconciler) reconcileUnchangedConfig(rctx *reconcileContext,
 			return intctrlutil.Reconciled()
 		}
 	}
-	return r.performUpgrade(rctx, []reconfigure.Task{task})
+	tasks, err := r.templateReload(rctx, []reconfigure.Task{task}, false)
+	if err != nil {
+		return intctrlutil.RequeueWithError(err, rctx.Log, "failed to resolve current reload parameters")
+	}
+	return r.performUpgrade(rctx, tasks)
 }
 
 func (r *ReconfigureReconciler) buildReconfigureTasks(templateSpec *appsv1.ComponentFileTemplate,
@@ -337,11 +381,7 @@ func (r *ReconfigureReconciler) buildReconfigureTasks(templateSpec *appsv1.Compo
 		return []reconfigure.Task{r.buildTargetTask(reconfigure.RestartPolicy, templateSpec, rctx)}, nil
 	}
 
-	// needReloadAction determines if a reload action is needed based on the ParametersDefinition and ReloadPolicy.
-	needReloadAction := func(pd *parametersv1alpha1.ParametersDefinition, policy reconfigure.Policy) bool {
-		return !forceRestart || (policy == reconfigure.SyncDynamicReloadPolicy && parameters.NeedDynamicReloadAction(&pd.Spec))
-	}
-
+	syncExec := templateSpec != nil && reconfigure.IsSyncExec(templateSpec.Reconfigure)
 	var tasks []reconfigure.Task
 	for key, jsonPatch := range patch.UpdateConfig {
 		pd, ok := rctx.parametersDefs[key]
@@ -360,18 +400,19 @@ func (r *ReconfigureReconciler) buildReconfigureTasks(templateSpec *appsv1.Compo
 		if err != nil {
 			return nil, err
 		}
-		// If a reload action is needed, append a new reload action task to the tasks slice.
-		if needReloadAction(pd, policy) {
-			tasks = append(tasks, r.buildReloadTask(policy, templateSpec, rctx, pd, configFormat, patch))
+		// The template Exec path combines the restart requirement across files.
+		// Keep the file-specific legacy policy for other reloads.
+		if forceRestart && (!syncExec || pd.Spec.ReloadAction != nil) &&
+			(policy != reconfigure.SyncDynamicReloadPolicy || !parameters.NeedDynamicReloadAction(&pd.Spec)) {
+			continue
 		}
+		tasks = append(tasks, r.buildReloadTask(policy, templateSpec, rctx, pd, configFormat, patch))
 	}
 
-	// If no tasks were added, return a single restart task.
 	if len(tasks) == 0 {
-		return []reconfigure.Task{r.buildTargetTask(reconfigure.RestartPolicy, templateSpec, rctx)}, nil
+		tasks = append(tasks, r.buildTargetTask(reconfigure.RestartPolicy, templateSpec, rctx))
 	}
-
-	return tasks, nil
+	return r.templateReload(rctx, tasks, forceRestart)
 }
 
 func validateLegacyReloadActionSupport(rctx *reconcileContext, patch *core.ConfigPatchInfo) error {
@@ -499,6 +540,145 @@ func (r *ReconfigureReconciler) updateConfigCMStatus(reqCtx intctrlutil.RequestC
 	return intctrlutil.Reconciled()
 }
 
+// Apps publishes a single hash, action and argument list per template. Collect
+// the files before submitting anything so one file cannot acknowledge another.
+func (r *ReconfigureReconciler) templateReload(rctx *reconcileContext, tasks []reconfigure.Task, restart bool) ([]reconfigure.Task, error) {
+	tpl := &tasks[0].Ctx.ConfigTemplate
+	if !reconfigure.IsSyncExec(tpl.Reconfigure) {
+		return tasks, nil
+	}
+
+	files := make(map[string]parametersv1alpha1.ComponentParameters)
+	for _, task := range tasks {
+		if pd := task.Ctx.ParametersDef; pd != nil && pd.ReloadAction != nil {
+			return tasks, nil // Legacy config-manager requests are file-specific.
+		}
+		if task.Policy == reconfigure.RestartPolicy || task.Policy == reconfigure.DynamicReloadAndRestartPolicy {
+			restart = true
+		}
+		if desc := task.Ctx.ConfigDescription; desc != nil {
+			values, removedStatic := task.Ctx.FileParameters()
+			files[desc.Name] = values
+			restart = restart || removedStatic
+		}
+	}
+	task := r.buildTargetTask(reconfigure.NonePolicy, tpl, rctx)
+	restoreStatic, err := includeCurrentReload(rctx, task.Ctx, files)
+	if err != nil {
+		return nil, err
+	}
+	restart = restart || restoreStatic
+	if restart {
+		task.Policy = reconfigure.RestartPolicy
+	}
+	args := make(parametersv1alpha1.ComponentParameters)
+	task.Ctx.ConfigData = make(map[string]string)
+	for file, values := range files {
+		pd := &rctx.parametersDefs[file].Spec
+		if len(values) == 0 || (restart && !parameters.NeedDynamicReloadAction(pd) && !parameters.ReloadStaticParameters(pd)) {
+			continue
+		}
+		for key, value := range values {
+			if old, ok := args[key]; ok && !ptr.Equal(old, value) {
+				return nil, fmt.Errorf("conflicting reload values for parameter %q in template %q", key, tpl.Name)
+			}
+			args[key] = value
+		}
+		if content, ok := rctx.configMap.Data[file]; ok {
+			task.Ctx.ConfigData[file] = content
+		}
+	}
+	if len(args) > 0 {
+		task.Ctx.ReloadParameters = args
+		task.Policy = reconfigure.SyncDynamicReloadPolicy
+		if restart {
+			task.Policy = reconfigure.DynamicReloadAndRestartPolicy
+		}
+	}
+	return []reconfigure.Task{task}, nil
+}
+
+// An unfinished target can have applied any subset of its arguments. Resolve
+// those keys against each rendered file, even files absent from the new diff.
+func includeCurrentReload(rctx *reconcileContext, ctx reconfigure.Context, files map[string]parametersv1alpha1.ComponentParameters) (bool, error) {
+	target := independentConfigurationTarget(rctx.ClusterObj, rctx.ComponentObj, rctx.configMap)
+	if !reconfigure.IsSyncExecTarget(&ctx.ConfigTemplate, target) {
+		return false, nil
+	}
+	last, err := getLastVersionConfig(rctx.configMap)
+	if err != nil {
+		return false, err
+	}
+	// A restore can match last-applied before the workload has observed it.
+	// Drop its keys from a new diff only after the published action has converged.
+	if ptr.Equal(target.ConfigHash, computeTargetConfigHash(nil, last)) &&
+		reconfigure.ObserveTarget(ctx, target).Status == reconfigure.StatusNone {
+		return false, nil
+	}
+	tpl := &ctx.ConfigTemplate
+	restoreStatic := false
+	missing := make(map[string][]string)
+	declared := make(map[string][]string)
+	for _, desc := range parameters.GetComponentConfigDescriptions(rctx.configDescs, tpl.Name) {
+		pd := rctx.parametersDefs[desc.Name]
+		content, ok := rctx.configMap.Data[desc.Name]
+		if !ok || pd == nil || pd.Spec.ReloadAction != nil || desc.FileFormatConfig == nil {
+			continue
+		}
+		schema := parameters.ResolveConfigParameterSchema(pd, tpl)
+		var values map[string]string
+		for _, arg := range target.ReconfigureArgs {
+			if len(arg) != 1 && len(arg) != 2 {
+				continue
+			}
+			key := arg[0]
+			dynamic := core.IsDynamicParameter(key, &pd.Spec)
+			if !dynamic && !parameters.ReloadStaticParameters(&pd.Spec) {
+				continue
+			}
+			// A static exclusion list can classify keys from other files as dynamic.
+			if _, owns := parameters.FindParameterSchema(schema, core.GetValidFieldName(key)); len(schema) > 0 && !owns {
+				continue
+			}
+			if _, changed := files[desc.Name][key]; changed {
+				continue
+			}
+			if values == nil {
+				values, err = core.TransformConfigFileToKeyValueMap(desc.Name, rctx.configDescs, []byte(content))
+				if err != nil {
+					return false, err
+				}
+			}
+			if files[desc.Name] == nil {
+				files[desc.Name] = make(parametersv1alpha1.ComponentParameters)
+			}
+			if value, present := values[key]; present {
+				files[desc.Name][key] = ptr.To(value)
+				restoreStatic = restoreStatic || !dynamic
+			} else if len(schema) > 0 || slices.Contains(pd.Spec.DynamicParameters, key) || slices.Contains(pd.Spec.StaticParameters, key) {
+				declared[key] = append(declared[key], desc.Name)
+			} else {
+				missing[key] = append(missing[key], desc.Name)
+			}
+		}
+	}
+	// Infer removal only for keys absent across the template. Prefer declared
+	// owners over files whose policy merely accepts unlisted keys.
+	maps.Copy(missing, declared)
+	for _, values := range files {
+		for key := range values {
+			delete(missing, key)
+		}
+	}
+	for key, names := range missing {
+		for _, name := range names {
+			files[name][key] = nil
+			restoreStatic = restoreStatic || !core.IsDynamicParameter(key, &rctx.parametersDefs[name].Spec)
+		}
+	}
+	return restoreStatic, nil
+}
+
 func (r *ReconfigureReconciler) performUpgrade(rctx *reconcileContext, tasks []reconfigure.Task) (ctrl.Result, error) {
 	var (
 		err    error
@@ -512,7 +692,8 @@ func (r *ReconfigureReconciler) performUpgrade(rctx *reconcileContext, tasks []r
 			break
 		}
 	}
-	if policy == string(reconfigure.NonePolicy) && err == nil && status.Status == reconfigure.StatusRetry {
+	if err == nil && status.Status == reconfigure.StatusRetry && (policy == string(reconfigure.NonePolicy) ||
+		policy == string(reconfigure.SyncDynamicReloadPolicy) || policy == string(reconfigure.DynamicReloadAndRestartPolicy)) {
 		revision := rctx.configMap.Annotations[constant.ConfigurationRevision]
 		result := parseResult(rctx.configMap.Annotations[core.GenerateRevisionPhaseKey(revision)], revision)
 		if revision != "" && result.Revision == revision && result.Phase == parametersv1alpha1.CFinishedPhase {
@@ -559,6 +740,10 @@ func (r *ReconfigureReconciler) status(rctx *reconcileContext, policy string, st
 		return updatePhase(parametersv1alpha1.CFailedPhase, withFailed(err, true))
 	case reconfigure.StatusRetry:
 		return updatePhase(parametersv1alpha1.CUpgradingPhase)
+	case parametersv1alpha1.ExecResultActionFailed, parametersv1alpha1.ExecResultOutcomeUnknown:
+		return updatePhase(parametersv1alpha1.CFailedAndPausePhase, func(result *parameters.Result) {
+			result.Failed, result.Retry = true, false
+		})
 	case reconfigure.StatusFailed:
 		return updatePhase(parametersv1alpha1.CFailedAndPausePhase, withFailed(err, false))
 	case reconfigure.StatusNone:
@@ -725,12 +910,12 @@ func updateConfigPhaseWithResult(cli client.Client, ctx intctrlutil.RequestCtx, 
 		return intctrlutil.Reconciled()
 	}
 
-	patch := client.MergeFrom(config.DeepCopy())
+	patch := client.MergeFromWithOptions(config.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	if config.ObjectMeta.Annotations == nil {
 		config.ObjectMeta.Annotations = map[string]string{}
 	}
 
-	if result.Failed && !result.Retry {
+	if result.Failed && !result.Retry && result.ExecResult != parametersv1alpha1.ExecResultActionFailed && result.ExecResult != parametersv1alpha1.ExecResultOutcomeUnknown {
 		ctx.Log.Info(fmt.Sprintf("failed to reconcile and disable retry for configmap[%+v]", client.ObjectKeyFromObject(config)))
 		config.ObjectMeta.Annotations[constant.DisableUpgradeInsConfigurationAnnotationKey] = strconv.FormatBool(true)
 	}

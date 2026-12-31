@@ -506,8 +506,6 @@ type reloadFailure struct {
 
 // A pause alone can mean an unsupported policy. Only consume execution
 // results for the observed target. Unknown takes precedence across items.
-// TODO(#11233): use the exported Parameters result constants once available
-// on the Ops base branch.
 func currentReloadFailure(cp *parametersv1alpha1.ComponentParameter) *reloadFailure {
 	if cp.Status.Phase != parametersv1alpha1.CFailedAndPausePhase || cp.Status.Validation != nil {
 		return nil
@@ -521,12 +519,12 @@ func currentReloadFailure(cp *parametersv1alpha1.ComponentParameter) *reloadFail
 			continue
 		}
 		switch detail.ExecResult {
-		case "OutcomeUnknown":
+		case parametersv1alpha1.ExecResultOutcomeUnknown:
 			return &reloadFailure{
 				unknown: true,
 				message: fmt.Sprintf("reload outcome unknown for %s, check manually: %s", item.Name, detail.ErrMessage),
 			}
-		case "ActionFailed":
+		case parametersv1alpha1.ExecResultActionFailed:
 			failures = append(failures, fmt.Sprintf("reload failed for %s: %s", item.Name, detail.ErrMessage))
 		}
 	}

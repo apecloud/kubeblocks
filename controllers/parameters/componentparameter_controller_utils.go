@@ -36,6 +36,7 @@ import (
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	parametersv1alpha1 "github.com/apecloud/kubeblocks/apis/parameters/v1alpha1"
+	"github.com/apecloud/kubeblocks/controllers/parameters/reconfigure"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
@@ -476,18 +477,27 @@ func newTask(item parametersv1alpha1.ConfigTemplateItemDetail,
 				}
 				return err
 			}
-			// Do reconcile for config template
 			configMap := resource.ConfigMapObj
+			needsRender := false
 			switch parameters.GetUpdatedParametersReconciledPhase(configMap, item, status, compGeneration) {
-			default:
-				return syncStatus(configMap, status)
 			case parametersv1alpha1.CInitPhase,
 				parametersv1alpha1.CPendingPhase,
 				parametersv1alpha1.CMergeFailedPhase:
-				return syncImpl(taskCtx, resource, item, status, revision, configMap)
+				needsRender = !parameters.IsApplyUpdatedParameters(configMap, item, resource.ComponentObj.Generation)
 			case parametersv1alpha1.CCreatingPhase:
 				return nil
 			}
+			target := independentConfigurationTarget(resource.ClusterObj, resource.ComponentObj, configMap)
+			syncExec := reconfigure.IsSyncExecTarget(item.ConfigSpec, target)
+			// A Component generation change can re-render the same revision.
+			// Correct a premature lastDoneRevision before markMerged preserves it.
+			if !needsRender || (syncExec && status.LastDoneRevision == revision) {
+				syncStatus(configMap, status, syncExec)
+			}
+			if needsRender {
+				return syncImpl(taskCtx, resource, item, status, revision, configMap)
+			}
+			return nil
 		},
 		Status: status,
 	}
@@ -499,10 +509,6 @@ func syncImpl(taskCtx *taskContext,
 	status *parametersv1alpha1.ConfigTemplateItemDetailStatus,
 	revision string,
 	configMap *corev1.ConfigMap) (err error) {
-	if parameters.IsApplyUpdatedParameters(configMap, item, fetcher.ComponentObj.Generation) {
-		return syncStatus(configMap, status)
-	}
-
 	failStatus := func(err error) error {
 		status.Message = pointer.String(err.Error())
 		status.Phase = parametersv1alpha1.CMergeFailedPhase
@@ -533,10 +539,15 @@ func syncImpl(taskCtx *taskContext,
 		return failStatus(err)
 	}
 
+	markMerged(status, revision)
+	return nil
+}
+
+func markMerged(status *parametersv1alpha1.ConfigTemplateItemDetailStatus, revision string) {
 	status.Message = nil
+	status.ReconcileDetail = nil
 	status.Phase = parametersv1alpha1.CMergedPhase
 	status.UpdateRevision = revision
-	return nil
 }
 
 func mergeAndApplyConfig(resourceCtx *render.ResourceCtx, expected, running *corev1.ConfigMap, owner client.Object,
@@ -621,20 +632,27 @@ func updateConfigLabels(obj *corev1.ConfigMap,
 	return nil
 }
 
-func syncStatus(configMap *corev1.ConfigMap, status *parametersv1alpha1.ConfigTemplateItemDetailStatus) (err error) {
+func syncStatus(configMap *corev1.ConfigMap, status *parametersv1alpha1.ConfigTemplateItemDetailStatus, syncExec bool) {
 	annotations := configMap.GetAnnotations()
-	// status.CurrentRevision = GetCurrentRevision(annotations)
-	revisions := retrieveRevision(annotations)
-	if len(revisions) == 0 {
-		return
+	// The ConfigMap may have been published before a failed status write.
+	if revision := annotations[constant.ConfigurationRevision]; revision != "" && revision != status.UpdateRevision {
+		markMerged(status, revision)
 	}
-
-	for i := 0; i < len(revisions); i++ {
-		updateRevision(revisions[i], status)
-		updateLastDoneRevision(revisions[i], status)
+	// A retry may have already replaced a skipped result. Only retain a
+	// completion confirmed by the available revisions.
+	if syncExec && status.LastDoneRevision == status.UpdateRevision {
+		status.LastDoneRevision = ""
 	}
-
-	return
+	for _, revision := range retrieveRevision(annotations) {
+		if syncExec && revision.strRevision == status.UpdateRevision && revision.phase == parametersv1alpha1.CFinishedPhase &&
+			revision.result.ExecResult != reconfigure.StatusNone {
+			// The previous target may still be published when this file arrives.
+			markMerged(status, revision.strRevision)
+			continue
+		}
+		updateRevision(revision, status)
+		updateLastDoneRevision(revision, status)
+	}
 }
 
 func updateLastDoneRevision(revision configurationRevision, status *parametersv1alpha1.ConfigTemplateItemDetailStatus) {

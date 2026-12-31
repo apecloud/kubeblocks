@@ -177,7 +177,7 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 		if err != nil {
 			return kubebuilderx.Continue, err
 		}
-		configPending, res, err := r.reconfigure(tree, its, pod, desiredPod, template.Configs, oldPodList, updatePolicy)
+		configPending, res, err := r.reconfigure(tree, its, pod, desiredPod, template.Configs, updatePolicy)
 		if err != nil || res != kubebuilderx.Continue {
 			return res, err
 		}
@@ -293,14 +293,11 @@ func (r *updateReconciler) isPodCanBeUpdated(tree *kubebuilderx.ObjectTree, its 
 }
 
 func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet, pod, desiredPod *corev1.Pod,
-	configs []workloads.ConfigTemplate, pods []*corev1.Pod, policy podUpdatePolicy) (bool, kubebuilderx.Result, error) {
+	configs []workloads.ConfigTemplate, policy podUpdatePolicy) (bool, kubebuilderx.Result, error) {
 	mounted := instancetemplate.ConfigsForMountedVolumes(configs, pod, desiredPod)
 	pending, err := workloadctrl.ConfigsToUpdate(mounted, pod)
 	if err != nil || len(pending) == 0 {
 		return false, kubebuilderx.Continue, err
-	}
-	if res, err := workloadctrl.CheckReconfigureTargets(pending, pods); err != nil || res != kubebuilderx.Continue {
-		return true, res, err
 	}
 
 	var observed *[]workloads.InstanceConfigStatus

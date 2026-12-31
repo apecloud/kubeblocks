@@ -23,7 +23,48 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+
+	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
 )
+
+func TestAggregateActionErrorDetails(t *testing.T) {
+	response := func(code, message string) error {
+		return (&kbagent{}).formatError(&reconfigure{}, proto.ActionResponse{Error: code, Message: message}, "example")
+	}
+	busy := response("busy", "waiting")
+	failed := response("failed", "rejected")
+	timeout := response("timedOut", "deadline exceeded")
+	transport := errors.New("private endpoint")
+	for _, tc := range []struct {
+		name          string
+		errs          []error
+		code, message string
+	}{
+		{"waiting only", []error{busy, ErrPreconditionFailed, ErrActionInProgress}, "", ""},
+		{"one failure", []error{failed}, "failed", "rejected"},
+		{"waiting and failure", []error{busy, failed}, "failed", "rejected"},
+		{"two failures", []error{failed, response("failed", "other")}, "failed", "other\nrejected"},
+		{"repeated failures", []error{failed, failed}, "failed", "rejected\nrejected"},
+		{"two timeouts", []error{response("timedOut", ""), timeout}, "timedOut", "deadline exceeded"},
+		{"mixed codes", []error{failed, timeout}, "unknown", "deadline exceeded\nrejected"},
+		{"mixed codes reversed", []error{timeout, failed}, "unknown", "deadline exceeded\nrejected"},
+		{"transport first", []error{transport, failed}, "unknown", "rejected"},
+		{"transport last", []error{failed, transport}, "unknown", "rejected"},
+		{"transport only", []error{transport}, "unknown", ""},
+		{"future code", []error{response("futureCode", "  new\n"), busy}, "futureCode", "  new\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := fmt.Errorf("private context: %w", newActionAggregateError(tc.errs))
+			code, message := ActionErrorDetails(err)
+			if code != tc.code || message != tc.message {
+				t.Fatalf("got (%q, %q), want (%q, %q)", code, message, tc.code, tc.message)
+			}
+			if ActionMessage(err) != "" {
+				t.Fatal("aggregate is not a single agent response")
+			}
+		})
+	}
+}
 
 func TestIsActionFailure(t *testing.T) {
 	tests := []struct {

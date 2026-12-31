@@ -33,7 +33,6 @@ import (
 	kbappsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	workloadsv1 "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
-	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
@@ -160,14 +159,11 @@ func hasSyncReconfigureExec(config workloadsv1.ConfigTemplate) bool {
 	return action != nil && action.Exec != nil && !action.NonBlocking
 }
 
-// ExecuteReconfigureActions executes the actions selected for this Pod in spec order.
+// ExecuteReconfigureActions executes pending configuration actions in spec order.
 // It withdraws affected hashes before synchronous Exec and publishes them on
 // success for in-place updates. A replacement Pod starts with the desired hashes.
 func ExecuteReconfigureActions(tree *kubebuilderx.ObjectTree, pod *corev1.Pod, pending []workloadsv1.ConfigTemplate,
 	recreate bool, observed *[]workloadsv1.InstanceConfigStatus, newLifecycle reconfigureLifecycleFactory) (kubebuilderx.Result, error) {
-	if res, err := filterReconfigureActionsForPod(pending, pod); err != nil || res != kubebuilderx.Continue {
-		return res, err
-	}
 	batch, hasSyncExec := selectReconfigureBatch(pending, recreate)
 	var hashes map[string]string
 	if hasSyncExec {
@@ -218,7 +214,7 @@ func selectReconfigureBatch(pending []workloadsv1.ConfigTemplate, recreate bool)
 func executeReconfigureAction(tree *kubebuilderx.ObjectTree, pod *corev1.Pod, config workloadsv1.ConfigTemplate,
 	recreate bool, observed *[]workloadsv1.InstanceConfigStatus, newLifecycle reconfigureLifecycleFactory) (kubebuilderx.Result, error) {
 	if !hasSyncReconfigureExec(config) {
-		err := invokeReconfigureViaLifecycle(tree, config, newLifecycle, "")
+		err := invokeReconfigureViaLifecycle(tree, config, newLifecycle)
 		if errors.Is(err, lifecycle.ErrPreconditionFailed) {
 			return kubebuilderx.Continue, intctrlutil.NewDelayedRequeueError(time.Second,
 				fmt.Sprintf("replicas not up-to-date when reconfiguring: %s", err.Error()))
@@ -240,8 +236,9 @@ func executeReconfigureAction(tree *kubebuilderx.ObjectTree, pod *corev1.Pod, co
 	if pod.Status.PodIP == "" {
 		return kubebuilderx.RetryAfter(time.Second), nil
 	}
-	err := invokeReconfigureViaLifecycle(tree, config, newLifecycle, pod.Name)
-	if errors.Is(err, lifecycle.ErrPreconditionFailed) || errors.Is(err, lifecycle.ErrActionInProgress) || errors.Is(err, lifecycle.ErrActionBusy) {
+	err := invokeReconfigureViaLifecycle(tree, config, newLifecycle)
+	if !lifecycle.IsActionFailure(err) && (errors.Is(err, lifecycle.ErrPreconditionFailed) ||
+		errors.Is(err, lifecycle.ErrActionInProgress) || errors.Is(err, lifecycle.ErrActionBusy)) {
 		return kubebuilderx.RetryAfter(time.Second), nil
 	}
 	if observed != nil {
@@ -262,154 +259,23 @@ func updateConfigHashesAndRequeue(tree *kubebuilderx.ObjectTree, pod *corev1.Pod
 	return kubebuilderx.RetryAfter(0), tree.Update(updated)
 }
 
-func invokeReconfigureViaLifecycle(tree *kubebuilderx.ObjectTree, config workloadsv1.ConfigTemplate, newLifecycle reconfigureLifecycleFactory, podName string) error {
+func invokeReconfigureViaLifecycle(tree *kubebuilderx.ObjectTree, config workloadsv1.ConfigTemplate, newLifecycle reconfigureLifecycleFactory) error {
 	lfa, err := newLifecycle(config.Reconfigure)
 	if err != nil {
 		return err
 	}
-	opts := reconfigureOptions(config, podName)
+	opts := reconfigureOptions(config)
 	if config.ReconfigureActionName == "" {
 		return lfa.Reconfigure(tree.Context, nil, opts, config.Parameters)
 	}
 	return lfa.UserDefined(tree.Context, nil, opts, config.ReconfigureActionName, config.Reconfigure, config.Parameters)
 }
 
-func reconfigureOptions(config workloadsv1.ConfigTemplate, podName string) *lifecycle.Options {
-	opts := &lifecycle.Options{Arguments: config.ReconfigureArgs}
-	selector, _ := lifecycle.ResolveTargetPodSelector(config.Reconfigure)
-	switch selector {
-	case kbappsv1.AnyReplica, kbappsv1.AllReplicas, kbappsv1.RoleSelector, kbappsv1.OrdinalSelector:
-		// Synchronous Exec targets the admitted Pod whose hash and status we update.
-		opts.TargetPodName = podName
-	}
-	if opts.TargetPodName == "" && len(opts.Arguments) == 0 {
+func reconfigureOptions(config workloadsv1.ConfigTemplate) *lifecycle.Options {
+	if len(config.ReconfigureArgs) == 0 {
 		return nil
 	}
-	return opts
-}
-
-// reconfigureMemberSelector returns only selectors that restrict which members run synchronous Exec.
-func reconfigureMemberSelector(config workloadsv1.ConfigTemplate) (kbappsv1.TargetPodSelector, string) {
-	if !hasSyncReconfigureExec(config) {
-		return "", ""
-	}
-	selector, key := lifecycle.ResolveTargetPodSelector(config.Reconfigure)
-	if selector == kbappsv1.RoleSelector || selector == kbappsv1.OrdinalSelector {
-		return selector, key
-	}
-	return "", ""
-}
-
-// InvalidateConfigHashesOnRoleChange clears hashes when a Pod gains a role
-// that requires an in-place action or loses its non-target role during an election.
-func InvalidateConfigHashesOnRoleChange(pod *corev1.Pod, configs []workloadsv1.ConfigTemplate, previous, current string, policy workloadsv1.PodUpdatePolicyType) (bool, error) {
-	if previous == "" || previous == current || policy == kbappsv1.ReCreatePodUpdatePolicyType {
-		return false, nil
-	}
-	// Status preserves declared role names. The role probe writes lowercase Pod labels.
-	previous, current = strings.ToLower(previous), strings.ToLower(current)
-	var affected []workloadsv1.ConfigTemplate
-	for _, config := range configs {
-		selector, role := reconfigureMemberSelector(config)
-		if selector != kbappsv1.RoleSelector || ptr.Deref(config.Restart, false) {
-			continue
-		}
-		if role != "" && previous != role && (current == "" || current == role) {
-			affected = append(affected, config)
-		}
-	}
-	if len(affected) == 0 {
-		return false, nil
-	}
-	hashes, err := readConfigHashes(pod)
-	if err != nil {
-		return false, err
-	}
-	before := len(hashes)
-	for _, config := range affected {
-		if hashes[config.Name] == ptr.Deref(config.ConfigHash, "") {
-			delete(hashes, config.Name)
-		}
-	}
-	if before == len(hashes) {
-		return false, nil
-	}
-	return true, writeConfigHashes(pod, hashes)
-}
-
-// filterReconfigureActionsForPod clears actions that do not target this Pod.
-// The configuration and its restart policy still apply.
-func filterReconfigureActionsForPod(pending []workloadsv1.ConfigTemplate, pod *corev1.Pod) (kubebuilderx.Result, error) {
-	for i, config := range pending {
-		selector, _ := reconfigureMemberSelector(config)
-		if selector == "" {
-			continue
-		}
-		if selector == kbappsv1.RoleSelector && pod.Labels[constant.RoleLabelKey] == "" {
-			return kubebuilderx.RetryAfter(time.Second), nil
-		}
-		targets, err := lifecycle.SelectTargetPods([]*corev1.Pod{pod}, pod, config.Reconfigure)
-		if err != nil {
-			return kubebuilderx.Continue, err
-		}
-		if len(targets) == 0 {
-			pending[i].Reconfigure = nil
-		}
-	}
-	return kubebuilderx.Continue, nil
-}
-
-// CheckReconfigureTargets checks role and ordinal selectors across the Pod set.
-// It waits for a match and rejects an ordinal shared by multiple Pods.
-func CheckReconfigureTargets(pending []workloadsv1.ConfigTemplate, pods []*corev1.Pod) (kubebuilderx.Result, error) {
-	for _, config := range pending {
-		if selector, _ := reconfigureMemberSelector(config); selector == "" {
-			continue
-		}
-		targets, err := lifecycle.SelectTargetPods(pods, nil, config.Reconfigure)
-		if err != nil {
-			return kubebuilderx.Continue, err
-		}
-		if len(targets) == 0 {
-			return kubebuilderx.RetryAfter(time.Second), nil
-		}
-	}
-	return kubebuilderx.Continue, nil
-}
-
-// CheckInstanceReconfigureTargets checks changed configurations before updating an Instance.
-// Only the InstanceSet can detect missing roles or ambiguous ordinals across members.
-// Each Instance checks its own Pod before running the action.
-func CheckInstanceReconfigureTargets(current, desired *workloadsv1.Instance, members []*workloadsv1.Instance) (kubebuilderx.Result, error) {
-	var pending []workloadsv1.ConfigTemplate
-	for _, config := range desired.Spec.Configs {
-		selector, _ := reconfigureMemberSelector(config)
-		if selector == "" {
-			continue
-		}
-		// Without declared roles, only the Instance can see the Pod's role label.
-		if selector == kbappsv1.RoleSelector && len(desired.Spec.Roles) == 0 {
-			continue
-		}
-		if !slices.ContainsFunc(current.Spec.Configs, func(old workloadsv1.ConfigTemplate) bool {
-			return old.Name == config.Name && ptr.Equal(old.ConfigHash, config.ConfigHash)
-		}) {
-			pending = append(pending, config)
-		}
-	}
-	if len(pending) == 0 {
-		return kubebuilderx.Continue, nil
-	}
-	pending = instancetemplate.ConfigsForMountedVolumes(pending, &corev1.Pod{Spec: current.Spec.Template.Spec}, &corev1.Pod{Spec: desired.Spec.Template.Spec})
-	// SelectTargetPods only needs name and role for Ordinal and Role.
-	candidates := make([]*corev1.Pod, 0, len(members))
-	for _, member := range members {
-		pod := &corev1.Pod{}
-		pod.Name = member.Name
-		pod.Labels = map[string]string{constant.RoleLabelKey: strings.ToLower(member.Status.Role)}
-		candidates = append(candidates, pod)
-	}
-	return CheckReconfigureTargets(pending, candidates)
+	return &lifecycle.Options{Arguments: config.ReconfigureArgs}
 }
 
 // ConfigStatusFromInstance keeps observed hashes and only errors for the desired target.

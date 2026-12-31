@@ -32,7 +32,6 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
-	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
@@ -158,21 +157,20 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 	priorities := composeRolePriorityMap(its.Spec.Roles)
 	sortInstanceObjects(oldInstanceList, priorities, false)
 
-	canBeUpdated := func(inst, desired *workloads.Instance) (bool, kubebuilderx.Result, error) {
+	canBeUpdated := func(inst *workloads.Instance) bool {
 		if !intctrlutil.IsInstanceReady(inst) {
 			tree.Logger.Info(fmt.Sprintf("InstanceSet %s/%s blocks on update as the instance %s is not ready", its.Namespace, its.Name, inst.Name))
-			return false, kubebuilderx.Continue, nil
+			return false
 		}
 		if !intctrlutil.IsInstanceAvailable(inst) {
 			tree.Logger.Info(fmt.Sprintf("InstanceSet %s/%s blocks on update as the instance %s is not available", its.Namespace, its.Name, inst.Name))
-			return false, kubebuilderx.Continue, nil
+			return false
 		}
 		if !intctrlutil.IsInstanceReadyWithRole(inst) {
 			tree.Logger.Info(fmt.Sprintf("InstanceSet %s/%s blocks on update as the role of instance %s is not ready", its.Namespace, its.Name, inst.Name))
-			return false, kubebuilderx.Continue, nil
+			return false
 		}
-		res, err := workloadctrl.CheckInstanceReconfigureTargets(inst, desired, oldInstanceList)
-		return err == nil && res == kubebuilderx.Continue, res, err
+		return true
 	}
 
 	for _, inst := range oldInstanceList {
@@ -186,11 +184,11 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 			break
 		}
 
-		newInst := desiredInstanceMap[inst.Name]
-		if ok, res, err := canBeUpdated(inst, newInst); !ok {
-			return res, err
+		if !canBeUpdated(inst) {
+			break
 		}
 
+		newInst := desiredInstanceMap[inst.Name]
 		mergedInst := copyAndMergeInstance(inst, newInst)
 		if mergedInst != nil {
 			err = tree.Update(mergedInst)

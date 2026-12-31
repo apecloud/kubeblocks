@@ -1438,243 +1438,6 @@ func checkReconfigureAppliedHash(t *testing.T, child bool, policy kbappsv1.PodUp
 	}
 }
 
-func TestReconfigureSelectedPod(t *testing.T) {
-	for _, child := range []bool{false, true} {
-		for _, selector := range []kbappsv1.TargetPodSelector{kbappsv1.RoleSelector, kbappsv1.OrdinalSelector} {
-			t.Run(fmt.Sprintf("InstanceAPI=%t/%s", child, selector), func(t *testing.T) {
-				checkReconfigureTarget(t, child, selector, "")
-			})
-		}
-		for _, transition := range []string{"election", "switchover", "reelection"} {
-			t.Run(fmt.Sprintf("InstanceAPI=%t/%s", child, transition), func(t *testing.T) {
-				checkReconfigureTarget(t, child, kbappsv1.RoleSelector, transition)
-			})
-		}
-	}
-}
-
-func TestReconfigureRoleMatchesPodLabel(t *testing.T) {
-	for _, child := range []bool{false, true} {
-		t.Run(fmt.Sprintf("InstanceAPI=%t", child), func(t *testing.T) {
-			cli, reconcile, mock := newReconfigureFixture(t, child, 2, true)
-			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
-				set.Spec.Roles = []workloads.ReplicaRole{{Name: "Primary", UpdatePriority: 2}, {Name: "Secondary", UpdatePriority: 1}}
-				set.Spec.MemberUpdateStrategy = ptr.To(workloads.SerialUpdateStrategy)
-			})
-			reconcile(4)
-			markSetStopPodsReady(t, cli)
-			setPrimaryRole(t, cli, "demo-0")
-			reconcile(5)
-
-			// The probe writes lowercase labels, while status preserves declared role names.
-			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
-				cfg := &set.Spec.Configs[0]
-				cfg.ConfigHash = ptr.To("B")
-				cfg.Reconfigure.TargetPodSelector = kbappsv1.RoleSelector
-				cfg.Reconfigure.MatchingKey = "Primary"
-			})
-			reconcile(8)
-			for _, status := range readSetStop(t, cli).Status.InstanceStatus {
-				if status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "A" {
-					t.Fatalf("admitted a selector that matches no Pod label: %+v", status)
-				}
-			}
-
-			want := workloads.ReconfigureStatus{ConfigHash: "B", Error: "failed", Message: "rejected"}
-			response := kbaproto.ActionResponse{Error: want.Error, Message: want.Message}
-			mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, kbaproto.ActionRequest) (kbaproto.ActionResponse, error) {
-				return response, nil
-			}).AnyTimes()
-			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
-				set.Spec.Configs[0].Reconfigure.MatchingKey = "primary"
-			})
-			for _, primary := range []string{"demo-0", "demo-1"} {
-				setPrimaryRole(t, cli, primary)
-				reconcile(10)
-				status := readSetStop(t, cli).FindInstanceStatus(primary)
-				if status == nil || status.Role != "Primary" || status.UpToDate {
-					t.Fatalf("unexpected primary status for %s: %+v", primary, status)
-				}
-				assertReconfigureError(t, status.Configs, want)
-			}
-			response = kbaproto.ActionResponse{}
-			reconcile(8)
-			set := readSetStop(t, cli)
-			if set.Status.UpdatedReplicas != 2 || set.FindInstanceStatus("demo-1").Configs[0].Reconfigure != nil {
-				t.Fatalf("reconfigure did not converge after switchover: %+v", set.Status.InstanceStatus)
-			}
-		})
-	}
-}
-
-func TestReconfigureAmbiguousOrdinal(t *testing.T) {
-	for _, child := range []bool{false, true} {
-		t.Run(fmt.Sprintf("InstanceAPI=%t", child), func(t *testing.T) {
-			cli, reconcile, _ := newReconfigureFixture(t, child, 2, true)
-			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
-				set.Spec.Instances = []workloads.InstanceTemplate{{Name: "a", Replicas: ptr.To[int32](1)}}
-			})
-			reconcile(4)
-			markSetStopPodsReady(t, cli)
-			reconcile(5)
-			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
-				cfg := &set.Spec.Configs[0]
-				cfg.ConfigHash = ptr.To("B")
-				cfg.Reconfigure.TargetPodSelector = kbappsv1.OrdinalSelector
-				cfg.Reconfigure.MatchingKey = "0"
-			})
-			var err error
-			if child {
-				_, err = reconcileSetStopParent(cli)
-			} else {
-				r := &InstanceSetReconciler{Client: cli, Scheme: cli.Scheme(), Recorder: record.NewFakeRecorder(1000)}
-				_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(readSetStop(t, cli))})
-			}
-			if err == nil || !strings.Contains(err.Error(), "ambiguous ordinal") {
-				t.Fatalf("expected selector error for demo-0 and demo-a-0, got %v", err)
-			}
-			for _, inst := range listSetStopChildren(t, cli) {
-				if ptr.Deref(inst.Spec.Configs[0].ConfigHash, "") != "A" {
-					t.Fatalf("handed off ambiguous target to %s", inst.Name)
-				}
-			}
-		})
-	}
-}
-
-func setPrimaryRole(t *testing.T, cli client.Client, name string) {
-	t.Helper()
-	for _, pod := range listSetStopPods(t, cli) {
-		pod.Labels[constant.RoleLabelKey] = "secondary"
-		if pod.Name == name {
-			pod.Labels[constant.RoleLabelKey] = "primary"
-		}
-		if err := cli.Update(t.Context(), &pod); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-func waitForSecondaryDelivery(t *testing.T, cli client.Client, reconcile func(int), peer string, electionGap bool) {
-	t.Helper()
-	for range 16 {
-		reconcile(1)
-		if status := readSetStop(t, cli).FindInstanceStatus(peer); len(status.Configs) == 2 && ptr.Deref(status.Configs[0].ConfigHash, "") == "B" {
-			break
-		}
-	}
-	assertConfigDelivered(t, readSetStop(t, cli), peer)
-	if electionGap {
-		setPrimaryRole(t, cli, "")
-		reconcile(4)
-		// An Instance already handed the target may finish delivery during
-		// election. The secondary's observed delivery must remain visible.
-		assertConfigDelivered(t, readSetStop(t, cli), peer)
-	}
-}
-
-func assertConfigDelivered(t *testing.T, set *workloads.InstanceSet, names ...string) {
-	t.Helper()
-	for _, name := range names {
-		status := set.FindInstanceStatus(name)
-		if status == nil || status.Role != "secondary" || !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "B" {
-			t.Fatalf("expected delivery of B on %s: %+v", name, status)
-		}
-	}
-}
-
-func checkReconfigureTarget(t *testing.T, child bool, selector kbappsv1.TargetPodSelector, transition string) {
-	t.Helper()
-	cli, reconcile, mock := newReconfigureFixture(t, child, 2, true)
-	if transition != "" {
-		mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
-			set.Spec.Roles = []workloads.ReplicaRole{{Name: "primary", UpdatePriority: 2}, {Name: "secondary", UpdatePriority: 1}}
-			set.Spec.MemberUpdateStrategy = ptr.To(workloads.SerialUpdateStrategy)
-		})
-	}
-	reconcile(4)
-	markSetStopPodsReady(t, cli)
-	target, peer := "demo-0", "demo-1"
-	if transition == "election" {
-		setPrimaryRole(t, cli, "")
-	} else {
-		setPrimaryRole(t, cli, target)
-	}
-	reconcile(5)
-
-	args := [][]string{{"time_zone"}, {"sql_mode", ""}}
-	calls := 0
-	response := kbaproto.ActionResponse{Error: kbaproto.Error2Type(kbaproto.ErrFailed), Message: "time_zone: cannot remove the override"}
-	mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req kbaproto.ActionRequest) (kbaproto.ActionResponse, error) {
-		if !reflect.DeepEqual(req.Arguments, args) {
-			t.Fatalf("got arguments %#v, want %#v", req.Arguments, args)
-		}
-		assertConfigHashWithdrawn(t, cli, target)
-		calls++
-		return response, nil
-	}).AnyTimes()
-	mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
-		cfg := &set.Spec.Configs[0]
-		cfg.ConfigHash = ptr.To("B")
-		cfg.ReconfigureArgs = args
-		cfg.ReconfigureActionName = "reconfigure-cmpd-main"
-		cfg.Reconfigure.TargetPodSelector = ""
-		cfg.Reconfigure.Exec.TargetPodSelector = kbappsv1.RoleSelector
-		cfg.Reconfigure.Exec.MatchingKey = "primary"
-		if selector == kbappsv1.OrdinalSelector {
-			cfg.Reconfigure.TargetPodSelector = selector
-			cfg.Reconfigure.MatchingKey = "0"
-			cfg.Reconfigure.Exec.MatchingKey = "secondary"
-		}
-	})
-	switch transition {
-	case "election":
-		reconcile(8)
-		for _, status := range readSetStop(t, cli).Status.InstanceStatus {
-			if calls != 0 || len(status.Configs) != 2 || status.Configs[0].Reconfigure != nil || ptr.Deref(status.Configs[0].ConfigHash, "") != "A" {
-				t.Fatalf("updated without a primary, calls=%d status=%+v", calls, status)
-			}
-		}
-		setPrimaryRole(t, cli, target)
-	case "switchover", "reelection":
-		waitForSecondaryDelivery(t, cli, reconcile, peer, transition == "reelection")
-		if calls != 0 {
-			t.Fatalf("expected switchover before any Exec, got %d calls", calls)
-		}
-		target, peer = peer, target
-		setPrimaryRole(t, cli, target)
-	}
-	reconcile(12)
-	set := readSetStop(t, cli)
-	selected := set.FindInstanceStatus(target)
-	other := set.FindInstanceStatus(peer)
-	if calls < 2 {
-		t.Fatalf("expected retries on selected Pod, calls=%d", calls)
-	}
-	assertReconfigureError(t, selected.Configs, workloads.ReconfigureStatus{
-		ConfigHash: "B", Error: response.Error, Message: response.Message,
-	})
-	if len(other.Configs) != 2 || other.Configs[0].Reconfigure != nil || ptr.Deref(other.Configs[0].ConfigHash, "") != "B" {
-		t.Fatalf("unselected Pod should only receive the configuration: %+v", other)
-	}
-	before := calls
-	response = kbaproto.ActionResponse{}
-	reconcile(8)
-	set = readSetStop(t, cli)
-	if calls != before+1 || set.Status.UpdatedReplicas != 2 || set.FindInstanceStatus(target).Configs[0].Reconfigure != nil {
-		t.Fatalf("expected a single successful retry, calls=%d, status=%+v", calls-before, set.Status)
-	}
-	if transition == "reelection" {
-		setPrimaryRole(t, cli, "")
-		reconcile(4)
-		set = readSetStop(t, cli)
-		assertConfigDelivered(t, set, target, peer)
-		if set.Status.UpdatedReplicas != 2 || calls != before+1 {
-			t.Fatalf("election changed completed delivery: updated=%d calls=%d", set.Status.UpdatedReplicas, calls-before)
-		}
-	}
-}
-
 func TestReconfigureActionMessage(t *testing.T) {
 	for _, child := range []bool{false, true} {
 		for _, tc := range []struct{ action, message string }{
@@ -1842,7 +1605,7 @@ func newReconfigureFixture(t *testing.T, child bool, replicas int32, agent bool)
 		its.Spec.Template.Spec.Containers = append(its.Spec.Template.Spec.Containers, reconfigureAgentContainer())
 	}
 	its.Spec.Configs = []workloads.ConfigTemplate{
-		{Name: "main", ConfigHash: ptr.To("A"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reconfigure"}}, TargetPodSelector: kbappsv1.AllReplicas}},
+		{Name: "main", ConfigHash: ptr.To("A"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reconfigure"}}}},
 		{Name: "other", ConfigHash: ptr.To("unchanged")},
 	}
 	cli := newSetStopClient(t, its)
@@ -1866,7 +1629,57 @@ func newReconfigureFixture(t *testing.T, child bool, replicas int32, agent bool)
 	return cli, reconcile, mock
 }
 
-func TestReconfigureAllRetriesOnlyFailedPod(t *testing.T) {
+func TestReconfigureAggregateError(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		t.Run(fmt.Sprintf("InstanceAPI=%t", child), func(t *testing.T) {
+			cli, reconcile, mock := newReadyReconfigureFixture(t, child, 2, true)
+			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+				set.Spec.Configs[0].ConfigHash = ptr.To("B")
+				set.Spec.Configs[0].Reconfigure.TargetPodSelector = kbappsv1.AllReplicas
+			})
+
+			// All aggregates a single response for an Instance. The direct path
+			// also gets a waiting response, which must not hide the failure.
+			calls := 0
+			failing := true
+			mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, kbaproto.ActionRequest) (kbaproto.ActionResponse, error) {
+				if !failing {
+					return kbaproto.ActionResponse{}, nil
+				}
+				calls++
+				if !child && calls%2 == 1 {
+					return kbaproto.ActionResponse{Error: "busy", Message: "waiting"}, nil
+				}
+				return kbaproto.ActionResponse{Error: "failed", Message: "rejected"}, nil
+			}).AnyTimes()
+			reconcile(6)
+			want := workloads.ReconfigureStatus{ConfigHash: "B", Error: "failed", Message: "rejected"}
+			failures := 0
+			for _, status := range readSetStop(t, cli).Status.InstanceStatus {
+				if len(status.Configs) > 0 && status.Configs[0].Reconfigure != nil {
+					assertReconfigureError(t, status.Configs, want)
+					failures++
+				}
+			}
+			if failures != 1 {
+				t.Fatalf("expected one blocked configuration after %d calls, got %d", calls, failures)
+			}
+			failing = false
+			reconcile(10)
+			set := readSetStop(t, cli)
+			if set.Status.UpdatedReplicas != 2 {
+				t.Fatalf("expected both configurations to converge: %+v", set.Status.InstanceStatus)
+			}
+			for _, status := range set.Status.InstanceStatus {
+				if !status.UpToDate || len(status.Configs) != 2 || status.Configs[0].Reconfigure != nil || ptr.Deref(status.Configs[0].ConfigHash, "") != "B" {
+					t.Fatalf("retry did not apply B and clear the error: %+v", status)
+				}
+			}
+		})
+	}
+}
+
+func TestReconfigureRetriesOnlyPendingConfig(t *testing.T) {
 	for _, child := range []bool{false, true} {
 		t.Run(fmt.Sprintf("InstanceAPI=%t", child), func(t *testing.T) {
 			cli, reconcile, mock := newReadyReconfigureFixture(t, child, 2, true)

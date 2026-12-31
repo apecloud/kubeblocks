@@ -30,7 +30,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
-	kbappsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
@@ -88,12 +87,6 @@ func (r *statusReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 			notAvailableName = pod.Name
 		}
 	}
-
-	// Observe role changes before checking whether the Pod's config hashes are current.
-	role, configs, invalidated, err := r.observeRoleAndConfigs(inst, pod)
-	if err != nil {
-		return kubebuilderx.Continue, err
-	}
 	if isCreated(pod) && !stopped {
 		updated, err = isPodUpdated(inst, pod)
 		if err != nil {
@@ -126,14 +119,14 @@ func (r *statusReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 	inst.Status.UpToDate = updated && inst.Status.UpToDate
 	inst.Status.Ready = ready
 	inst.Status.Available = available
-	inst.Status.Role = role
+	inst.Status.Role = r.observedRoleOfPod(inst, pod)
 	inst.Status.VolumeExpansion = r.hasRunningVolumeExpansion(tree, inst)
+	configs, err := workloadctrl.ConfigStatusFromPod(pod, inst.Spec.Configs, inst.Status.Configs)
+	if err != nil {
+		return kubebuilderx.Continue, err
+	}
 	inst.Status.Configs = configs
 
-	// Commit the withdrawn hashes before the update reconciler can invoke Exec.
-	if invalidated {
-		return kubebuilderx.RetryAfter(0), nil
-	}
 	if !stopped && inst.Spec.MinReadySeconds > 0 && !available {
 		if ready {
 			return kubebuilderx.RetryAfter(time.Second), nil
@@ -248,22 +241,6 @@ func (r *statusReconciler) buildFailureCondition(inst *workloads.Instance, pod *
 		Reason:             workloads.ReasonInstanceFailure,
 		Message:            failureName,
 	}
-}
-
-// A role change can require a new action even when the configuration hash has not changed.
-func (r *statusReconciler) observeRoleAndConfigs(inst *workloads.Instance, pod *corev1.Pod) (string, []workloads.InstanceConfigStatus, bool, error) {
-	role := r.observedRoleOfPod(inst, pod)
-	onDelete := ptr.Deref(inst.Spec.InstanceUpdateStrategyType, "") == kbappsv1.OnDeleteStrategyType
-	invalidated := false
-	if !ptr.Deref(inst.Spec.Stop, false) && !model.IsReconciliationPaused(inst) && !onDelete {
-		var err error
-		invalidated, err = workloadctrl.InvalidateConfigHashesOnRoleChange(pod, inst.Spec.Configs, inst.Status.Role, role, inst.Spec.PodUpdatePolicy)
-		if err != nil {
-			return "", nil, false, err
-		}
-	}
-	configs, err := workloadctrl.ConfigStatusFromPod(pod, inst.Spec.Configs, inst.Status.Configs)
-	return role, configs, invalidated, err
 }
 
 func (r *statusReconciler) observedRoleOfPod(inst *workloads.Instance, pod *corev1.Pod) string {

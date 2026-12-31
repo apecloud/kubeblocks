@@ -392,7 +392,7 @@ func (a *kbagent) callActionWithSelector(ctx context.Context, spec *appsv1.Actio
 	if len(pods) == 0 {
 		return nil, fmt.Errorf("no available pod to execute action %s", lfa.name())
 	}
-	selector, _ := ResolveTargetPodSelector(spec)
+	selector, _ := resolveTargetPodSelector(spec)
 	aggregateErrors := (opts == nil || opts.TargetPodName == "") && selector == appsv1.AllReplicas
 
 	// TODO: impl
@@ -518,7 +518,7 @@ func (a *kbagent) formatError(lfa lifecycleAction, rsp proto.ActionResponse, pod
 }
 
 func SelectTargetPods(pods []*corev1.Pod, pod *corev1.Pod, spec *appsv1.Action) ([]*corev1.Pod, error) {
-	selector, matchingKey := ResolveTargetPodSelector(spec)
+	selector, matchingKey := resolveTargetPodSelector(spec)
 	if len(selector) == 0 {
 		return []*corev1.Pod{pod}, nil
 	}
@@ -590,11 +590,13 @@ func SelectTargetPods(pods []*corev1.Pod, pod *corev1.Pod, spec *appsv1.Action) 
 	}
 }
 
-// ResolveTargetPodSelector returns the selector and matching key from the action,
-// falling back to the legacy Exec fields when the action has no selector.
-func ResolveTargetPodSelector(spec *appsv1.Action) (appsv1.TargetPodSelector, string) {
-	if spec.TargetPodSelector == "" && spec.Exec != nil && spec.Exec.TargetPodSelector != "" {
-		return spec.Exec.TargetPodSelector, spec.Exec.MatchingKey
+func resolveTargetPodSelector(spec *appsv1.Action) (appsv1.TargetPodSelector, string) {
+	selector := spec.TargetPodSelector
+	matchingKey := spec.MatchingKey
+	if len(selector) == 0 && spec.Exec != nil && len(spec.Exec.TargetPodSelector) > 0 {
+		// back-off to use spec.Exec
+		selector = spec.Exec.TargetPodSelector
+		matchingKey = spec.Exec.MatchingKey
 	}
-	return spec.TargetPodSelector, spec.MatchingKey
+	return selector, matchingKey
 }

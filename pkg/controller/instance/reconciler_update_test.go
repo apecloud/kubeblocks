@@ -44,7 +44,6 @@ func TestInstanceConfigUpdateRouting(t *testing.T) {
 	for _, tc := range []struct {
 		name                                        string
 		changeSource, addMount, restart, injectedCM bool
-		selector                                    kbappsv1.TargetPodSelector
 		reconfigureErr                              error
 	}{
 		{name: "source switch", changeSource: true},
@@ -52,14 +51,12 @@ func TestInstanceConfigUpdateRouting(t *testing.T) {
 		{name: "reconfigure on the same mount"},
 		{name: "reconfigure on the same mount before restart", restart: true},
 		{name: "failed reconfigure action leaves hash absent", reconfigureErr: lifecycle.ErrActionFailed},
-		{name: "Any targets this instance on reconfigure failure", selector: kbappsv1.AnyReplica, reconfigureErr: lifecycle.ErrActionFailed},
 		{name: "injected old-only ConfigMap", injectedCM: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inst, pod, tree, spy := newInstanceConfigUpdateFixture(t)
 			inst.Spec.Configs[0].ConfigHash = ptr.To("desired-hash")
 			inst.Spec.Configs[0].Restart = ptr.To(tc.restart)
-			inst.Spec.Configs[0].Reconfigure.Exec.TargetPodSelector = tc.selector
 			spy.reconfigureErr = tc.reconfigureErr
 			if tc.changeSource {
 				inst.Spec.Template.Spec.Volumes[0].ConfigMap.Name = "desired-config"
@@ -93,9 +90,6 @@ func TestInstanceConfigUpdateRouting(t *testing.T) {
 			}
 			if !reflect.DeepEqual(spy.configs, wantCalls) {
 				t.Fatalf("reconfigure calls = %v, want %v", spy.configs, wantCalls)
-			}
-			if tc.selector == kbappsv1.AnyReplica && (spy.opts == nil || spy.opts.TargetPodName != pod.Name) {
-				t.Fatalf("expected Exec on %s, got options %+v", pod.Name, spy.opts)
 			}
 			pods := tree.List(&corev1.Pod{})
 			if mountChanged || tc.restart {
@@ -257,13 +251,11 @@ func TestInstanceMixedConfigUpdateRouting(t *testing.T) {
 type instanceConfigUpdateSpy struct {
 	lifecycle.Lifecycle
 	configs         []string
-	opts            *lifecycle.Options
 	switchoverCalls int
 	reconfigureErr  error
 }
 
-func (s *instanceConfigUpdateSpy) Reconfigure(_ context.Context, _ client.Reader, opts *lifecycle.Options, parameters map[string]string) error {
-	s.opts = opts
+func (s *instanceConfigUpdateSpy) Reconfigure(_ context.Context, _ client.Reader, _ *lifecycle.Options, parameters map[string]string) error {
 	s.configs = append(s.configs, parameters["id"])
 	return s.reconfigureErr
 }

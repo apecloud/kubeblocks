@@ -110,68 +110,13 @@ func TestConfigsToUpdate(t *testing.T) {
 }
 
 func TestReconfigureOptions(t *testing.T) {
+	if opts := reconfigureOptions(workloadsv1.ConfigTemplate{}); opts != nil {
+		t.Fatalf("unexpected options without arguments: %+v", opts)
+	}
 	args := [][]string{{"maxmemory", "1gb"}, {"timeout", "30"}}
-	for _, tc := range []struct {
-		name             string
-		selector, legacy kbappsv1.TargetPodSelector
-		args             [][]string
-		want             *lifecycle.Options
-	}{
-		{"default", "", "", nil, nil},
-		{"arguments only", "", "", args, &lifecycle.Options{Arguments: args}},
-		{"all", kbappsv1.AllReplicas, "", args, &lifecycle.Options{TargetPodName: "demo-0", Arguments: args}},
-		{"legacy all", "", kbappsv1.AllReplicas, nil, &lifecycle.Options{TargetPodName: "demo-0"}},
-		{"role takes precedence", kbappsv1.RoleSelector, kbappsv1.AllReplicas, args, &lifecycle.Options{TargetPodName: "demo-0", Arguments: args}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			action := &kbappsv1.Action{TargetPodSelector: tc.selector, Exec: &kbappsv1.ExecAction{TargetPodSelector: tc.legacy}}
-			got := reconfigureOptions(workloadsv1.ConfigTemplate{Reconfigure: action, ReconfigureArgs: tc.args}, "demo-0")
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("options %+v, want %+v", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestReconfigureWithoutPodNameRetainsSelector(t *testing.T) {
-	config := workloadsv1.ConfigTemplate{Reconfigure: &kbappsv1.Action{TargetPodSelector: kbappsv1.AllReplicas}}
-	if got := reconfigureOptions(config, ""); got != nil {
-		t.Fatalf("unexpected options for an action without per-Pod targeting: %+v", got)
-	}
-}
-
-func TestInvalidateConfigHashesOnRoleChange(t *testing.T) {
-	action := &kbappsv1.Action{TargetPodSelector: kbappsv1.RoleSelector, MatchingKey: "primary",
-		Exec: &kbappsv1.ExecAction{TargetPodSelector: kbappsv1.AllReplicas}}
-	configs := []workloadsv1.ConfigTemplate{
-		{Name: "dynamic", ConfigHash: ptr.To("B"), Reconfigure: action},
-		{Name: "restart", ConfigHash: ptr.To("B"), Reconfigure: action, Restart: ptr.To(true)},
-	}
-	for _, tc := range []struct {
-		from, to string
-		policy   workloadsv1.PodUpdatePolicyType
-		want     bool
-	}{
-		{"", "primary", "", false},
-		{"primary", "primary", "", false},
-		{"primary", "secondary", "", false},
-		{"secondary", "learner", "", false},
-		{"secondary", "primary", kbappsv1.ReCreatePodUpdatePolicyType, false},
-		{"secondary", "primary", "", true},
-		{"secondary", "", "", true},
-	} {
-		pod := &corev1.Pod{}
-		if err := InitPodConfigHashes(configs, pod); err != nil {
-			t.Fatal(err)
-		}
-		changed, err := InvalidateConfigHashesOnRoleChange(pod, configs, tc.from, tc.to, tc.policy)
-		if err != nil || changed != tc.want {
-			t.Fatalf("transition %+v: changed=%t err=%v", tc, changed, err)
-		}
-		pending, err := ConfigsToUpdate(configs, pod)
-		if err != nil || (tc.want && (len(pending) != 1 || pending[0].Name != "dynamic")) || (!tc.want && len(pending) != 0) {
-			t.Fatalf("transition %+v: pending=%v err=%v", tc, pending, err)
-		}
+	got := reconfigureOptions(workloadsv1.ConfigTemplate{ReconfigureArgs: args})
+	if !reflect.DeepEqual(got, &lifecycle.Options{Arguments: args}) {
+		t.Fatalf("expected only the configured arguments, got %+v", got)
 	}
 }
 

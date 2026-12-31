@@ -2350,6 +2350,42 @@ var _ = Describe("Component Controller", func() {
 			}
 			testImageUnchangedAfterNewReleasePublished(release)
 		})
+
+		It("syncs the pod management policy on an existing InstanceSet", func() {
+			createCompObj(defaultCompName, compDefObj.Name, nil)
+			initial := &workloads.InstanceSet{}
+			Expect(testCtx.Cli.Get(testCtx.Ctx, compKey, initial)).Should(Succeed())
+			Expect(initial.Spec.PodManagementPolicy).To(Equal(appsv1.OrderedReadyPodManagement))
+
+			By("reconciling the Component after changing only the definition's policy")
+			defKey := client.ObjectKeyFromObject(compDefObj)
+			Eventually(testapps.GetAndChangeObj(&testCtx, defKey, func(def *kbappsv1.ComponentDefinition) {
+				def.Spec.PodManagementPolicy = ptr.To(appsv1.ParallelPodManagement)
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, defKey, func(g Gomega, def *kbappsv1.ComponentDefinition) {
+				g.Expect(def.Status.ObservedGeneration).To(Equal(def.Generation))
+				g.Expect(def.Status.Phase).To(Equal(kbappsv1.AvailablePhase))
+			})).Should(Succeed())
+			Eventually(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+				comp.Annotations["reconcile"] = "after-definition-change"
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
+				g.Expect(its.UID).To(Equal(initial.UID))
+				g.Expect(its.Spec.PodManagementPolicy).To(Equal(appsv1.ParallelPodManagement))
+				g.Expect(its.Spec.Template).To(Equal(initial.Spec.Template))
+			})).Should(Succeed())
+
+			By("switching to a definition with the default policy")
+			next := testapps.NewComponentDefinitionFactory("ordered-cmpd").SetDefaultSpec().Create(&testCtx).GetObject()
+			Eventually(testapps.GetAndChangeObj(&testCtx, compKey, func(comp *kbappsv1.Component) {
+				comp.Spec.CompDef = next.Name
+			})).Should(Succeed())
+			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, its *workloads.InstanceSet) {
+				g.Expect(its.UID).To(Equal(initial.UID))
+				g.Expect(its.Spec.Template.Labels).To(HaveKeyWithValue(constant.AppComponentLabelKey, next.Name))
+				g.Expect(its.Spec.PodManagementPolicy).To(Equal(appsv1.OrderedReadyPodManagement))
+			})).Should(Succeed())
+		})
 	})
 
 	Context("registry config", func() {
@@ -2735,7 +2771,7 @@ var _ = Describe("Component Controller", func() {
 		})
 
 		It("keeps the default action registered across external configuration updates", func() {
-			action := testapps.NewLifecycleAction("reload-file")
+			action := testapps.NewLifecycleAction("reconfigure-file")
 			actionName := "reconfigure-cmpd-" + fileTemplate
 			Expect(testapps.GetAndChangeObj(&testCtx, client.ObjectKeyFromObject(compDefObj), func(def *kbappsv1.ComponentDefinition) {
 				def.Spec.Configs[0].ExternalManaged = ptr.To(true)
@@ -2791,8 +2827,8 @@ var _ = Describe("Component Controller", func() {
 				})).Should(Succeed())
 			}
 
-			updateConfig("first-reload", true, action, actionName, []string{"removed"})
-			By("reporting a reload failure through the owned InstanceSet")
+			updateConfig("first-reconfigure", true, action, actionName, []string{"removed"})
+			By("reporting a reconfigure failure through the owned InstanceSet")
 			Eventually(testapps.GetAndChangeObjStatus(&testCtx, compKey, func(its *workloads.InstanceSet) {
 				its.Status.ObservedGeneration = its.Generation
 				its.Status.UpdatedReplicas = 0
@@ -2800,7 +2836,7 @@ var _ = Describe("Component Controller", func() {
 					PodName: its.Name + "-0",
 					Configs: []workloads.InstanceConfigStatus{{
 						Name: fileTemplate, Reconfigure: &workloads.ReconfigureStatus{
-							ConfigHash: "first-reload", Result: workloads.ReconfigureFailed,
+							ConfigHash: "first-reconfigure", Result: workloads.ReconfigureFailed,
 						},
 					}},
 				}}
@@ -2808,11 +2844,11 @@ var _ = Describe("Component Controller", func() {
 			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, comp *kbappsv1.Component) {
 				progress := meta.FindStatusCondition(comp.Status.Conditions, kbappsv1.ComponentConditionProgressing)
 				g.Expect(progress).NotTo(BeNil())
-				g.Expect(progress.Reason).To(Equal(kbappsv1.ReasonReloadFailed))
+				g.Expect(progress.Reason).To(Equal("ReconfigureFailed"))
 				g.Expect(progress.Message).To(ContainSubstring(fileTemplate))
 			})).Should(Succeed())
 
-			updateConfig("skip-reload", false, nil, "")
+			updateConfig("skip-reconfigure", false, nil, "")
 			Eventually(testapps.CheckObj(&testCtx, compKey, func(g Gomega, comp *kbappsv1.Component) {
 				progress := meta.FindStatusCondition(comp.Status.Conditions, kbappsv1.ComponentConditionProgressing)
 				g.Expect(progress).NotTo(BeNil())
@@ -2820,7 +2856,7 @@ var _ = Describe("Component Controller", func() {
 				g.Expect(progress.Reason).To(Equal("WorkloadNotUpdated"))
 				g.Expect(progress.Message).NotTo(ContainSubstring(fileTemplate))
 			})).Should(Succeed())
-			updateConfig("next-reload", true, action, actionName, []string{"removed"}, []string{"empty", ""}, []string{"level", "debug"})
+			updateConfig("next-reconfigure", true, action, actionName, []string{"removed"}, []string{"empty", ""}, []string{"level", "debug"})
 		})
 
 		DescribeTable("inherits instance template reconfigure runtime without ComponentVersion", func(enableInstanceAPI bool) {

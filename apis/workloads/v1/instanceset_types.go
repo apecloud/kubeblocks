@@ -784,38 +784,41 @@ type InstanceConfigStatus struct {
 	// +kubebuilder:validation:Required
 	Name string `json:"name"`
 
-	// ConfigHash is the applied configuration version. It is absent while a dynamic
-	// reload has invalidated the previous version and has not confirmed a new one.
+	// ConfigHash identifies the configuration observed as applied to the instance.
+	// It is omitted when the applied configuration cannot be confirmed.
 	//
 	// +optional
 	ConfigHash *string `json:"configHash,omitempty"`
 
-	// Reconfigure reports an unsuccessful synchronous reload of the current target.
-	// It is cleared when the target changes or the configuration is applied.
+	// Reconfigure reports a failure or an unknown outcome of a reconfigure action.
+	// Its absence alone does not indicate that the configuration has been applied.
 	//
 	// +optional
 	Reconfigure *ReconfigureStatus `json:"reconfigure,omitempty"`
 }
 
-// ReconfigureStatus describes a reload error observed for one instance configuration.
+// ReconfigureStatus describes a failure or an unknown outcome of a reconfigure action for one instance configuration.
 type ReconfigureStatus struct {
-	// ConfigHash identifies the configuration content passed to the action.
+	// ConfigHash identifies the target configuration for the reconfigure action.
 	ConfigHash string `json:"configHash"`
 
 	// Result distinguishes an explicit failure from an unknown outcome.
+	//
 	// +kubebuilder:validation:Enum=Failed;Unknown
 	Result ReconfigureResult `json:"result"`
 
 	// Reason is a machine-readable cause of the error.
+	//
 	// +optional
 	Reason string `json:"reason,omitempty"`
 
-	// Message describes the reconfigure error.
+	// Message describes the error.
+	//
 	// +optional
 	Message string `json:"message,omitempty"`
 }
 
-// ReconfigureResult describes the outcome of an unsuccessful reload.
+// ReconfigureResult distinguishes a confirmed reconfigure action failure from an unknown outcome.
 type ReconfigureResult string
 
 const (

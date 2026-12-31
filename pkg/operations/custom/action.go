@@ -116,10 +116,13 @@ func (actionCtx ActionContext) checkActionStatus(progressDetail opsv1alpha1.Prog
 		existFailed    bool
 	)
 	for i := range tasks {
-		completed, failed, err := checkTaskStatus(actionCtx, &tasks[i], i)
+		// A failed Pod creation must not consume a retry or change the task identity.
+		task := tasks[i]
+		completed, failed, err := checkTaskStatus(actionCtx, &task, i)
 		if err != nil {
 			return nil, err
 		}
+		tasks[i] = task
 		if !completed {
 			continue
 		}

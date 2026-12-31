@@ -136,7 +136,7 @@ func TestUpgradeInstanceTemplates(t *testing.T) {
 					previous = ops.DeepCopy()
 					previous.Name, previous.ResourceVersion = "earlier-upgrade", ""
 					previous.Spec.Force = false
-					previous.Spec.Upgrade.Components[0].Instances = []opsv1alpha1.UpgradeInstanceTemplate{{Name: "sibling", ServiceVersion: pointer.String("17.0.0")}}
+					previous.Spec.Upgrade.Components[0].Instances = []opsv1alpha1.UpgradeInstanceTemplate{{Name: "sibling", ServiceVersion: pointer.String("16.0.0")}}
 					previous.Status.Phase = opsv1alpha1.OpsRunningPhase
 					if err := cli.Create(ctx, previous); err != nil {
 						t.Fatal(err)
@@ -161,6 +161,22 @@ func TestUpgradeInstanceTemplates(t *testing.T) {
 				reload()
 				if res.OpsRequest.Status.Phase != opsv1alpha1.OpsCreatingPhase {
 					t.Fatalf("phase = %s, want Creating", res.OpsRequest.Status.Phase)
+				}
+				if tc.supersede {
+					if result, err := GetOpsManager().Do(reqCtx, cli, res); err != nil || result == nil {
+						t.Fatalf("replacement did not wait for the previous upgrade: %v", err)
+					}
+					reload()
+					if !reflect.DeepEqual(getComponentSpecOrShardingTemplate(res.Cluster, "pg"), &component) {
+						t.Fatal("replacement changed the component before the previous upgrade exited")
+					}
+					old := &OpsResource{Cluster: res.Cluster, OpsRequest: previous, Recorder: res.Recorder}
+					if _, err := GetOpsManager().Reconcile(reqCtx, cli, old); err != nil {
+						t.Fatal(err)
+					}
+					if err := RemoveFromQueue(ctx, cli, res.Cluster, previous.Name); err != nil {
+						t.Fatal(err)
+					}
 				}
 				for i := 0; i < 2; i++ {
 					if _, err := GetOpsManager().Do(reqCtx, cli, res); err != nil {
@@ -581,11 +597,8 @@ var _ = Describe("Upgrade OpsRequest", func() {
 		// do upgrade
 		_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 		Expect(err).ShouldNot(HaveOccurred())
-		Expect(opsRes.OpsRequest.Status.Phase).Should(Equal(opsv1alpha1.OpsCreatingPhase))
+		Expect(opsRes.OpsRequest.Status.Phase).Should(Equal(opsv1alpha1.OpsRunningPhase))
 		mockComponentIsOperating(opsRes.Cluster, appsv1.UpdatingComponentPhase, defaultCompName)
-		opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
-		opsRes.OpsRequest.Status.ClusterGeneration = opsRes.Cluster.Generation
-		Expect(k8sClient.Status().Update(reqCtx.Ctx, opsRes.OpsRequest)).To(Succeed())
 	}
 
 	mockClusterRunning := func(clusterObject *appsv1.Cluster) {

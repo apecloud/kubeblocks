@@ -23,8 +23,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
-	"strings"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -36,11 +34,14 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	parametersv1alpha1 "github.com/apecloud/kubeblocks/apis/parameters/v1alpha1"
@@ -87,6 +88,7 @@ func (r *OpsRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		r.fetchOpsRequest,
 		r.fetchCluster,
 		r.handleDeletion,
+		r.handleCompletedOpsRequest,
 		r.addClusterLabelAndSetOwnerReference,
 		r.handleCancelSignal,
 		r.handleOpsRequestByPhase,
@@ -95,8 +97,18 @@ func (r *OpsRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *OpsRequestReconciler) SetupWithManager(mgr ctrl.Manager, multiClusterMgr multicluster.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &opsv1alpha1.OpsRequest{}, dependencyIndex, indexPendingDependencies); err != nil {
+		return err
+	}
 	b := intctrlutil.NewControllerManagedBy(mgr).
 		For(&opsv1alpha1.OpsRequest{}).
+		Watches(&opsv1alpha1.OpsRequest{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+			// Wake-ups only need the informer snapshot. Admission reads the current Cluster.
+			return dependentRequests(ctx, mgr.GetCache(), obj)
+		}),
+			builder.WithPredicates(predicate.Funcs{UpdateFunc: opsRequestAffectsQueue})).
+		Watches(&appsv1.Cluster{}, handler.EnqueueRequestsFromMapFunc(queuedRequests),
+			builder.WithPredicates(predicate.Funcs{UpdateFunc: clusterAffectsQueue})).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: viper.GetInt(constant.CfgKBReconcileWorkers) / 2,
 		}).
@@ -141,10 +153,12 @@ func (r *OpsRequestReconciler) fetchOpsRequest(reqCtx intctrlutil.RequestCtx, op
 func (r *OpsRequestReconciler) handleDeletion(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
 	cluster := opsRes.Cluster
 	if cluster != nil {
-		if opsRes.OpsRequest.Status.Phase == opsv1alpha1.OpsRunningPhase && !cluster.IsDeleting() {
+		// A creation request reports loss of its target through its own handler.
+		deleteWithCluster := cluster.IsDeleting() && !operations.GetOpsManager().OpsMap[opsRes.OpsRequest.Spec.Type].IsClusterCreation
+		if opsRes.OpsRequest.Status.Phase == opsv1alpha1.OpsRunningPhase && !deleteWithCluster {
 			return nil, nil
 		}
-		if cluster.IsDeleting() && opsRes.OpsRequest.DeletionTimestamp.IsZero() {
+		if deleteWithCluster && opsRes.OpsRequest.DeletionTimestamp.IsZero() {
 			// Temporary pods created by the request may prevent the Cluster's PVCs from being deleted.
 			if err := r.Client.Delete(reqCtx.Ctx, opsRes.OpsRequest); err != nil {
 				return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
@@ -166,32 +180,33 @@ func (r *OpsRequestReconciler) handleDeletion(reqCtx intctrlutil.RequestCtx, ops
 // a Cluster when its original target is gone; handleDeletion then cleans up only the request.
 func (r *OpsRequestReconciler) fetchCluster(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
 	cluster := &appsv1.Cluster{}
-	opsBehaviour, ok := operations.GetOpsManager().OpsMap[opsRes.OpsRequest.Spec.Type]
-	if !ok || opsBehaviour.OpsHandler == nil {
-		return nil, operations.PatchOpsHandlerNotSupported(reqCtx.Ctx, r.Client, opsRes)
+	ops := opsRes.OpsRequest
+	opsBehaviour := operations.GetOpsManager().OpsMap[ops.Spec.Type]
+	cleaningUp := ops.IsComplete() || !ops.DeletionTimestamp.IsZero()
+	if opsBehaviour.OpsHandler == nil && !cleaningUp {
+		return &ctrl.Result{}, operations.PatchOpsHandlerNotSupported(reqCtx.Ctx, r.Client, opsRes)
 	}
-	if opsBehaviour.IsClusterCreation {
-		// check if the cluster already exists
-		cluster.Name = opsRes.OpsRequest.Spec.GetClusterName()
-		cluster.Namespace = opsRes.OpsRequest.GetNamespace()
-		opsRes.Cluster = cluster
-		return nil, nil
+	key := client.ObjectKey{
+		Namespace: ops.GetNamespace(),
+		Name:      ops.Spec.GetClusterName(),
 	}
-	if err := r.Client.Get(reqCtx.Ctx, client.ObjectKey{
-		Namespace: opsRes.OpsRequest.GetNamespace(),
-		Name:      opsRes.OpsRequest.Spec.GetClusterName(),
-	}, cluster); err != nil {
+	if err := r.Client.Get(reqCtx.Ctx, key, cluster); err != nil {
 		if apierrors.IsNotFound(err) {
-			_ = operations.PatchClusterNotFound(reqCtx.Ctx, r.Client, opsRes)
-			if !opsRes.OpsRequest.DeletionTimestamp.IsZero() {
+			if opsBehaviour.IsClusterCreation {
+				cluster.Namespace, cluster.Name = key.Namespace, key.Name
+				opsRes.Cluster = cluster
 				return nil, nil
 			}
+			if cleaningUp {
+				return nil, nil
+			}
+			return &ctrl.Result{}, operations.PatchClusterNotFound(reqCtx.Ctx, r.Client, opsRes)
 		}
 		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
 	}
-	if owner := clusterOwnerReference(opsRes.OpsRequest); owner != nil &&
+	if owner := clusterOwnerReference(ops); owner != nil &&
 		(owner.Name != cluster.Name || owner.UID != cluster.UID) {
-		if !opsRes.OpsRequest.DeletionTimestamp.IsZero() {
+		if !ops.DeletionTimestamp.IsZero() {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("cluster %s/%s UID %s does not match OpsRequest owner %s UID %s",
@@ -215,20 +230,15 @@ func (r *OpsRequestReconciler) handleOpsRequestByPhase(reqCtx intctrlutil.Reques
 		return r.doOpsRequestAction(reqCtx, opsRes)
 	case opsv1alpha1.OpsRunningPhase, opsv1alpha1.OpsCancellingPhase:
 		return r.reconcileStatusDuringRunningOrCanceling(reqCtx, opsRes)
-	case opsv1alpha1.OpsSucceedPhase:
-		return r.handleSucceedOpsRequest(reqCtx, opsRes.OpsRequest)
 	default:
-		return r.handleUnsuccessfulCompletionOpsRequest(reqCtx, opsRes)
+		return &ctrl.Result{}, nil
 	}
 }
 
 // handleCancelSignal handles the cancel signal for opsRequest.
 func (r *OpsRequestReconciler) handleCancelSignal(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
 	opsRequest := opsRes.OpsRequest
-	if !opsRequest.Spec.Cancel {
-		return nil, nil
-	}
-	if opsRequest.IsComplete() || opsRequest.Status.Phase == opsv1alpha1.OpsCancellingPhase {
+	if !opsRequest.Spec.Cancel || opsRequest.Status.Phase == opsv1alpha1.OpsCancellingPhase {
 		return nil, nil
 	}
 	if opsRequest.Status.Phase == opsv1alpha1.OpsPendingPhase {
@@ -257,50 +267,32 @@ func (r *OpsRequestReconciler) handleCancelSignal(reqCtx intctrlutil.RequestCtx,
 	return intctrlutil.ResultToP(intctrlutil.Reconciled())
 }
 
-// handleSucceedOpsRequest the opsRequest will be deleted after one hour when status.phase is Succeed
-func (r *OpsRequestReconciler) handleSucceedOpsRequest(reqCtx intctrlutil.RequestCtx, opsRequest *opsv1alpha1.OpsRequest) (*ctrl.Result, error) {
-	if err := r.annotateRelatedOps(reqCtx, opsRequest); err != nil {
-		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
-	}
-	if opsRequest.Spec.Type == opsv1alpha1.CustomType {
-		if err := customops.DeleteJobs(reqCtx.Ctx, r.Client, opsRequest); err != nil {
-			return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
-		}
-	}
-	if opsRequest.Status.CompletionTimestamp.IsZero() || opsRequest.Spec.TTLSecondsAfterSucceed == 0 {
-		return intctrlutil.ResultToP(intctrlutil.Reconciled())
-	}
-	deadline := opsRequest.Status.CompletionTimestamp.Add(time.Duration(opsRequest.Spec.TTLSecondsAfterSucceed) * time.Second)
-	if time.Now().Before(deadline) {
-		return intctrlutil.ResultToP(intctrlutil.RequeueAfter(time.Until(deadline), reqCtx.Log, ""))
-	}
-	// the opsRequest will be deleted after spec.ttlSecondsAfterSucceed seconds when status.phase is Succeed
-	if err := r.Client.Delete(reqCtx.Ctx, opsRequest); err != nil {
-		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
-	}
-	return intctrlutil.ResultToP(intctrlutil.Reconciled())
-}
-
-func (r *OpsRequestReconciler) handleUnsuccessfulCompletionOpsRequest(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
-	opsRequest := opsRes.OpsRequest
-	if err := r.annotateRelatedOps(reqCtx, opsRes.OpsRequest); err != nil {
-		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
+// Release the slot only after observing a terminal status, including after a restart.
+func (r *OpsRequestReconciler) handleCompletedOpsRequest(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
+	ops := opsRes.OpsRequest
+	if !ops.IsComplete() {
+		return nil, nil
 	}
 	if err := r.cleanupQueue(reqCtx, opsRes.Cluster); err != nil {
-		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
+		return &ctrl.Result{}, err
 	}
-	if opsRequest.Status.CompletionTimestamp.IsZero() || opsRequest.Spec.TTLSecondsAfterUnsuccessfulCompletion == 0 {
+	ttl := ops.Spec.TTLSecondsAfterUnsuccessfulCompletion
+	if ops.Status.Phase == opsv1alpha1.OpsSucceedPhase {
+		ttl = ops.Spec.TTLSecondsAfterSucceed
+		if ops.Spec.Type == opsv1alpha1.CustomType {
+			if err := customops.DeleteJobs(reqCtx.Ctx, r.Client, ops); err != nil {
+				return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
+			}
+		}
+	}
+	if ops.Status.CompletionTimestamp.IsZero() || ttl == 0 {
 		return intctrlutil.ResultToP(intctrlutil.Reconciled())
 	}
-	deadline := opsRequest.Status.CompletionTimestamp.Add(time.Duration(opsRequest.Spec.TTLSecondsAfterUnsuccessfulCompletion) * time.Second)
+	deadline := ops.Status.CompletionTimestamp.Add(time.Duration(ttl) * time.Second)
 	if time.Now().Before(deadline) {
 		return intctrlutil.ResultToP(intctrlutil.RequeueAfter(time.Until(deadline), reqCtx.Log, ""))
 	}
-	// the opsRequest will be deleted after spec.ttlSecondsAfterUnsuccessfulCompletion seconds when status.phase is Failed, Cancelled or Aborted
-	if err := r.Client.Delete(reqCtx.Ctx, opsRequest); err != nil {
-		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
-	}
-	return intctrlutil.ResultToP(intctrlutil.Reconciled())
+	return &ctrl.Result{}, client.IgnoreNotFound(r.Client.Delete(reqCtx.Ctx, ops))
 }
 
 // reconcileStatusDuringRunningOrCanceling reconciles the status of OpsRequest when it is running or canceling.
@@ -321,9 +313,7 @@ func (r *OpsRequestReconciler) reconcileStatusDuringRunningOrCanceling(reqCtx in
 
 // addClusterLabelAndSetOwnerReference adds the cluster label and set the owner reference of the OpsRequest.
 func (r *OpsRequestReconciler) addClusterLabelAndSetOwnerReference(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
-	// if the opsBehaviour will create cluster, the cluster don't exist now
-	// so don't add label and set owner reference in here
-	// it should be done in this opsRequest action
+	// Creation requests manage their own labels and are not owned by the target.
 	opsBehaviour := operations.GetOpsManager().OpsMap[opsRes.OpsRequest.Spec.Type]
 	if opsBehaviour.IsClusterCreation {
 		return nil, nil
@@ -367,29 +357,14 @@ func clusterOwnerReference(opsRequest *opsv1alpha1.OpsRequest) *metav1.OwnerRefe
 func (r *OpsRequestReconciler) doOpsRequestAction(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error) {
 	// process opsRequest entry function
 	opsRequest := opsRes.OpsRequest
-	opsDeepCopy := opsRequest.DeepCopy()
 	res, err := operations.GetOpsManager().Do(reqCtx, r.Client, opsRes)
 	if err != nil {
 		if !apierrors.IsConflict(err) {
 			r.Recorder.Eventf(opsRequest, corev1.EventTypeWarning, reasonOpsDoActionFailed, "Failed to process the operation of OpsRequest: %s", err.Error())
 		}
-		if !reflect.DeepEqual(opsRequest.Status, opsDeepCopy.Status) {
-			if patchErr := r.Client.Status().Patch(reqCtx.Ctx, opsRequest, client.MergeFrom(opsDeepCopy)); patchErr != nil {
-				return intctrlutil.ResultToP(intctrlutil.RequeueWithError(err, reqCtx.Log, ""))
-			}
-		}
 		return intctrlutil.ResultToP(intctrlutil.RequeueWithError(err, reqCtx.Log, ""))
 	}
-
-	if res != nil {
-		return res, nil
-	}
-	opsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
-	opsRequest.Status.ClusterGeneration = opsRes.Cluster.Generation
-	if err = r.Client.Status().Patch(reqCtx.Ctx, opsRequest, client.MergeFrom(opsDeepCopy)); err != nil {
-		return intctrlutil.ResultToP(intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, ""))
-	}
-	return intctrlutil.ResultToP(intctrlutil.Reconciled())
+	return res, nil
 }
 
 // handleOpsReqDeletedDuringRunning handles the cluster annotation if the OpsRequest is deleted during running.
@@ -413,6 +388,96 @@ func (r *OpsRequestReconciler) cleanupQueue(reqCtx intctrlutil.RequestCtx, clust
 		return nil
 	}
 	return err
+}
+
+func opsRequestAffectsQueue(e event.UpdateEvent) bool {
+	old, next := e.ObjectOld.(*opsv1alpha1.OpsRequest), e.ObjectNew.(*opsv1alpha1.OpsRequest)
+	// A spec edit on either side can create or remove a preemption conflict.
+	return old.Generation != next.Generation ||
+		old.Status.Phase != next.Status.Phase ||
+		old.DeletionTimestamp.IsZero() != next.DeletionTimestamp.IsZero() ||
+		old.Annotations[constant.DisableHAAnnotationKey] != next.Annotations[constant.DisableHAAnnotationKey] ||
+		old.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey] != next.Annotations[constant.OpsDependentOnSuccessfulOpsAnnoKey]
+}
+
+func clusterAffectsQueue(e event.UpdateEvent) bool {
+	old, next := e.ObjectOld.(*appsv1.Cluster), e.ObjectNew.(*appsv1.Cluster)
+	// Pending targets behind the head must also observe changes in preemption eligibility.
+	return old.Annotations[constant.OpsRequestAnnotationKey] != next.Annotations[constant.OpsRequestAnnotationKey] ||
+		operations.IsClusterStoppedOrStopping(old) != operations.IsClusterStoppedOrStopping(next)
+}
+
+const dependencyIndex = "opsRequest.successfulDependency"
+
+func indexPendingDependencies(obj client.Object) []string {
+	op := obj.(*opsv1alpha1.OpsRequest)
+	if op.Status.Phase != opsv1alpha1.OpsPendingPhase {
+		return nil
+	}
+	return operations.SuccessfulOpsDependencies(op)
+}
+
+// A dependency edit can change the order through several non-queued requests
+// without changing any intermediate object's phase. Follow the reverse edges
+// in the informer cache and enqueue each affected Pending request once.
+func dependentRequests(ctx context.Context, cache client.Reader, obj client.Object) []reconcile.Request {
+	root := client.ObjectKeyFromObject(obj)
+	clusters := map[string]bool{}
+	trackQueue := func(op *opsv1alpha1.OpsRequest) {
+		if op.Status.Phase == opsv1alpha1.OpsPendingPhase || op.Annotations[constant.DisableHAAnnotationKey] != "" ||
+			(!op.IsComplete() && operations.ParticipatesInPreemption(op.Spec.Type)) {
+			clusters[op.Spec.ClusterName] = true
+		}
+	}
+	trackQueue(obj.(*opsv1alpha1.OpsRequest))
+	seen := map[string]bool{root.Name: true}
+	work := []reconcile.Request{{NamespacedName: root}}
+	for i := 0; i < len(work); i++ {
+		var dependents opsv1alpha1.OpsRequestList
+		if err := cache.List(ctx, &dependents, client.InNamespace(root.Namespace), client.MatchingFields{dependencyIndex: work[i].Name}); err != nil {
+			log.FromContext(ctx).Error(err, "Cannot read OpsRequest dependency index", "request", work[i])
+			continue
+		}
+		for j := range dependents.Items {
+			op := &dependents.Items[j]
+			if !seen[op.Name] {
+				seen[op.Name] = true
+				trackQueue(op)
+				work = append(work, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(op)})
+			}
+		}
+	}
+	// An edit can change the order of other waiters without writing the queue.
+	for name := range clusters {
+		cluster := &appsv1.Cluster{}
+		if err := cache.Get(ctx, client.ObjectKey{Namespace: root.Namespace, Name: name}, cluster); err != nil {
+			if !apierrors.IsNotFound(err) {
+				log.FromContext(ctx).Error(err, "Cannot read OpsRequest queue", "cluster", name)
+			}
+			continue
+		}
+		for _, req := range queuedRequests(ctx, cluster) {
+			if !seen[req.Name] {
+				seen[req.Name] = true
+				work = append(work, req)
+			}
+		}
+	}
+	return work[1:]
+}
+
+// A queue update can unblock more than one scope, including forced
+// requests behind the head. Ordinary workload events keep their narrow fanout.
+func queuedRequests(_ context.Context, obj client.Object) []reconcile.Request {
+	queue, err := opsutil.GetOpsRequestSliceFromCluster(obj.(*appsv1.Cluster))
+	if err != nil {
+		return nil
+	}
+	var requests []reconcile.Request
+	for _, record := range queue {
+		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: record.Name}})
+	}
+	return requests
 }
 
 func (r *OpsRequestReconciler) getRunningOpsRequestsFromCluster(cluster *appsv1.Cluster) []reconcile.Request {
@@ -540,39 +605,6 @@ func (r *OpsRequestReconciler) parseBackupOpsRequest(ctx context.Context, object
 		})
 	}
 	return requests
-}
-
-// annotateRelatedOps annotates the related opsRequests to reconcile.
-func (r *OpsRequestReconciler) annotateRelatedOps(reqCtx intctrlutil.RequestCtx, opsRequest *opsv1alpha1.OpsRequest) error {
-	relatedOpsStr := opsRequest.Annotations[constant.RelatedOpsAnnotationKey]
-	if relatedOpsStr == "" {
-		return nil
-	}
-	relatedOpsNames := strings.Split(relatedOpsStr, ",")
-	for _, opsName := range relatedOpsNames {
-		relatedOps := &opsv1alpha1.OpsRequest{}
-		if err := r.Client.Get(reqCtx.Ctx, client.ObjectKey{Name: opsName, Namespace: opsRequest.Namespace}, relatedOps); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			return err
-		}
-		// Old registrations can point both ways after a dependency change.
-		if relatedOps.IsComplete() {
-			continue
-		}
-		if relatedOps.Annotations[constant.ReconcileAnnotationKey] == opsRequest.ResourceVersion {
-			continue
-		}
-		if relatedOps.Annotations == nil {
-			relatedOps.Annotations = map[string]string{}
-		}
-		relatedOps.Annotations[constant.ReconcileAnnotationKey] = opsRequest.ResourceVersion
-		if err := r.Client.Update(reqCtx.Ctx, relatedOps); err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
-	}
-	return nil
 }
 
 type opsRequestStep func(reqCtx intctrlutil.RequestCtx, opsRes *operations.OpsResource) (*ctrl.Result, error)

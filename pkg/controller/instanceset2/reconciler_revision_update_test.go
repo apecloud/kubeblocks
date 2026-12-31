@@ -33,27 +33,13 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/revisionmap"
 )
 
-func TestStatusPreconditionWaitsForRevisionUpdate(t *testing.T) {
-	its := revisionTestInstanceSet()
-	its.Status.ObservedGeneration = its.Generation - 1
-	tree := kubebuilderx.NewObjectTree()
-	tree.SetRoot(its)
-	if result := NewStatusReconciler().PreCondition(tree); result != kubebuilderx.ConditionUnsatisfied {
-		t.Fatalf("status reconciler ran before revisions were published: %#v", result)
-	}
-	if result := NewRevisionUpdateReconciler().PreCondition(tree); result != kubebuilderx.ConditionSatisfied {
-		t.Fatalf("revision reconciler did not accept the pending generation: %#v", result)
-	}
-	its.Status.ObservedGeneration = its.Generation
-	if result := NewStatusReconciler().PreCondition(tree); result != kubebuilderx.ConditionSatisfied {
-		t.Fatalf("status reconciler did not accept the observed generation: %#v", result)
-	}
-}
-
 func TestRevisionUpdatePublishesRevisionsBeforeInstanceStatus(t *testing.T) {
 	its := revisionTestInstanceSet()
 	tree := kubebuilderx.NewObjectTree()
 	tree.SetRoot(its)
+	if result := NewRevisionUpdateReconciler().PreCondition(tree); result != kubebuilderx.ConditionSatisfied {
+		t.Fatalf("revision reconciler did not accept the pending generation: %#v", result)
+	}
 	if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
 		t.Fatal(err)
 	}
@@ -196,9 +182,6 @@ func TestRevisionUpdateInvalidatesOnlyAffectedITS2Instances(t *testing.T) {
 			its.Generation++
 			tt.mutate(its)
 
-			if NewStatusReconciler().PreCondition(tree) != kubebuilderx.ConditionUnsatisfied {
-				t.Fatal("status reconciler must remain before revision update and wait for the new generation target")
-			}
 			if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
 				t.Fatal(err)
 			}
@@ -236,9 +219,6 @@ func TestRevisionUpdateInvalidatesMissingITS2Instance(t *testing.T) {
 	its.Spec.Instances[0].Resources = &corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
 	}
-	if NewStatusReconciler().PreCondition(tree) != kubebuilderx.ConditionUnsatisfied {
-		t.Fatal("status reconciler must wait for revision publication")
-	}
 	if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
 		t.Fatal(err)
 	}
@@ -273,9 +253,6 @@ func TestRevisionUpdateInvalidatesUnobservedITS2InstanceHandoff(t *testing.T) {
 	}
 	if err := tree.Update(handedOff); err != nil {
 		t.Fatal(err)
-	}
-	if NewStatusReconciler().PreCondition(tree) != kubebuilderx.ConditionUnsatisfied {
-		t.Fatal("status reconciler must wait for the parent generation handoff")
 	}
 
 	// The next parent pass sees the desired child spec already handed off, while the
@@ -337,28 +314,5 @@ func TestTemplateConfigRevisionsPreserveUnaffectedITS2Status(t *testing.T) {
 			assertITS2UpToDate(t, its, member, false)
 			assertITS2UpToDate(t, its, "demo-0", true)
 		})
-	}
-}
-
-func TestRevisionUpdateWaitsForPresentConfigObservation(t *testing.T) {
-	its, tree, _ := newITS2InstanceStatusFixture(t, []workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("A")}})
-	// The replacement is in the tree, but the last parent status still
-	// describes the terminating Pod. Only the status pass can publish Present.
-	status := its.FindInstanceStatus("demo-0")
-	status.CurrentState = workloads.InstanceCurrentStateTerminating
-	status.UpToDate = false
-	status.Configs = nil
-	its.Generation++
-	if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
-		t.Fatal(err)
-	}
-	if got := its.FindInstanceStatus("demo-0"); got.CurrentState != workloads.InstanceCurrentStateTerminating || len(got.Configs) != 0 {
-		t.Fatalf("replacement hashes exposed on terminating status: %+v", got)
-	}
-	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
-		t.Fatal(err)
-	}
-	if got := its.FindInstanceStatus("demo-0"); got.CurrentState != workloads.InstanceCurrentStatePresent || len(got.Configs) != 1 {
-		t.Fatalf("missing replacement observation: %+v", got)
 	}
 }

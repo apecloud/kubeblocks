@@ -132,9 +132,9 @@ var _ = Describe("VerticalScaling OpsRequest", func() {
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
 
 			By("test vertical scale action function")
-			vsHandler := verticalScalingHandler{}
-			Expect(vsHandler.Action(reqCtx, k8sClient, opsRes)).Should(Succeed())
-			_, _, err = vsHandler.ReconcileAction(reqCtx, k8sClient, opsRes)
+			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
+			Expect(err).ShouldNot(HaveOccurred())
+			_, err = GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
 			return opsRes
 		}
@@ -258,10 +258,6 @@ var _ = Describe("VerticalScaling OpsRequest", func() {
 			}
 			By("mock ops running")
 			mockComponentIsOperating(opsRes.Cluster, appsv1.UpdatingComponentPhase, defaultCompName)
-			Expect(testapps.ChangeObjStatus(&testCtx, opsRes.OpsRequest, func() {
-				opsRes.OpsRequest.Status.Phase = opsv1alpha1.OpsRunningPhase
-				opsRes.OpsRequest.Status.ClusterGeneration = opsRes.Cluster.Generation
-			})).ShouldNot(HaveOccurred())
 			Expect(opsRes.OpsRequest.Status.Progress).Should(Equal("0/3"))
 
 			By("publishing one applied instance")
@@ -355,17 +351,19 @@ var _ = Describe("VerticalScaling OpsRequest", func() {
 			Expect(err).ShouldNot(HaveOccurred())
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(ops))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
 
-			By("mock the next reconcile")
-			_, err = GetOpsManager().Do(reqCtx, k8sClient, opsRes)
+			By("waiting for the running request to observe preemption")
+			result, err := GetOpsManager().Do(reqCtx, k8sClient, opsRes)
 			Expect(err).ShouldNot(HaveOccurred())
-			Expect(testapps.ChangeObjStatus(&testCtx, ops, func() {
-				ops.Status.Phase = opsv1alpha1.OpsRunningPhase
-			})).Should(Succeed())
+			Expect(result).NotTo(BeNil())
+			opsRes.OpsRequest = firstOpsRequest
+			_, err = GetOpsManager().Reconcile(reqCtx, k8sClient, opsRes)
+			Expect(err).ShouldNot(HaveOccurred())
 
 			By("the first operations request is expected to be aborted.")
 			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(firstOpsRequest))).Should(Equal(opsv1alpha1.OpsAbortedPhase))
 			opsRequestSlice, _ := opsutil.GetOpsRequestSliceFromCluster(opsRes.Cluster)
-			Expect(len(opsRequestSlice)).Should(Equal(1))
+			Expect(opsRequestSlice).To(HaveLen(2))
+			Expect(opsRequestSlice[0].Name).To(Equal(firstOpsRequest.Name))
 		})
 	})
 })

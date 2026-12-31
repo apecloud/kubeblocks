@@ -1061,3 +1061,32 @@ func TestDirectConfigOverridesCreationAndConvergence(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigObservationWaitsForPresent(t *testing.T) {
+	its, tree, _ := newLegacyInstanceStatusFixture(t, []workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("A")}})
+	// The replacement is in the tree, but the last parent status still
+	// describes the terminating Pod. Only a full status pass can publish Present.
+	status := its.FindInstanceStatus("demo-0")
+	status.CurrentState = workloads.InstanceCurrentStateTerminating
+	status.UpToDate = false
+	status.Configs = nil
+	its.Generation++
+	if NewStatusReconciler().PreCondition(tree) != kubebuilderx.ConditionUnsatisfied {
+		t.Fatal("status must wait for revision publication")
+	}
+	if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
+		t.Fatal(err)
+	}
+	if got := its.FindInstanceStatus("demo-0"); got.CurrentState != workloads.InstanceCurrentStateTerminating || len(got.Configs) != 0 {
+		t.Fatalf("replacement hashes exposed on terminating status: %+v", got)
+	}
+	if NewStatusReconciler().PreCondition(tree) != kubebuilderx.ConditionSatisfied {
+		t.Fatal("status must observe the published generation")
+	}
+	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
+		t.Fatal(err)
+	}
+	if got := its.FindInstanceStatus("demo-0"); got.CurrentState != workloads.InstanceCurrentStatePresent || len(got.Configs) != 1 {
+		t.Fatalf("missing replacement observation: %+v", got)
+	}
+}

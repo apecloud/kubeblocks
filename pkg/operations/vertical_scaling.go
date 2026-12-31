@@ -78,19 +78,7 @@ func (vs verticalScalingHandler) Action(reqCtx intctrlutil.RequestCtx, cli clien
 		return nil
 	}
 	compOpsSet := newComponentOpsHelper(opsRes.OpsRequest.Spec.VerticalScalingList)
-	// abort earlier running vertical scaling opsRequest.
-	if err := abortEarlierOpsRequestWithSameKind(reqCtx, cli, opsRes, []opsv1alpha1.OpsType{opsv1alpha1.VerticalScalingType},
-		func(earlierOps *opsv1alpha1.OpsRequest) (bool, error) {
-			for _, v := range earlierOps.Spec.VerticalScalingList {
-				// abort the earlierOps if exists the same component.
-				if _, ok := compOpsSet.componentOpsSet[v.ComponentName]; ok {
-					return true, nil
-				}
-			}
-			return false, nil
-		}); err != nil {
-		return err
-	}
+
 	if err := compOpsSet.updateClusterComponentsAndShardings(opsRes.Cluster, applyVerticalScaling); err != nil {
 		return err
 	}
@@ -108,7 +96,6 @@ func (vs verticalScalingHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, 
 	}
 
 	opsRequest := opsRes.OpsRequest
-	oldOpsRequest := opsRequest.DeepCopy()
 	if opsRequest.Status.Components == nil {
 		opsRequest.Status.Components = map[string]opsv1alpha1.OpsRequestComponentStatus{}
 	}
@@ -126,10 +113,8 @@ func (vs verticalScalingHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, 
 		(!progress.observationsComplete || progress.failed > 0 || progress.succeeded != progress.expected) {
 		phase = opsv1alpha1.OpsRunningPhase
 	}
-	if err := patchCurrentProgress(reqCtx, cli, opsRes, oldOpsRequest, progress.details,
-		progress.succeeded+progress.failed, progress.expected); err != nil {
-		return opsv1alpha1.OpsRunningPhase, 0, err
-	}
+	setCurrentProgress(opsRes, progress.details,
+		progress.succeeded+progress.failed, progress.expected)
 	if phase == opsv1alpha1.OpsRunningPhase {
 		return phase, time.Second, nil
 	}

@@ -526,6 +526,11 @@ var _ = Describe("ComponentParameter Controller", func() {
 					request := &opsv1alpha1.OpsRequest{}
 					g.Expect(k8sClient.Get(ctx, key, request)).To(Succeed())
 					g.Expect(request.Status.Phase).To(Equal(phase), "conditions: %v", request.Status.Conditions)
+					if request.IsComplete() {
+						// Drive the watch event that releases the completed request's queue entry.
+						_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+						g.Expect(err).NotTo(HaveOccurred())
+					}
 					if phase == opsv1alpha1.OpsRunningPhase {
 						g.Expect(request.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureSubmitted"))
 					}
@@ -647,6 +652,11 @@ var _ = Describe("ComponentParameter Controller", func() {
 					g.Expect(err).NotTo(HaveOccurred())
 					g.Expect(k8sClient.Get(ctx, key, request)).To(Succeed())
 					g.Expect(request.Status.Phase).To(Equal(phase), "conditions: %v", request.Status.Conditions)
+					if request.IsComplete() {
+						// Drive the watch event that releases the completed request's queue entry.
+						_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+						g.Expect(err).NotTo(HaveOccurred())
+					}
 					if phase == opsv1alpha1.OpsRunningPhase {
 						g.Expect(request.Status.Components[defaultCompName].Reason).To(Equal("ReconfigureSubmitted"))
 					}
@@ -994,6 +1004,8 @@ var _ = Describe("ComponentParameter Controller", func() {
 				Expect(cp.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", cfgutil.ToPointer("1")))
 				Expect(cp.Spec.Desired.Assignments).NotTo(HaveKey("max_connections"))
 				Expect(cp.Status.Validation).To(BeNil())
+				Expect(k8sClient.Get(ctx, head, failed)).To(Succeed())
+				Expect(failed.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
 			})
 
 			It("preserves a concurrent edit to the same key after a write conflict", func() {

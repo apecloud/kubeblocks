@@ -22,7 +22,6 @@ package instanceset2
 import (
 	"encoding/json"
 	"fmt"
-	"slices"
 	"sort"
 	"time"
 
@@ -61,7 +60,12 @@ func (r *statusReconciler) PreCondition(tree *kubebuilderx.ObjectTree) *kubebuil
 func (r *statusReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilderx.Result, error) {
 	its, _ := tree.GetRoot().(*workloads.InstanceSet)
 
-	instanceList := instancesForStatus(tree, its)
+	instances := tree.List(&workloads.Instance{})
+	var instanceList []*workloads.Instance
+	for _, object := range instances {
+		inst, _ := object.(*workloads.Instance)
+		instanceList = append(instanceList, inst)
+	}
 	assignments, templateNames, err := instancetemplate.BuildAssignments(tree, its)
 	if err != nil {
 		if instancetemplate.IsAssignmentIncomplete(err) {
@@ -448,8 +452,14 @@ func setInstanceStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet
 				Ready:           intctrlutil.IsInstanceReady(inst),
 				Available:       available,
 				Failed:          meta.IsStatusConditionTrue(inst.Status.Conditions, string(workloads.InstanceFailure)),
-				Configs:         currentConfigs(desiredInstances[inst.Name], inst),
 				VolumeExpansion: inst.Status.VolumeExpansion,
+			}
+			if !intctrlutil.IsInstanceTerminating(inst) {
+				var configs []workloads.ConfigTemplate
+				if desired := desiredInstances[inst.Name]; desired != nil {
+					configs = desired.Spec.Configs
+				}
+				observation.Configs = workloadctrl.ConfigStatusForTarget(configs, inst.Status.Configs)
 			}
 			if inst.Status.Ready {
 				if role, ok := roleMap[getInstanceRoleName(inst)]; ok {
@@ -499,55 +509,4 @@ func observationNames(observations []instancestatus.Observation) []string {
 		names = append(names, observation.InstanceName)
 	}
 	return names
-}
-
-// A demoted Instance may finish delivery while the new primary is still
-// unknown. Do not publish delivery as a completed role reload in that gap.
-// Keep the underlying Instance observations intact for rolling admission.
-func instancesForStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet) []*workloads.Instance {
-	var instances []*workloads.Instance
-	roles := sets.New[string]()
-	for _, obj := range tree.List(&workloads.Instance{}) {
-		inst := obj.(*workloads.Instance)
-		instances = append(instances, inst)
-		if inst.Status.CurrentState == workloads.InstanceCurrentStatePresent && !intctrlutil.IsInstanceTerminating(inst) {
-			roles.Insert(inst.Status.Role)
-		}
-	}
-	if len(its.Spec.Roles) == 0 {
-		return instances
-	}
-	for i, inst := range instances {
-		unconfirmed := func(status workloads.InstanceConfigStatus) bool {
-			if status.ConfigHash == nil {
-				return false
-			}
-			for _, config := range inst.Spec.Configs {
-				if config.Name == status.Name && *status.ConfigHash == ptr.Deref(config.ConfigHash, "") {
-					role := workloadctrl.InPlaceReloadRole(config, inst.Spec.PodUpdatePolicy)
-					return role != "" && !roles.Has(role)
-				}
-			}
-			return false
-		}
-		if slices.ContainsFunc(inst.Status.Configs, unconfirmed) {
-			view := inst.DeepCopy()
-			view.Status.UpToDate = false
-			view.Status.Configs = slices.DeleteFunc(view.Status.Configs, unconfirmed)
-			instances[i] = view
-		}
-	}
-	return instances
-}
-
-func currentConfigs(desired, inst *workloads.Instance) []workloads.InstanceConfigStatus {
-	if inst == nil || intctrlutil.IsInstanceTerminating(inst) ||
-		inst.Status.CurrentState != workloads.InstanceCurrentStatePresent || inst.Status.ObservedGeneration != inst.Generation {
-		return nil
-	}
-	var configs []workloads.ConfigTemplate
-	if desired != nil {
-		configs = desired.Spec.Configs
-	}
-	return workloadctrl.ConfigStatusForTarget(configs, inst.Status.Configs)
 }

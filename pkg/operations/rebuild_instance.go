@@ -22,6 +22,7 @@ package operations
 import (
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -201,7 +202,6 @@ func (r rebuildInstanceOpsHandler) getInstanceProgressDetail(compStatus opsv1alp
 // the Reconcile function for restart opsRequest.
 func (r rebuildInstanceOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error) {
 	var (
-		oldOpsRequest   = opsRes.OpsRequest.DeepCopy()
 		oldCluster      = opsRes.Cluster.DeepCopy()
 		opsRequestPhase = opsRes.OpsRequest.Status.Phase
 		expectCount     int
@@ -212,42 +212,34 @@ func (r rebuildInstanceOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx
 	if opsRes.OpsRequest.Status.Components == nil {
 		opsRes.OpsRequest.Status.Components = map[string]opsv1alpha1.OpsRequestComponentStatus{}
 	}
+	// Scale-out details describe a planned Cluster update. Publish them only
+	// after that update succeeds. In-place work is confirmed per instance.
+	scaled := make(map[string]opsv1alpha1.OpsRequestComponentStatus)
 	for _, v := range opsRes.OpsRequest.Spec.RebuildFrom {
 		compStatus := opsRes.OpsRequest.Status.Components[v.ComponentName]
-		var (
-			subCompletedCount int
-			subFailedCount    int
-		)
+		var subCompletedCount, subFailedCount int
 		if v.InPlace {
-			// rebuild instances in place.
-			if subCompletedCount, subFailedCount, err = r.rebuildInstancesInPlace(reqCtx, cli, opsRes, v, &compStatus); err != nil {
-				return opsRequestPhase, 0, err
-			}
+			subCompletedCount, subFailedCount, err = r.rebuildInstancesInPlace(reqCtx, cli, opsRes, v, &compStatus)
+			opsRes.OpsRequest.Status.Components[v.ComponentName] = compStatus
 		} else {
-			// rebuild instances with horizontal scaling
-			if subCompletedCount, subFailedCount, err = r.rebuildInstancesWithHScaling(reqCtx, cli, opsRes, v, &compStatus); err != nil {
-				if intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal) {
-					return opsv1alpha1.OpsFailedPhase, 0, err
-				}
-				return opsRequestPhase, 0, err
-			}
+			compStatus = *compStatus.DeepCopy()
+			subCompletedCount, subFailedCount, err = r.rebuildInstancesWithHScaling(reqCtx, cli, opsRes, v, &compStatus)
+			scaled[v.ComponentName] = compStatus
+		}
+		if err != nil {
+			return opsRequestPhase, 0, err
 		}
 		expectCount += len(v.Instances)
 		completedCount += subCompletedCount
 		failedCount += subFailedCount
-		opsRes.OpsRequest.Status.Components[v.ComponentName] = compStatus
 	}
 	if !reflect.DeepEqual(oldCluster.Spec, opsRes.Cluster.Spec) {
 		if err = cli.Update(reqCtx.Ctx, opsRes.Cluster); err != nil {
 			return opsRequestPhase, 0, err
 		}
 	}
+	maps.Copy(opsRes.OpsRequest.Status.Components, scaled)
 	opsRes.OpsRequest.Status.Progress = fmt.Sprintf("%d/%d", completedCount, expectCount)
-	if !reflect.DeepEqual(opsRes.OpsRequest.Status, oldOpsRequest.Status) {
-		if err = cli.Status().Patch(reqCtx.Ctx, opsRes.OpsRequest, client.MergeFrom(oldOpsRequest)); err != nil {
-			return opsRequestPhase, 0, err
-		}
-	}
 	// check if the ops has been finished.
 	if completedCount != expectCount {
 		return opsRequestPhase, 0, nil

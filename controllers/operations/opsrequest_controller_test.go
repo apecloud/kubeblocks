@@ -3225,6 +3225,22 @@ func pendingReconfigure(t *testing.T, first opsv1alpha1.ParameterPair, timeout *
 	return r, cluster, ops
 }
 
+func rejectMaxConnections(t *testing.T, cli client.Client, cp *parametersv1alpha1.ComponentParameter) {
+	t.Helper()
+	cp.Status.ObservedGeneration = cp.Generation
+	cp.Status.Phase = parametersv1alpha1.CMergeFailedPhase
+	cp.Status.Message = "max_connections must be positive"
+	cp.Status.Validation = &parametersv1alpha1.ParameterValidationStatus{
+		ObservedGeneration: cp.Generation,
+		Errors: []parametersv1alpha1.ParameterValidationError{{
+			Parameter: "max_connections",
+			Reason:    parametersv1alpha1.ParameterValidationReasonInvalidValue,
+			Message:   "invalid max_connections",
+		}},
+	}
+	NewWithT(t).Expect(cli.Status().Update(t.Context(), cp)).To(Succeed())
+}
+
 func TestReconfigureSubmission(t *testing.T) {
 	pending := func(t *testing.T, parameters ...*parametersv1alpha1.ComponentParameter) (*OpsRequestReconciler, *appsv1.Cluster, *opsv1alpha1.OpsRequest) {
 		t.Helper()
@@ -3241,21 +3257,6 @@ func TestReconfigureSubmission(t *testing.T) {
 		g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
 		g.Expect(cluster.Annotations).To(HaveKey(constant.OpsRequestAnnotationKey))
 		return r, cluster, ops
-	}
-	rejectMaxConnections := func(t *testing.T, cli client.Client, cp *parametersv1alpha1.ComponentParameter) {
-		t.Helper()
-		cp.Status.ObservedGeneration = cp.Generation
-		cp.Status.Phase = parametersv1alpha1.CMergeFailedPhase
-		cp.Status.Message = "max_connections must be positive"
-		cp.Status.Validation = &parametersv1alpha1.ParameterValidationStatus{
-			ObservedGeneration: cp.Generation,
-			Errors: []parametersv1alpha1.ParameterValidationError{{
-				Parameter: "max_connections",
-				Reason:    parametersv1alpha1.ParameterValidationReasonInvalidValue,
-				Message:   "invalid max_connections",
-			}},
-		}
-		NewWithT(t).Expect(cli.Status().Update(t.Context(), cp)).To(Succeed())
 	}
 	t.Run("a stale Creating request cannot submit a rejected change after an unrelated repair", func(t *testing.T) {
 		g := NewWithT(t)
@@ -5036,6 +5037,193 @@ func TestReconfigureReloadResults(t *testing.T) {
 		advanceGeneration(t, cli, cp)
 		reportCurrent(t, cli, cp, result)
 	}
+	t.Run("neither an old template failure nor an unchanged input authorizes rollback", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db, peer := newReconfigureParameter("db", 1), newReconfigureParameter("peer", 1)
+		peer.Spec.Desired = &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{"general_log": ptr.To("1")}}
+		r, _, ops := start(t, db, peer)
+		reportReload(t, r.Client, db, "ActionFailed")
+		// The next configuration retains the previous template's failure.
+		db.Spec.Desired.Assignments["general_log"] = ptr.To("1")
+		db.Generation++
+		g.Expect(r.Update(ctx, db)).To(Succeed())
+		db.Status.ObservedGeneration = db.Generation
+		g.Expect(r.Status().Update(ctx, db)).To(Succeed())
+		// Only an unrelated change on peer reached the failing reload.
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
+		peer.Spec.Desired.Assignments["expire_logs_days"] = ptr.To("1")
+		peer.Generation++
+		g.Expect(r.Update(ctx, peer)).To(Succeed())
+		reportCurrent(t, r.Client, peer, "ActionFailed")
+		reconcileTo(t, r, ops, opsv1alpha1.OpsFailedPhase)
+		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
+			g.Expect(ops.Status.Components[cp.Spec.ComponentName].Reason).To(Equal("ReconfigureFailed"))
+			want := cp.Spec.Desired.DeepCopy()
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(cp), cp)).To(Succeed())
+			g.Expect(cp.Spec.Desired).To(Equal(want))
+		}
+	})
+	for _, tc := range []struct{ intermediate, outcome string }{
+		{"direct", "ActionFailed"},
+		{"unobserved", "ActionFailed"},
+		{"direct", "OutcomeUnknown"},
+		{"upgrading", "OutcomeUnknown"},
+		{"direct", "None"},
+	} {
+		t.Run("repaired configuration/"+tc.intermediate+"/"+tc.outcome, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			db, peer := newReconfigureParameter("db", 1), newReconfigureParameter("peer", 1)
+			r, _, ops := pendingReconfigure(t, opsv1alpha1.ParameterPair{Key: "max_connections", Value: ptr.To("600")}, nil, db, peer)
+			reconcileTo(t, r, ops, opsv1alpha1.OpsCreatingPhase)
+			reconcileTo(t, r, ops, opsv1alpha1.OpsRunningPhase)
+			// Keep the batch running while an unrelated invalid key prevents
+			// the submitted general_log change from reaching the reload.
+			advanceGeneration(t, r.Client, db)
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
+			peer.Spec.Desired.Assignments["max_connections"] = ptr.To("0")
+			peer.Generation++
+			g.Expect(r.Update(ctx, peer)).To(Succeed())
+			rejectMaxConnections(t, r.Client, peer)
+			oldError := peer.Status.Message
+			reconcileTo(t, r, ops, opsv1alpha1.OpsRunningPhase)
+			g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ReconfigureFailed"))
+			g.Expect(ops.Status.Components["peer"].Message).To(ContainSubstring(oldError))
+
+			peer.Spec.Desired.Assignments["max_connections"] = ptr.To("600")
+			peer.Generation++
+			g.Expect(r.Update(ctx, peer)).To(Succeed())
+			if tc.intermediate == "upgrading" {
+				reportCurrent(t, r.Client, peer, "Retry")
+			}
+			if tc.intermediate != "direct" {
+				reconcileTo(t, r, ops, opsv1alpha1.OpsRunningPhase)
+			}
+			reportCurrent(t, r.Client, db, "None")
+			reportCurrent(t, r.Client, peer, tc.outcome)
+			expected := map[string]*string{"general_log": ptr.To("1"), "max_connections": ptr.To("600")}
+			phase, reason := opsv1alpha1.OpsFailedPhase, "ParameterOutcomeUnknown"
+			switch tc.outcome {
+			case "None":
+				phase, reason = opsv1alpha1.OpsSucceedPhase, "ReconfigureSucceeded"
+			case "ActionFailed":
+				reconcileTo(t, r, ops, opsv1alpha1.OpsRunningPhase)
+				g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ParameterActionFailed"))
+				g.Expect(r.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
+				g.Expect(peer.Spec.Desired.Assignments).To(Equal(expected))
+				reconcileTo(t, r, ops, opsv1alpha1.OpsRunningPhase)
+				delete(expected, "general_log")
+				reportReload(t, r.Client, peer, "None")
+				reason = "ParameterRollbackSucceeded"
+			}
+			reconcileTo(t, r, ops, phase)
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(peer), peer)).To(Succeed())
+			g.Expect(peer.Spec.Desired.Assignments).To(Equal(expected))
+			result := ops.Status.Components["peer"]
+			g.Expect(result.Reason).To(Equal(reason))
+			g.Expect(result.Message).NotTo(ContainSubstring(oldError))
+			if phase == opsv1alpha1.OpsFailedPhase {
+				g.Expect(result.Message).To(ContainSubstring("reload " + tc.outcome))
+				failed := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)
+				g.Expect(failed).NotTo(BeNil())
+				g.Expect(failed.Message).To(Equal("reconfigure failed: peer: " + result.Message))
+			}
+		})
+	}
+	submitForced := func(t *testing.T, r *OpsRequestReconciler) *opsv1alpha1.OpsRequest {
+		t.Helper()
+		_, second := ownerTestObjects()
+		second.Name, second.UID = "forced-reload", "forced"
+		second.Spec.Type = opsv1alpha1.ReconfiguringType
+		second.Labels[constant.OpsRequestTypeLabelKey] = string(second.Spec.Type)
+		second.Spec.Force = true
+		second.Spec.Reconfigures = []opsv1alpha1.Reconfigure{{
+			ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "db"},
+			Parameters:   []opsv1alpha1.ParameterPair{{Key: "expire_logs_days", Value: ptr.To("1")}},
+		}}
+		NewWithT(t).Expect(r.Create(t.Context(), second)).To(Succeed())
+		reconcileTo(t, r, second, opsv1alpha1.OpsPendingPhase)
+		reconcileTo(t, r, second, opsv1alpha1.OpsCreatingPhase)
+		reconcileTo(t, r, second, opsv1alpha1.OpsRunningPhase)
+		return second
+	}
+	for _, tc := range []struct {
+		name                 string
+		sawFailure           bool
+		afterRestore, reason string
+	}{
+		{"first sees only success", false, "None", "ReconfigureSucceeded"},
+		{"success before first restores", true, "None", "ParameterRollbackUnconfirmed"},
+		{"failure persists after second restores", true, "ActionFailed", "ParameterRollbackSucceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			db := newReconfigureParameter("db", 1)
+			pair := opsv1alpha1.ParameterPair{Key: "general_log", Value: ptr.To("1")}
+			r, _, first := pendingReconfigure(t, pair, nil, db)
+			reconcileTo(t, r, first, opsv1alpha1.OpsCreatingPhase)
+			reconcileTo(t, r, first, opsv1alpha1.OpsRunningPhase)
+			reportReload(t, r.Client, db, "Retry")
+			second := submitForced(t, r)
+			reportReload(t, r.Client, db, "ActionFailed")
+			if tc.sawFailure {
+				reconcileTo(t, r, first, opsv1alpha1.OpsRunningPhase)
+				g.Expect(first.Status.Components["db"].Reason).To(Equal("ParameterActionFailed"))
+			}
+			reconcileTo(t, r, second, opsv1alpha1.OpsRunningPhase)
+			reconcileTo(t, r, second, opsv1alpha1.OpsRunningPhase)
+			reportReload(t, r.Client, db, tc.afterRestore)
+			g.Expect(db.Spec.Desired.Assignments).To(Equal(map[string]*string{"general_log": ptr.To("1")}))
+			if tc.afterRestore == "ActionFailed" {
+				reconcileTo(t, r, first, opsv1alpha1.OpsRunningPhase)
+				reportReload(t, r.Client, db, "None")
+				g.Expect(db.Spec.Desired).To(BeNil())
+			}
+			phase := opsv1alpha1.OpsSucceedPhase
+			if tc.sawFailure {
+				phase = opsv1alpha1.OpsFailedPhase
+			}
+			reconcileTo(t, r, first, phase)
+			result := first.Status.Components["db"]
+			g.Expect(result.Reason).To(Equal(tc.reason))
+			if tc.sawFailure {
+				g.Expect(result.Message).To(ContainSubstring("reload ActionFailed"))
+			}
+			if tc.afterRestore == "None" {
+				g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(db), db)).To(Succeed())
+				g.Expect(db.Spec.Desired.Assignments).To(Equal(map[string]*string{"general_log": ptr.To("1")}))
+			}
+			reconcileTo(t, r, second, opsv1alpha1.OpsFailedPhase)
+			g.Expect(second.Status.Components["db"].Reason).To(Equal("ParameterRollbackSucceeded"))
+		})
+	}
+	t.Run("a later edit to one submitted key prevents the entire reload rollback", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		db := newReconfigureParameter("db", 1)
+		pair := opsv1alpha1.ParameterPair{Key: "max_connections", Value: ptr.To("600")}
+		r, _, ops := pendingReconfigure(t, pair, nil, db)
+		change := &ops.Spec.Reconfigures[0]
+		change.Parameters = append(change.Parameters, opsv1alpha1.ParameterPair{Key: "general_log", Value: ptr.To("1")})
+		g.Expect(r.Update(ctx, ops)).To(Succeed())
+		reconcileTo(t, r, ops, opsv1alpha1.OpsCreatingPhase)
+		reconcileTo(t, r, ops, opsv1alpha1.OpsRunningPhase)
+		reportReload(t, r.Client, db, "ActionFailed")
+		reconcileTo(t, r, ops, opsv1alpha1.OpsRunningPhase)
+		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterActionFailed"))
+		db.Spec.Desired.Assignments["max_connections"] = ptr.To("700")
+		db.Generation++
+		g.Expect(r.Update(ctx, db)).To(Succeed())
+		reportCurrent(t, r.Client, db, "ActionFailed")
+		reconcileTo(t, r, ops, opsv1alpha1.OpsFailedPhase)
+		result := ops.Status.Components["db"]
+		g.Expect(result.Reason).To(Equal("ParameterRollbackUnconfirmed"))
+		g.Expect(result.Message).To(ContainSubstring("reload ActionFailed"))
+		g.Expect(result.Message).To(ContainSubstring("parameter inputs changed"))
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+		g.Expect(db.Spec.Desired.Assignments).To(Equal(map[string]*string{"max_connections": ptr.To("700"), "general_log": ptr.To("1")}))
+	})
 	for _, observation := range []string{"unobserved", "upgrading", "failed"} {
 		t.Run("completed target survives forced update to another key while "+observation, func(t *testing.T) {
 			g := NewWithT(t)
@@ -5051,19 +5239,7 @@ func TestReconfigureReloadResults(t *testing.T) {
 			saved := first.Status.Components["db"]
 			g.Expect(saved.Reason).To(Equal("ReconfigureSucceeded"))
 
-			_, second := ownerTestObjects()
-			second.Name, second.UID = "forced-reload", "forced"
-			second.Spec.Type = opsv1alpha1.ReconfiguringType
-			second.Labels[constant.OpsRequestTypeLabelKey] = string(second.Spec.Type)
-			second.Spec.Force = true
-			second.Spec.Reconfigures = []opsv1alpha1.Reconfigure{{
-				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "db"},
-				Parameters:   []opsv1alpha1.ParameterPair{{Key: "expire_logs_days", Value: ptr.To("1")}},
-			}}
-			g.Expect(r.Create(ctx, second)).To(Succeed())
-			reconcileTo(t, r, second, opsv1alpha1.OpsPendingPhase)
-			reconcileTo(t, r, second, opsv1alpha1.OpsCreatingPhase)
-			reconcileTo(t, r, second, opsv1alpha1.OpsRunningPhase)
+			second := submitForced(t, r)
 			advanceGeneration(t, r.Client, db)
 			g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("expire_logs_days", ptr.To("1")))
 			if observation == "upgrading" {
@@ -5398,5 +5574,4 @@ func TestReconfigureReloadResults(t *testing.T) {
 		g.Expect(condition.Message).NotTo(ContainSubstring("reload ActionFailed"))
 		checkQueueCleanup(t, r, cluster, ops)
 	})
-
 }

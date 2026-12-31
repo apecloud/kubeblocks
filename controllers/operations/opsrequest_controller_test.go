@@ -1623,36 +1623,177 @@ func TestOpsRequestMissingRestoreTarget(t *testing.T) {
 	g.Expect(validated.Reason).To(Equal(opsv1alpha1.ReasonClusterNotFound))
 }
 
-func TestOpsRequestBackupReturnsProgressConflict(t *testing.T) {
-	g := NewWithT(t)
-	ctx := t.Context()
+func startBackup(t *testing.T, name string) (*OpsRequestReconciler, *opsv1alpha1.OpsRequest) {
+	t.Helper()
 	cluster, ops := pendingTargetOps(opsv1alpha1.BackupType)
 	policy := &dpv1alpha1.BackupPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "policy", Namespace: cluster.Namespace, Labels: map[string]string{constant.AppInstanceLabelKey: cluster.Name}},
 		Status:     dpv1alpha1.BackupPolicyStatus{Phase: dpv1alpha1.AvailablePhase},
 		Spec:       dpv1alpha1.BackupPolicySpec{BackupMethods: []dpv1alpha1.BackupMethod{{Name: "snapshot", SnapshotVolumes: ptr.To(true)}}},
 	}
-	ops.Spec.Backup = &opsv1alpha1.Backup{BackupName: "one-backup", BackupPolicyName: policy.Name, BackupMethod: "snapshot"}
+	ops.Spec.Backup = &opsv1alpha1.Backup{BackupName: name, BackupPolicyName: policy.Name, BackupMethod: "snapshot"}
 	r := ownerTestReconciler(t, cluster, ops, policy)
-	reconcileOwnerTest(t, r, ops)
-	key := client.ObjectKeyFromObject(ops)
-	base := r.Client.(client.WithWatch)
-	r.Client = interceptor.NewClient(base, interceptor.Funcs{
-		Create: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-			if err := cli.Create(ctx, obj, opts...); err != nil {
-				return err
+	preemptionStep(t, r)(ops, opsv1alpha1.OpsCreatingPhase)
+	return r, ops
+}
+
+func TestOpsRequestBackupReturnsProgressConflict(t *testing.T) {
+	for _, name := range []string{"one-backup", ""} {
+		t.Run("name="+name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := NewWithT(t)
+				ctx := t.Context()
+				r, ops := startBackup(t, name)
+				time.Sleep(time.Second)
+				key := client.ObjectKeyFromObject(ops)
+				base := r.Client.(client.WithWatch)
+				r.Client = interceptor.NewClient(base, interceptor.Funcs{
+					Create: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if err := cli.Create(ctx, obj, opts...); err != nil {
+							return err
+						}
+						g.Expect(cli.Get(ctx, key, ops)).To(Succeed())
+						ops.Labels["owner"] = "db"
+						return cli.Update(ctx, ops)
+					},
+				})
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
+				g.Expect(base.Get(ctx, key, ops)).To(Succeed())
+				g.Expect(ops.Labels).To(HaveKeyWithValue("owner", "db"))
+				g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
+
+				time.Sleep(time.Second)
+				r.Client = base
+				step := preemptionStep(t, r)
+				step(ops, opsv1alpha1.OpsRunningPhase)
+				backups := &dpv1alpha1.BackupList{}
+				g.Expect(base.List(ctx, backups)).To(Succeed())
+				g.Expect(backups.Items).To(HaveLen(1))
+				backup := &backups.Items[0]
+				expected := name
+				if expected == "" {
+					expected = "backup-default-demo-" + ops.Status.StartTimestamp.UTC().Format("20060102150405")
+				}
+				g.Expect(backup.Name).To(Equal(expected))
+				g.Expect(backup.Labels).To(HaveKeyWithValue(constant.OpsRequestUIDLabelKey, string(ops.UID)))
+				g.Expect(r.parseBackupOpsRequest(ctx, backup)).To(Equal([]reconcile.Request{{NamespacedName: key}}))
+				backup.Status.Phase = dpv1alpha1.BackupPhaseCompleted
+				g.Expect(base.Update(ctx, backup)).To(Succeed())
+				step(ops, opsv1alpha1.OpsSucceedPhase)
+			})
+		})
+	}
+}
+
+func TestOpsRequestBackupIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		scenario, reason string
+	}{
+		{"rename before retry", "changing backup name"},
+		{"rename while running", "changing backup name"},
+		{"multiple", "multiple backups"},
+		{"foreign", "already exists"},
+		{"deleted", "backup not found"},
+	} {
+		t.Run(tc.scenario, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			r, ops := startBackup(t, "original")
+			step := preemptionStep(t, r)
+			backup := &dpv1alpha1.Backup{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      ops.Spec.Backup.BackupName,
+					Namespace: ops.Namespace,
+					Labels: map[string]string{
+						constant.OpsRequestNameLabelKey: ops.Name,
+						constant.OpsRequestTypeLabelKey: string(ops.Spec.Type),
+						constant.AppInstanceLabelKey:    ops.Spec.ClusterName,
+						constant.OpsRequestUIDLabelKey:  string(ops.UID),
+					},
+				},
+				Spec: dpv1alpha1.BackupSpec{BackupPolicyName: "policy", BackupMethod: "snapshot"},
 			}
-			g.Expect(cli.Get(ctx, key, ops)).To(Succeed())
-			ops.Labels["owner"] = "db"
-			return cli.Update(ctx, ops)
-		},
+			if tc.scenario == "foreign" {
+				backup.Labels[constant.OpsRequestUIDLabelKey] = "previous-request"
+			}
+			g.Expect(r.Create(ctx, backup)).To(Succeed())
+			count := 1
+			switch tc.scenario {
+			case "rename before retry", "rename while running":
+				if tc.scenario == "rename while running" {
+					step(ops, opsv1alpha1.OpsRunningPhase)
+				}
+				ops.Spec.Backup.BackupName = "changed"
+				g.Expect(r.Update(ctx, ops)).To(Succeed())
+			case "multiple":
+				other := backup.DeepCopy()
+				other.Name = "second"
+				other.ResourceVersion = ""
+				g.Expect(r.Create(ctx, other)).To(Succeed())
+				count = 2
+			case "deleted":
+				step(ops, opsv1alpha1.OpsRunningPhase)
+				g.Expect(r.Delete(ctx, backup)).To(Succeed())
+				count = 0
+			}
+			step(ops, opsv1alpha1.OpsFailedPhase)
+			failed := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeFailed)
+			g.Expect(failed).NotTo(BeNil())
+			g.Expect(failed.Message).To(ContainSubstring(tc.reason))
+			backups := &dpv1alpha1.BackupList{}
+			g.Expect(r.List(ctx, backups)).To(Succeed())
+			g.Expect(backups.Items).To(HaveLen(count))
+		})
+	}
+}
+
+func TestOpsRequestBackupCacheLag(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		r, ops := startBackup(t, "")
+		key := client.ObjectKeyFromObject(ops)
+		base := r.Client.(client.WithWatch)
+		// First the old object is still visible, then the cache sees only its deletion.
+		oldVisible := true
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
+			List: func(ctx context.Context, cli client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*dpv1alpha1.BackupList); ok {
+					return nil
+				}
+				return cli.List(ctx, list, opts...)
+			},
+			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if backup, ok := obj.(*dpv1alpha1.Backup); ok {
+					if oldVisible {
+						backup.Name, backup.Namespace, backup.UID = key.Name, key.Namespace, "old-backup"
+						backup.Labels = map[string]string{constant.OpsRequestUIDLabelKey: "old-request"}
+						return nil
+					}
+					return apierrors.NewNotFound(schema.GroupResource{Resource: "backups"}, key.Name)
+				}
+				return cli.Get(ctx, key, obj, opts...)
+			},
+		})
+		// Both Create and AlreadyExists can precede the Backup watch event.
+		for range 2 {
+			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+			oldVisible = false
+			time.Sleep(result.RequeueAfter)
+		}
+		backups := &dpv1alpha1.BackupList{}
+		g.Expect(base.List(ctx, backups)).To(Succeed())
+		g.Expect(backups.Items).To(HaveLen(1))
+		r.Client = base
+		step := preemptionStep(t, r)
+		step(ops, opsv1alpha1.OpsRunningPhase)
+		backups.Items[0].Status.Phase = dpv1alpha1.BackupPhaseFailed
+		g.Expect(base.Update(ctx, &backups.Items[0])).To(Succeed())
+		step(ops, opsv1alpha1.OpsFailedPhase)
 	})
-	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
-	g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "got %v", err)
-	g.Expect(base.Get(ctx, key, ops)).To(Succeed())
-	g.Expect(ops.Labels).To(HaveKeyWithValue("owner", "db"))
-	g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
-	g.Expect(base.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: "one-backup"}, &dpv1alpha1.Backup{})).To(Succeed())
 }
 
 func TestCustomProgressOnRetry(t *testing.T) {

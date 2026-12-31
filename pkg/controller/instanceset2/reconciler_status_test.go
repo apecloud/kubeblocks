@@ -20,7 +20,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package instanceset2
 
 import (
-	"reflect"
 	"slices"
 	"testing"
 
@@ -54,8 +53,7 @@ func TestStatusReconcilerUsesParentAvailabilityPolicy(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			its := &workloads.InstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default", Generation: 1},
-				Spec:   workloads.InstanceSetSpec{Replicas: ptr.To[int32](1), MinReadySeconds: tc.parent},
-				Status: workloads.InstanceSetStatus{ObservedGeneration: 1}}
+				Spec: workloads.InstanceSetSpec{Replicas: ptr.To[int32](1), MinReadySeconds: tc.parent}}
 			inst := &workloads.Instance{ObjectMeta: metav1.ObjectMeta{Name: "demo-0", Namespace: its.Namespace, Generation: 1},
 				Spec: workloads.InstanceSpec{MinReadySeconds: tc.child},
 				Status: workloads.InstanceStatus2{ObservedGeneration: 1, CurrentState: workloads.InstanceCurrentStatePresent,
@@ -1213,8 +1211,8 @@ func TestConfigObservationWaitsForPresent(t *testing.T) {
 	status.UpToDate = false
 	status.Configs = nil
 	its.Generation++
-	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
-		t.Fatal(err)
+	if NewStatusReconciler().PreCondition(tree) != kubebuilderx.ConditionUnsatisfied {
+		t.Fatal("status must wait for revision publication")
 	}
 	if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
 		t.Fatal(err)
@@ -1222,47 +1220,13 @@ func TestConfigObservationWaitsForPresent(t *testing.T) {
 	if got := its.FindInstanceStatus("demo-0"); got.CurrentState != workloads.InstanceCurrentStateTerminating || len(got.Configs) != 0 {
 		t.Fatalf("replacement hashes exposed on terminating status: %+v", got)
 	}
+	if NewStatusReconciler().PreCondition(tree) != kubebuilderx.ConditionSatisfied {
+		t.Fatal("status must observe the published generation")
+	}
 	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
 		t.Fatal(err)
 	}
 	if got := its.FindInstanceStatus("demo-0"); got.CurrentState != workloads.InstanceCurrentStatePresent || len(got.Configs) != 1 {
 		t.Fatalf("missing replacement observation: %+v", got)
-	}
-}
-
-func TestConfigObservationBeforeRevisionUpdate(t *testing.T) {
-	its, tree, instances := newITS2InstanceStatusFixture(t, []workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("A")}})
-	// The runtime withdrew its applied hash before the parent observed the change.
-	instances["demo-0"].Status.Configs = nil
-	instances["demo-0"].Status.UpToDate = false
-	its.Generation++
-	its.Spec.Configs[0].ConfigHash = ptr.To("B")
-	before := its.Status.DeepCopy()
-	before.InstanceStatus[0].Configs = nil
-	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(before, &its.Status) {
-		t.Fatalf("expected only the withdrawn hash to change before revision publication: %+v", its.Status)
-	}
-}
-
-func TestStatusDefersRuntimeUntilRevisionPublication(t *testing.T) {
-	its := revisionTestInstanceSet()
-	its.Status.ObservedGeneration = its.Generation - 1
-	tree := kubebuilderx.NewObjectTree()
-	tree.SetRoot(its)
-	if result := NewStatusReconciler().PreCondition(tree); result != kubebuilderx.ConditionSatisfied {
-		t.Fatalf("status reconciler rejected pending generation: %#v", result)
-	}
-	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
-		t.Fatal(err)
-	}
-	if len(its.Status.InstanceStatus) != 0 || len(its.Status.Conditions) != 0 {
-		t.Fatalf("published runtime status before revision update: %#v", its.Status)
-	}
-	its.Status.ObservedGeneration = its.Generation
-	if result := NewStatusReconciler().PreCondition(tree); result != kubebuilderx.ConditionSatisfied {
-		t.Fatalf("status reconciler did not accept the observed generation: %#v", result)
 	}
 }

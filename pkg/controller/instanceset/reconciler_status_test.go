@@ -22,7 +22,6 @@ package instanceset
 import (
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -256,21 +255,6 @@ var _ = Describe("status reconciler test", func() {
 				})
 			}
 		}
-
-		It("defers runtime status until revision publication", func() {
-			its.Generation = 2
-			its.Status.ObservedGeneration = 1
-			tree := kubebuilderx.NewObjectTree()
-			tree.SetRoot(its)
-			Expect(NewStatusReconciler().PreCondition(tree)).Should(Equal(kubebuilderx.ConditionSatisfied))
-			_, err := NewStatusReconciler().Reconcile(tree)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(its.Status.InstanceStatus).To(BeEmpty())
-			Expect(its.Status.Conditions).To(BeEmpty())
-
-			its.Status.ObservedGeneration = its.Generation
-			Expect(NewStatusReconciler().PreCondition(tree)).Should(Equal(kubebuilderx.ConditionSatisfied))
-		})
 
 		It("should work well", func() {
 			By("PreCondition")
@@ -1087,8 +1071,8 @@ func TestConfigObservationWaitsForPresent(t *testing.T) {
 	status.UpToDate = false
 	status.Configs = nil
 	its.Generation++
-	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
-		t.Fatal(err)
+	if NewStatusReconciler().PreCondition(tree) != kubebuilderx.ConditionUnsatisfied {
+		t.Fatal("status must wait for revision publication")
 	}
 	if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
 		t.Fatal(err)
@@ -1096,26 +1080,13 @@ func TestConfigObservationWaitsForPresent(t *testing.T) {
 	if got := its.FindInstanceStatus("demo-0"); got.CurrentState != workloads.InstanceCurrentStateTerminating || len(got.Configs) != 0 {
 		t.Fatalf("replacement hashes exposed on terminating status: %+v", got)
 	}
+	if NewStatusReconciler().PreCondition(tree) != kubebuilderx.ConditionSatisfied {
+		t.Fatal("status must observe the published generation")
+	}
 	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
 		t.Fatal(err)
 	}
 	if got := its.FindInstanceStatus("demo-0"); got.CurrentState != workloads.InstanceCurrentStatePresent || len(got.Configs) != 1 {
 		t.Fatalf("missing replacement observation: %+v", got)
-	}
-}
-
-func TestConfigObservationBeforeRevisionUpdate(t *testing.T) {
-	its, tree, pods := newLegacyInstanceStatusFixture(t, []workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("A")}})
-	// The runtime withdrew its applied hash before the parent observed the change.
-	delete(pods["demo-0"].Annotations, constant.CMInsConfigurationHashLabelKey)
-	its.Generation++
-	its.Spec.Configs[0].ConfigHash = ptr.To("B")
-	before := its.Status.DeepCopy()
-	before.InstanceStatus[0].Configs = nil
-	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(before, &its.Status) {
-		t.Fatalf("expected only the withdrawn hash to change before revision publication: %+v", its.Status)
 	}
 }

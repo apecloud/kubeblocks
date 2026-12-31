@@ -52,7 +52,7 @@ func NewStatusReconciler() kubebuilderx.Reconciler {
 }
 
 func (r *statusReconciler) PreCondition(tree *kubebuilderx.ObjectTree) *kubebuilderx.CheckResult {
-	if tree.GetRoot() == nil || model.IsObjectDeleting(tree.GetRoot()) {
+	if tree.GetRoot() == nil || !model.IsObjectStatusUpdating(tree.GetRoot()) {
 		return kubebuilderx.ConditionUnsatisfied
 	}
 	return kubebuilderx.ConditionSatisfied
@@ -60,11 +60,6 @@ func (r *statusReconciler) PreCondition(tree *kubebuilderx.ObjectTree) *kubebuil
 
 func (r *statusReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilderx.Result, error) {
 	its, _ := tree.GetRoot().(*workloads.InstanceSet)
-	// Config observations must match the target when the revision reconciler
-	// publishes ObservedGeneration. Other status fields need the new revisions.
-	if model.IsObjectUpdating(its) {
-		return kubebuilderx.Continue, refreshConfigStatus(tree, its)
-	}
 	stopping := isStopRequested(its)
 	// 1. get all pods
 	pods := tree.List(&corev1.Pod{})
@@ -469,48 +464,6 @@ func instancePodFailed(pod *corev1.Pod) bool {
 	return isFailed && isTimedOut
 }
 
-func refreshConfigStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet) error {
-	if len(its.Status.InstanceStatus) == 0 {
-		return nil
-	}
-	templates, err := instancetemplate.BuildInstanceTemplateExtMap(its, tree)
-	if err != nil {
-		return err
-	}
-	pods := make(map[string]*corev1.Pod)
-	for _, obj := range tree.List(&corev1.Pod{}) {
-		pods[obj.GetName()] = obj.(*corev1.Pod)
-	}
-	for i := range its.Status.InstanceStatus {
-		status := &its.Status.InstanceStatus[i]
-		template := templates[status.PodName]
-		if template == nil || status.EffectiveDesiredState() != workloads.InstanceDesiredStateActive {
-			continue
-		}
-		if status.EffectiveCurrentState() != workloads.InstanceCurrentStatePresent || isStopRequested(its) {
-			status.Configs = nil
-			continue
-		}
-		status.Configs, err = observePodConfigs(pods[status.PodName], template, status)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func observePodConfigs(pod *corev1.Pod, template *instancetemplate.InstanceTemplateExt,
-	previous *workloads.InstanceStatus) ([]workloads.InstanceConfigStatus, error) {
-	if pod == nil || isTerminating(pod) {
-		return nil, nil
-	}
-	applied, err := workloadctrl.ConfigsFromPod(pod)
-	if err != nil || template == nil || previous == nil {
-		return applied, err
-	}
-	return workloadctrl.ConfigStatusWithErrors(template.Configs, applied, previous.Configs), nil
-}
-
 func setInstanceStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet, pods []*corev1.Pod,
 	desiredAssignments []instancetemplate.Assignment, templateNames []string,
 	nameToTemplateMap map[string]*instancetemplate.InstanceTemplateExt) error {
@@ -552,33 +505,28 @@ func setInstanceStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet
 	observations := make([]instancestatus.Observation, 0, len(pods))
 	roleMap := composeRoleMap(*its)
 	for _, pod := range pods {
-		observation := observePodRuntime(its, pod, roleMap)
-		template := nameToTemplateMap[pod.Name]
-		_, active := desiredNames[pod.Name]
-		trackUpdate := !stopped && active && template != nil && isCreated(pod) && observation.State == workloads.InstanceCurrentStatePresent
-		var previous *workloads.InstanceStatus
-		if trackUpdate {
-			previous = its.FindInstanceStatus(pod.Name)
-		}
-		configs, err := observePodConfigs(pod, template, previous)
-		if err != nil && !stopped {
+		observation, err := observePodRuntime(its, pod, roleMap)
+		if err != nil {
 			return err
 		}
-		observation.Configs = configs
-		if trackUpdate {
-			podApplied, err := isDesiredPodApplied(its, pod, template)
-			if err != nil {
-				return err
+		if observation.State == workloads.InstanceCurrentStatePresent && isCreated(pod) {
+			template := nameToTemplateMap[pod.Name]
+			if _, active := desiredNames[pod.Name]; !stopped && active && template != nil {
+				podApplied, err := isDesiredPodApplied(its, pod, template)
+				if err != nil {
+					return err
+				}
+				if previous := its.FindInstanceStatus(pod.Name); previous != nil {
+					observation.UpToDate = previous.UpToDate
+					observation.Configs = workloadctrl.ConfigStatusWithErrors(template.Configs, observation.Configs, previous.Configs)
+				}
+				pending, observed := hasPendingPVCExpansion(its.Name, pod.Name, template.VolumeClaimTemplates, pvcsByName)
+				if observed {
+					observation.UpToDate = !pending
+				}
+				observation.UpToDate = observation.UpToDate && podApplied &&
+					instancestatus.ConfigsApplied(template.Configs, observation.Configs)
 			}
-			if previous != nil {
-				observation.UpToDate = previous.UpToDate
-			}
-			pending, observed := hasPendingPVCExpansion(its.Name, pod.Name, template.VolumeClaimTemplates, pvcsByName)
-			if observed {
-				observation.UpToDate = !pending
-			}
-			observation.UpToDate = observation.UpToDate && podApplied &&
-				instancestatus.ConfigsApplied(template.Configs, observation.Configs)
 		}
 		observations = append(observations, observation)
 	}
@@ -646,7 +594,7 @@ func observedPodRole(pod *corev1.Pod, roles map[string]workloads.ReplicaRole) st
 	return ""
 }
 
-func observePodRuntime(its *workloads.InstanceSet, pod *corev1.Pod, roles map[string]workloads.ReplicaRole) instancestatus.Observation {
+func observePodRuntime(its *workloads.InstanceSet, pod *corev1.Pod, roles map[string]workloads.ReplicaRole) (instancestatus.Observation, error) {
 	observation := instancestatus.Observation{
 		InstanceName: pod.Name,
 		State:        workloads.InstanceCurrentStatePresent,
@@ -654,14 +602,19 @@ func observePodRuntime(its *workloads.InstanceSet, pod *corev1.Pod, roles map[st
 	}
 	if !pod.DeletionTimestamp.IsZero() {
 		observation.State = workloads.InstanceCurrentStateTerminating
-		return observation
+		return observation, nil
 	}
 
 	observation.Ready = isImageMatched(pod) && intctrlutil.IsPodReady(pod)
 	observation.Available = observation.Ready && intctrlutil.IsPodAvailable(pod, its.Spec.MinReadySeconds)
 	observation.Failed = instancePodFailed(pod)
 	observation.Role = observedPodRole(pod, roles)
-	return observation
+	configs, err := workloadctrl.ConfigsFromPod(pod)
+	if err != nil && !isStopRequested(its) {
+		return observation, err
+	}
+	observation.Configs = configs
+	return observation, nil
 }
 
 func podObservationNames(observations []instancestatus.Observation) []string {

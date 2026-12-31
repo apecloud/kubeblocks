@@ -180,9 +180,6 @@ func TestRevisionUpdateInvalidatesOnlyAffectedLegacyInstances(t *testing.T) {
 			its.Generation++
 			tt.mutate(its)
 
-			if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
-				t.Fatal(err)
-			}
 			if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
 				t.Fatal(err)
 			}
@@ -213,9 +210,6 @@ func TestRevisionUpdateInvalidatesMissingLegacyPod(t *testing.T) {
 	its.Generation++
 	its.Spec.Instances[0].Resources = &corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
-	}
-	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
-		t.Fatal(err)
 	}
 	if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
 		t.Fatal(err)

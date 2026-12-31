@@ -51,7 +51,7 @@ type statusReconciler struct{}
 var _ kubebuilderx.Reconciler = &statusReconciler{}
 
 func (r *statusReconciler) PreCondition(tree *kubebuilderx.ObjectTree) *kubebuilderx.CheckResult {
-	if tree.GetRoot() == nil || model.IsObjectDeleting(tree.GetRoot()) {
+	if tree.GetRoot() == nil || !model.IsObjectStatusUpdating(tree.GetRoot()) {
 		return kubebuilderx.ConditionUnsatisfied
 	}
 	return kubebuilderx.ConditionSatisfied
@@ -65,12 +65,6 @@ func (r *statusReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 	for _, object := range instances {
 		inst, _ := object.(*workloads.Instance)
 		instanceList = append(instanceList, inst)
-	}
-	// A child may have withdrawn its applied hash since the last status pass.
-	// Refresh configs before publishing the new generation, even if the child
-	// has not received the new target yet.
-	if model.IsObjectUpdating(its) {
-		return kubebuilderx.Continue, refreshConfigStatus(tree, its, instanceList)
 	}
 	assignments, templateNames, err := instancetemplate.BuildAssignments(tree, its)
 	if err != nil {
@@ -515,35 +509,8 @@ func observationNames(observations []instancestatus.Observation) []string {
 	return names
 }
 
-func refreshConfigStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet, instances []*workloads.Instance) error {
-	if len(its.Status.InstanceStatus) == 0 {
-		return nil
-	}
-	templates, err := instancetemplate.BuildInstanceTemplateExtMap(its, tree)
-	if err != nil {
-		return err
-	}
-	byName := make(map[string]*workloads.Instance, len(instances))
-	for _, inst := range instances {
-		byName[inst.Name] = inst
-	}
-	for i := range its.Status.InstanceStatus {
-		status := &its.Status.InstanceStatus[i]
-		if status.EffectiveCurrentState() != workloads.InstanceCurrentStatePresent {
-			status.Configs = nil
-			continue
-		}
-		var configs []workloads.ConfigTemplate
-		if template := templates[status.PodName]; template != nil {
-			configs = template.Configs
-		}
-		status.Configs = currentConfigs(configs, byName[status.PodName])
-	}
-	return nil
-}
-
 func currentConfigs(configs []workloads.ConfigTemplate, inst *workloads.Instance) []workloads.InstanceConfigStatus {
-	if inst == nil || intctrlutil.IsInstanceTerminating(inst) ||
+	if intctrlutil.IsInstanceTerminating(inst) ||
 		inst.Status.CurrentState != workloads.InstanceCurrentStatePresent || inst.Status.ObservedGeneration != inst.Generation {
 		return nil
 	}

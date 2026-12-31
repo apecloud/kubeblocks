@@ -420,8 +420,7 @@ func ConfigStatusWithErrors(desired []workloadsv1.ConfigTemplate, applied, previ
 	return result
 }
 
-// ConfigStatusForTarget discards stale reload errors when publishing a new desired
-// configuration, including while an Instance still has the previous spec.
+// ConfigStatusForTarget excludes errors from an Instance that still has the previous target.
 func ConfigStatusForTarget(desired []workloadsv1.ConfigTemplate, observed []workloadsv1.InstanceConfigStatus) []workloadsv1.InstanceConfigStatus {
 	var result []workloadsv1.InstanceConfigStatus
 	for _, status := range observed {

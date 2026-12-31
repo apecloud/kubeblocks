@@ -1451,16 +1451,16 @@ func checkReconfigureAppliedHash(t *testing.T, child bool, policy kbappsv1.PodUp
 	setReloadTarget(t, cli, "A")
 	response = kbaproto.ActionResponse{Error: kbaproto.Error2Type(kbaproto.ErrPreconditionFailed), Message: "private file path"}
 	reconcile(1)
-	status = readSetStop(t, cli).FindInstanceStatus("demo-0")
-	for _, config := range status.Configs {
-		if config.Name == "main" {
-			t.Fatalf("published stale result after target changed: %+v", config)
-		}
+	set := readSetStop(t, cli)
+	status = set.FindInstanceStatus("demo-0")
+	if set.Status.ObservedGeneration != set.Generation || status == nil || status.UpToDate {
+		t.Fatalf("reported A as applied while waiting for the action: %+v", status)
 	}
-	reconcile(3)
+	// The normal status pass drops the previous target's error.
+	reconcile(1)
 	for _, config := range readSetStop(t, cli).FindInstanceStatus("demo-0").Configs {
 		if config.Name == "main" {
-			t.Fatalf("precondition wait published a result: %+v", config)
+			t.Fatalf("expected neither the old error nor a result for A during the wait: %+v", config)
 		}
 	}
 	beforeSuccess := len(calls)
@@ -1802,8 +1802,21 @@ func checkTargetChangeBeforeParentObservation(t *testing.T, lost bool) {
 	}
 	set := readSetStop(t, cli)
 	status := set.FindInstanceStatus(inst.Name)
-	if set.Status.ObservedGeneration != set.Generation || status == nil || len(status.Configs) != 1 || status.Configs[0].Name != "other" {
-		t.Fatalf("new target must expose neither old A nor failed B: %+v", status)
+	// The parent may still show its last observation of A at revision publication.
+	if set.Status.ObservedGeneration != set.Generation || status == nil || status.UpToDate {
+		t.Fatalf("the old hash must not confirm the new target: %+v", status)
+	}
+	// Observe the new Instance spec before A can be applied.
+	mock.EXPECT().Action(gomock.Any(), gomock.Any()).Return(kbaproto.ActionResponse{Error: kbaproto.Error2Type(kbaproto.ErrPreconditionFailed)}, nil).Times(1)
+	if _, err := child.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconcileSetStopParent(cli); err != nil {
+		t.Fatal(err)
+	}
+	status = readSetStop(t, cli).FindInstanceStatus(inst.Name)
+	if status == nil || status.UpToDate || len(status.Configs) != 1 || status.Configs[0].Name != "other" {
+		t.Fatalf("status must expose neither old A nor failed B: %+v", status)
 	}
 	mock.EXPECT().Action(gomock.Any(), gomock.Any()).Return(kbaproto.ActionResponse{}, nil).Times(1)
 	reconcile(5)

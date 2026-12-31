@@ -24,9 +24,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -223,8 +225,12 @@ func (r *backupPolicyAndScheduleBuilder) transformBackupPolicy() (*dpv1alpha1.Ba
 		}
 		return backupPolicy, r.Client.Create(r.Context, backupPolicy)
 	}
+	original := backupPolicy.DeepCopy()
 	if err := r.buildBackupPolicy(backupPolicy); err != nil {
 		return nil, err
+	}
+	if equality.Semantic.DeepEqual(original, backupPolicy) {
+		return backupPolicy, nil
 	}
 	return backupPolicy, r.Client.Update(r.Context, backupPolicy)
 }
@@ -255,8 +261,12 @@ func (r *backupPolicyAndScheduleBuilder) transformBackupSchedule(bp *dpv1alpha1.
 		r.mergeClusterBackup(bp, backupSchedule)
 		return r.Client.Create(r.Context, backupSchedule)
 	}
+	original := backupSchedule.DeepCopy()
 	r.syncBackupSchedule(backupSchedule)
 	r.mergeClusterBackup(bp, backupSchedule)
+	if equality.Semantic.DeepEqual(original, backupSchedule) {
+		return nil
+	}
 	return r.Client.Update(r.Context, backupSchedule)
 }
 
@@ -492,6 +502,11 @@ func (r *backupPolicyAndScheduleBuilder) buildBackupTargets(targets []dpv1alpha1
 	if len(shardComponents) == 0 {
 		return nil, fmt.Errorf("sharding components %s not found", r.componentName)
 	}
+	// The cache lists objects in random order. Keep the targets in a stable order, otherwise the spec
+	// changes on every reconcile and the resulting BackupPolicy event triggers the next one.
+	slices.SortFunc(shardComponents, func(a, b appsv1.Component) int {
+		return strings.Compare(a.Name, b.Name)
+	})
 
 	sourceTargetMap := map[string]*dpv1alpha1.BackupTarget{}
 	for i := range targets {

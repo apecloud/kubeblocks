@@ -592,11 +592,16 @@ func (r *backupPolicyAndScheduleBuilder) mergeClusterBackup(
 				Annotations: r.buildAnnotations(),
 			},
 			Spec: dpv1alpha1.BackupScheduleSpec{
-				BackupPolicyName:        backupPolicy.Name,
-				StartingDeadlineMinutes: backup.StartingDeadlineMinutes,
-				Schedules:               []dpv1alpha1.SchedulePolicy{},
+				BackupPolicyName: backupPolicy.Name,
+				Schedules:        []dpv1alpha1.SchedulePolicy{},
 			},
 		}
+	}
+
+	// the deadline applies to the whole backup schedule, also when the schedule
+	// comes from the backup policy template or already exists.
+	if backup.StartingDeadlineMinutes != nil {
+		backupSchedule.Spec.StartingDeadlineMinutes = backup.StartingDeadlineMinutes
 	}
 
 	// build backup schedule policy by cluster backup spec

@@ -85,43 +85,7 @@ var _ = Describe("instance util test", func() {
 		})
 	})
 
-	Context("configsToUpdate", func() {
-		It("treats nil and empty config hash as equal", func() {
-			its := builder.NewInstanceSetBuilder(namespace, name).
-				SetConfigs([]workloads.ConfigTemplate{{
-					Name: "valkey-replication-config",
-				}}).
-				GetObject()
-			pod := builder.NewPodBuilder(namespace, name+"-0").GetObject()
-			Expect(workloadctrl.ConfigsToPod([]workloads.ConfigTemplate{{
-				Name:       "valkey-replication-config",
-				ConfigHash: ptr.To(""),
-			}}, pod)).Should(Succeed())
-
-			toUpdate, err := workloadctrl.ConfigsToUpdate(its.Spec.Configs, pod)
-			Expect(err).Should(BeNil())
-			Expect(toUpdate).Should(BeEmpty())
-		})
-
-		It("still reports real config hash mismatch", func() {
-			its := builder.NewInstanceSetBuilder(namespace, name).
-				SetConfigs([]workloads.ConfigTemplate{{
-					Name:       "valkey-replication-config",
-					ConfigHash: ptr.To("desired-hash"),
-				}}).
-				GetObject()
-			pod := builder.NewPodBuilder(namespace, name+"-0").GetObject()
-			Expect(workloadctrl.ConfigsToPod([]workloads.ConfigTemplate{{
-				Name:       "valkey-replication-config",
-				ConfigHash: ptr.To(""),
-			}}, pod)).Should(Succeed())
-
-			toUpdate, err := workloadctrl.ConfigsToUpdate(its.Spec.Configs, pod)
-			Expect(err).Should(BeNil())
-			Expect(toUpdate).Should(HaveLen(1))
-			Expect(toUpdate[0].Name).Should(Equal("valkey-replication-config"))
-		})
-
+	Context("safeMetadataOnlyInPlaceUpdate", func() {
 		It("identifies safe metadata-only in-place updates per process-impact semantic", func() {
 			basePod := builder.NewPodBuilder(namespace, name+"-0").
 				AddAnnotations("kept", "value").

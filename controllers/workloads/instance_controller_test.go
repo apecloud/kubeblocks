@@ -581,31 +581,6 @@ var _ = Describe("Instance Controller", func() {
 			Expect(switchover).Should(BeTrue())
 		})
 
-		type reloadCall struct {
-			request kbagentproto.ActionRequest
-			started time.Time
-		}
-		mockReload := func(beforeRestart bool) <-chan reloadCall {
-			calls := make(chan reloadCall, 1)
-			testapps.MockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
-				recorder.Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req kbagentproto.ActionRequest) (kbagentproto.ActionResponse, error) {
-					if req.Action == "reconfigure" {
-						select {
-						case calls <- reloadCall{req, time.Now()}:
-						default:
-						}
-						if beforeRestart {
-							// Pod creation timestamps have second precision.
-							time.Sleep(1200 * time.Millisecond)
-						}
-					}
-					return kbagentproto.ActionResponse{}, nil
-				}).AnyTimes()
-			})
-			DeferCleanup(kbacli.UnsetMockClient)
-			return calls
-		}
-
 		It("reconfigure", func() {
 			calls := mockReload(false)
 

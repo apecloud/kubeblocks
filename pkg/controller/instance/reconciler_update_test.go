@@ -21,7 +21,6 @@ package instance
 
 import (
 	"context"
-
 	"reflect"
 	"testing"
 
@@ -176,8 +175,10 @@ func TestInstanceMixedConfigUpdateRouting(t *testing.T) {
 	for _, tc := range []struct {
 		name                            string
 		switchedRestart, mountedRestart bool
+		grpc                            bool
 		updatePolicy, upgradePolicy     workloads.PodUpdatePolicyType
 	}{
+		{name: "gRPC reload unchanged mount", grpc: true, updatePolicy: kbappsv1.PreferInPlacePodUpdatePolicyType, upgradePolicy: kbappsv1.PreferInPlacePodUpdatePolicyType},
 		{name: "reload unchanged mount", updatePolicy: kbappsv1.PreferInPlacePodUpdatePolicyType, upgradePolicy: kbappsv1.PreferInPlacePodUpdatePolicyType},
 		{name: "switched config cannot select strict restart policy", switchedRestart: true, updatePolicy: kbappsv1.StrictInPlacePodUpdatePolicyType, upgradePolicy: kbappsv1.PreferInPlacePodUpdatePolicyType},
 		{name: "mounted config restart precedes strict upgrade policy", mountedRestart: true, updatePolicy: kbappsv1.PreferInPlacePodUpdatePolicyType, upgradePolicy: kbappsv1.StrictInPlacePodUpdatePolicyType},
@@ -190,8 +191,12 @@ func TestInstanceMixedConfigUpdateRouting(t *testing.T) {
 			inst.Spec.Template.Spec.Containers[0].VolumeMounts = append(inst.Spec.Template.Spec.Containers[0].VolumeMounts, mount)
 			pod.Spec.Volumes = append(pod.Spec.Volumes, volume)
 			pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, mount)
+			action := inst.Spec.Configs[0].Reconfigure
+			if tc.grpc {
+				action = &kbappsv1.Action{GRPC: &kbappsv1.GRPCAction{Port: "50051", Service: "config", Method: "Reload"}}
+			}
 			inst.Spec.Configs = append(inst.Spec.Configs, workloads.ConfigTemplate{
-				Name: "aux", ConfigHash: ptr.To("old-aux"), Reconfigure: &kbappsv1.Action{}, Parameters: map[string]string{"id": "aux"},
+				Name: "aux", ConfigHash: ptr.To("old-aux"), Reconfigure: action, Parameters: map[string]string{"id": "aux"},
 				Volume: &workloads.ConfigVolumeBinding{VolumeName: "aux", ConfigMapName: "aux-config"},
 			})
 			if err := workloadctrl.ConfigsToPod(inst.Spec.Configs, pod); err != nil {
@@ -208,6 +213,19 @@ func TestInstanceMixedConfigUpdateRouting(t *testing.T) {
 			inst.Spec.PodUpgradePolicy = tc.upgradePolicy
 			if _, err := NewUpdateReconciler().Reconcile(tree); err != nil {
 				t.Fatal(err)
+			}
+			if !tc.grpc {
+				current, err := tree.Get(pod)
+				if err != nil || current == nil || len(spy.configs) != 0 || spy.switchoverCalls != 0 {
+					t.Fatalf("expected only hash invalidation before Exec: calls=%v, err=%v", spy.configs, err)
+				}
+				hashes, err := workloadctrl.ConfigsFromPod(current.(*corev1.Pod))
+				if err != nil || len(hashes) != 1 || hashes[0].Name != "main" || ptr.Deref(hashes[0].ConfigHash, "") != "old-hash" {
+					t.Fatalf("expected only the mounted aux hash to be withdrawn: %v, %v", hashes, err)
+				}
+				if _, err := NewUpdateReconciler().Reconcile(tree); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if !reflect.DeepEqual(spy.configs, []string{"aux"}) {
 				t.Fatalf("reloads = %v, want only unchanged mount aux", spy.configs)

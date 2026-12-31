@@ -20,10 +20,11 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package operations
 
 import (
+	"context"
 	"fmt"
-	"strings"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -59,40 +60,72 @@ func (b BackupOpsHandler) ActionStartedCondition(reqCtx intctrlutil.RequestCtx, 
 	return opsv1alpha1.NewBackupCondition(opsRes.OpsRequest), nil
 }
 
-// Action implements the backup action.
-// It will create a backup resource for cluster.
-func (b BackupOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
-	opsRequest := opsRes.OpsRequest
-	cluster := opsRes.Cluster
-
-	// create backup
-	if backup, err := buildBackup(reqCtx, cli, opsRequest, cluster); err != nil {
-		return err
-	} else {
-		return cli.Create(reqCtx.Ctx, backup)
+func backupName(ops *opsv1alpha1.OpsRequest) string {
+	if spec := ops.Spec.GetBackup(); spec != nil && spec.BackupName != "" {
+		return spec.BackupName
 	}
+	// The same request must use the same name even before the cache observes Create.
+	return fmt.Sprintf("backup-%s-%s-%s", ops.Namespace, ops.Spec.ClusterName, ops.Status.StartTimestamp.UTC().Format(backupTimeLayout))
 }
 
-// ReconcileAction implements the backup reconcile action.
-// It will check the backup status and update the OpsRequest status.
-// If the backup is completed, it will return OpsSuccess
-// If the backup is failed, it will return OpsFailed
-func (b BackupOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error) {
-	opsRequest := opsRes.OpsRequest
-	cluster := opsRes.Cluster
-
-	// get backup
+// Select by UID alone so a change to spec.backup.backupName is visible.
+func findOpsBackup(ctx context.Context, cli client.Reader, ops *opsv1alpha1.OpsRequest) (*dpv1alpha1.Backup, error) {
 	backups := &dpv1alpha1.BackupList{}
-	if err := cli.List(reqCtx.Ctx, backups, client.InNamespace(cluster.Namespace), client.MatchingLabels(getBackupLabels(cluster.Name, opsRequest.Name))); err != nil {
-		return opsv1alpha1.OpsFailedPhase, 0, err
+	if err := cli.List(ctx, backups, client.InNamespace(ops.Namespace), client.MatchingLabels{constant.OpsRequestUIDLabelKey: string(ops.UID)}); err != nil {
+		return nil, err
+	}
+	if len(backups.Items) == 0 {
+		return nil, nil
+	}
+	if len(backups.Items) > 1 {
+		return nil, intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "multiple backups found for OpsRequest %s", ops.Name)
+	}
+	backup := &backups.Items[0]
+	if name := backupName(ops); backup.Name != name {
+		return nil, intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "changing backup name from %q to %q is not supported", backup.Name, name)
+	}
+	return backup, nil
+}
+
+func (b BackupOpsHandler) Action(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) error {
+	ops := opsRes.OpsRequest
+	if existing, err := findOpsBackup(reqCtx.Ctx, cli, ops); err != nil || existing != nil {
+		return err
+	}
+	backup, err := buildBackup(reqCtx, cli, ops, opsRes.Cluster)
+	if err != nil {
+		return err
+	}
+	createErr := cli.Create(reqCtx.Ctx, backup)
+	if createErr != nil && !apierrors.IsAlreadyExists(createErr) {
+		return createErr
 	}
 
-	if len(backups.Items) == 0 {
+	// Before entering Running, let the cache observe the new object. It may
+	// still contain a deleted Backup with the same name.
+	existing := &dpv1alpha1.Backup{}
+	err = cli.Get(reqCtx.Ctx, client.ObjectKeyFromObject(backup), existing)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if apierrors.IsNotFound(err) || (createErr == nil && existing.UID != backup.UID) {
+		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeNeedWaiting, "waiting for backup %s to appear", backup.Name)
+	}
+	if existing.Labels[constant.OpsRequestUIDLabelKey] != string(ops.UID) {
+		return intctrlutil.NewErrorf(intctrlutil.ErrorTypeFatal, "backup %q already exists and does not belong to this OpsRequest", backup.Name)
+	}
+	return nil
+}
+
+func (b BackupOpsHandler) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes *OpsResource) (opsv1alpha1.OpsPhase, time.Duration, error) {
+	backup, err := findOpsBackup(reqCtx.Ctx, cli, opsRes.OpsRequest)
+	if err != nil {
+		return opsv1alpha1.OpsRunningPhase, 0, err
+	}
+	if backup == nil {
 		return opsv1alpha1.OpsFailedPhase, 0, fmt.Errorf("backup not found")
 	}
-	// check backup status
-	phase := backups.Items[0].Status.Phase
-	switch phase {
+	switch backup.Status.Phase {
 	case dpv1alpha1.BackupPhaseCompleted:
 		return opsv1alpha1.OpsSucceedPhase, 0, nil
 	case dpv1alpha1.BackupPhaseFailed:
@@ -107,18 +140,12 @@ func (b BackupOpsHandler) SaveLastConfiguration(reqCtx intctrlutil.RequestCtx, c
 }
 
 func buildBackup(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRequest *opsv1alpha1.OpsRequest, cluster *appsv1.Cluster) (*dpv1alpha1.Backup, error) {
-	var err error
-
-	backupSpec := opsRequest.Spec.GetBackup()
-	if backupSpec == nil {
-		backupSpec = &opsv1alpha1.Backup{}
+	var backupSpec opsv1alpha1.Backup
+	if spec := opsRequest.Spec.GetBackup(); spec != nil {
+		backupSpec = *spec
 	}
 
-	if len(backupSpec.BackupName) == 0 {
-		backupSpec.BackupName = strings.Join([]string{"backup", cluster.Namespace, cluster.Name, time.Now().Format(backupTimeLayout)}, "-")
-	}
-
-	backupSpec.BackupPolicyName, err = getDefaultBackupPolicy(reqCtx, cli, cluster, backupSpec.BackupPolicyName)
+	policyName, err := getDefaultBackupPolicy(reqCtx, cli, cluster, backupSpec.BackupPolicyName)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +157,7 @@ func buildBackup(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRequest *o
 		})); err != nil {
 		return nil, err
 	}
-	defaultBackupMethod, backupMethodMap := utils.GetBackupMethodsFromBackupPolicy(backupPolicyList, backupSpec.BackupPolicyName)
+	defaultBackupMethod, backupMethodMap := utils.GetBackupMethodsFromBackupPolicy(backupPolicyList, policyName)
 	if backupSpec.BackupMethod == "" {
 		if defaultBackupMethod == "" {
 			return nil, fmt.Errorf("failed to find default backup method, please check cluster's backup policy")
@@ -143,12 +170,17 @@ func buildBackup(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRequest *o
 
 	backup := &dpv1alpha1.Backup{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      backupSpec.BackupName,
+			Name:      backupName(opsRequest),
 			Namespace: cluster.Namespace,
-			Labels:    getBackupLabels(cluster.Name, opsRequest.Name),
+			Labels: map[string]string{
+				constant.AppInstanceLabelKey:    cluster.Name,
+				constant.OpsRequestNameLabelKey: opsRequest.Name,
+				constant.OpsRequestTypeLabelKey: string(opsv1alpha1.BackupType),
+				constant.OpsRequestUIDLabelKey:  string(opsRequest.UID),
+			},
 		},
 		Spec: dpv1alpha1.BackupSpec{
-			BackupPolicyName: backupSpec.BackupPolicyName,
+			BackupPolicyName: policyName,
 			BackupMethod:     backupSpec.BackupMethod,
 			Parameters:       backupSpec.Parameters,
 		},
@@ -211,12 +243,4 @@ func getDefaultBackupPolicy(reqCtx intctrlutil.RequestCtx, cli client.Client, cl
 	}
 
 	return defaultBackupPolices.Items[0].GetName(), nil
-}
-
-func getBackupLabels(cluster, request string) map[string]string {
-	return map[string]string{
-		constant.AppInstanceLabelKey:    cluster,
-		constant.OpsRequestNameLabelKey: request,
-		constant.OpsRequestTypeLabelKey: string(opsv1alpha1.BackupType),
-	}
 }

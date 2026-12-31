@@ -24,11 +24,12 @@ const (
 	OpsRequestTypeLabelKey      = "operations.kubeblocks.io/ops-type"
 	OpsRequestNameLabelKey      = "operations.kubeblocks.io/ops-name"
 	OpsRequestNamespaceLabelKey = "operations.kubeblocks.io/ops-namespace"
-	OpsRequestUIDAnnotationKey  = "operations.kubeblocks.io/ops-uid"
+	OpsRequestUIDLabelKey       = "operations.kubeblocks.io/ops-uid"
 )
 
 // annotations
 const (
+	OpsRequestUIDAnnotationKey         = "operations.kubeblocks.io/ops-uid"
 	QueueEndTimeAnnotationKey          = "operations.kubeblocks.io/queue-end-time"
 	DisableHAAnnotationKey             = "operations.kubeblocks.io/disable-ha"
 	RelatedOpsAnnotationKey            = "operations.kubeblocks.io/related-ops"

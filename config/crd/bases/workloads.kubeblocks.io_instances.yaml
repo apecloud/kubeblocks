@@ -12107,22 +12107,20 @@ spec:
                   type: object
                 type: array
               configs:
-                description: Represents the config status observed from the running
-                  pod of this instance.
+                description: Configs represents the configuration status of this instance.
                 items:
                   properties:
                     configHash:
                       description: |-
-                        ConfigHash identifies the applied configuration. It is omitted while the applied
-                        configuration cannot be confirmed.
+                        ConfigHash identifies the configuration observed as applied to the instance.
+                        It is omitted when the applied configuration cannot be confirmed.
                       type: string
                     name:
                       description: The name of the config.
                       type: string
                     reconfigure:
                       description: |-
-                        Reconfigure reports a failure or an unknown outcome of the synchronous reconfigure action
-                        for the current target. It is cleared when the action succeeds or the target changes.
+                        Reconfigure reports a failure or an unknown outcome of a reconfigure action.
                         Its absence alone does not indicate that the configuration has been applied.
                       properties:
                         configHash:

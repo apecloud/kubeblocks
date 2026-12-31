@@ -28,9 +28,86 @@ import (
 
 	kbappsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	workloadsv1 "github.com/apecloud/kubeblocks/apis/workloads/v1"
+	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 )
+
+func TestConfigsFromPod(t *testing.T) {
+	pod := &corev1.Pod{}
+	if got, err := ConfigsFromPod(pod); err != nil || got != nil {
+		t.Fatalf("empty ConfigsFromPod() = %#v, %v; want nil, nil", got, err)
+	}
+
+	if err := ConfigsToPod([]workloadsv1.ConfigTemplate{
+		{Name: "z-config", ConfigHash: ptr.To("z")},
+		{Name: "a-config", ConfigHash: ptr.To("a")},
+	}, pod); err != nil {
+		t.Fatalf("ConfigsToPod() error = %v", err)
+	}
+	got, err := ConfigsFromPod(pod)
+	if err != nil {
+		t.Fatalf("ConfigsFromPod() error = %v", err)
+	}
+	want := []workloadsv1.InstanceConfigStatus{
+		{Name: "a-config", ConfigHash: ptr.To("a")},
+		{Name: "z-config", ConfigHash: ptr.To("z")},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ConfigsFromPod() = %#v, want %#v", got, want)
+	}
+
+	pod.Annotations[constant.CMInsConfigurationHashLabelKey] = "not-json"
+	if _, err := ConfigsFromPod(pod); err == nil {
+		t.Fatal("expected invalid config hash annotation error")
+	}
+}
+
+func TestConfigsRequireRestart(t *testing.T) {
+	desired := []workloadsv1.ConfigTemplate{
+		{Name: "restart-conf", ConfigHash: ptr.To("new"), Restart: ptr.To(true)},
+		{Name: "reload-conf", ConfigHash: ptr.To("new"), Restart: ptr.To(false)},
+	}
+	pod := &corev1.Pod{}
+	if err := ConfigsToPod([]workloadsv1.ConfigTemplate{
+		{Name: "restart-conf", ConfigHash: ptr.To("old")},
+		{Name: "reload-conf", ConfigHash: ptr.To("old")},
+	}, pod); err != nil {
+		t.Fatalf("ConfigsToPod() error = %v", err)
+	}
+
+	needRestart, names, err := ConfigsRequireRestart(desired, pod)
+	if err != nil {
+		t.Fatalf("ConfigsRequireRestart() error = %v", err)
+	}
+	if !needRestart || !reflect.DeepEqual(names, []string{"restart-conf"}) {
+		t.Fatalf("ConfigsRequireRestart() = %v, %v; want true, [restart-conf]", needRestart, names)
+	}
+
+	pod.Annotations[constant.CMInsConfigurationHashLabelKey] = "not-json"
+	if _, _, err := ConfigsRequireRestart(desired, pod); err == nil {
+		t.Fatal("expected invalid config annotation error")
+	}
+}
+
+func TestConfigsToUpdate(t *testing.T) {
+	pod := &corev1.Pod{}
+	if err := ConfigsToPod([]workloadsv1.ConfigTemplate{
+		{Name: "empty", ConfigHash: ptr.To("")},
+		{Name: "changed", ConfigHash: ptr.To("")},
+	}, pod); err != nil {
+		t.Fatal(err)
+	}
+	desired := []workloadsv1.ConfigTemplate{
+		{Name: "empty"},
+		{Name: "changed", ConfigHash: ptr.To("new")},
+		{Name: "missing"},
+	}
+	got, err := ConfigsToUpdate(desired, pod)
+	if err != nil || !reflect.DeepEqual(got, desired[1:]) {
+		t.Fatalf("expected only changed and missing configurations, got %#v, %v", got, err)
+	}
+}
 
 func TestReconfigureOptions(t *testing.T) {
 	args := [][]string{{"maxmemory", "1gb"}, {"timeout", "30"}}

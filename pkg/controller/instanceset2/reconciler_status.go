@@ -444,10 +444,6 @@ func setInstanceStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet
 			instanceSpecRevision := getInstanceRevision(inst)
 			available := its.Spec.MinReadySeconds == 0 ||
 				(inst.Spec.MinReadySeconds >= its.Spec.MinReadySeconds && intctrlutil.IsInstanceAvailable(inst))
-			var configs []workloads.ConfigTemplate
-			if desired := desiredInstances[inst.Name]; desired != nil {
-				configs = desired.Spec.Configs
-			}
 			observation := instancestatus.Observation{
 				InstanceName:    inst.Name,
 				State:           inst.Status.CurrentState,
@@ -456,8 +452,14 @@ func setInstanceStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet
 				Ready:           intctrlutil.IsInstanceReady(inst),
 				Available:       available,
 				Failed:          meta.IsStatusConditionTrue(inst.Status.Conditions, string(workloads.InstanceFailure)),
-				Configs:         currentConfigs(configs, inst),
 				VolumeExpansion: inst.Status.VolumeExpansion,
+			}
+			if !intctrlutil.IsInstanceTerminating(inst) {
+				var configs []workloads.ConfigTemplate
+				if desired := desiredInstances[inst.Name]; desired != nil {
+					configs = desired.Spec.Configs
+				}
+				observation.Configs = workloadctrl.ConfigStatusForTarget(configs, inst.Status.Configs)
 			}
 			if inst.Status.Ready {
 				if role, ok := roleMap[getInstanceRoleName(inst)]; ok {
@@ -507,12 +509,4 @@ func observationNames(observations []instancestatus.Observation) []string {
 		names = append(names, observation.InstanceName)
 	}
 	return names
-}
-
-func currentConfigs(configs []workloads.ConfigTemplate, inst *workloads.Instance) []workloads.InstanceConfigStatus {
-	if intctrlutil.IsInstanceTerminating(inst) ||
-		inst.Status.CurrentState != workloads.InstanceCurrentStatePresent || inst.Status.ObservedGeneration != inst.Generation {
-		return nil
-	}
-	return workloadctrl.ConfigStatusForTarget(configs, inst.Status.Configs)
 }

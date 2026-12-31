@@ -784,14 +784,13 @@ type InstanceConfigStatus struct {
 	// +kubebuilder:validation:Required
 	Name string `json:"name"`
 
-	// ConfigHash identifies the applied configuration. It is omitted while the applied
-	// configuration cannot be confirmed.
+	// ConfigHash identifies the configuration observed as applied to the instance.
+	// It is omitted when the applied configuration cannot be confirmed.
 	//
 	// +optional
 	ConfigHash *string `json:"configHash,omitempty"`
 
-	// Reconfigure reports a failure or an unknown outcome of the synchronous reconfigure action
-	// for the current target. It is cleared when the action succeeds or the target changes.
+	// Reconfigure reports a failure or an unknown outcome of a reconfigure action.
 	// Its absence alone does not indicate that the configuration has been applied.
 	//
 	// +optional

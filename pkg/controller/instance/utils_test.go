@@ -227,29 +227,6 @@ func TestUpdateReconcilerPatchesKBManagedToolsImagesOnAdmittedPod(t *testing.T) 
 	}
 }
 
-func TestConfigsToUpdateTreatsNilAndEmptyConfigHashAsEqual(t *testing.T) {
-	inst := builder.NewInstanceBuilder("default", "valkey-0").
-		SetConfigs([]workloads.ConfigTemplate{{
-			Name: "valkey-replication-config",
-		}}).
-		GetObject()
-	pod := builder.NewPodBuilder("default", "valkey-0").GetObject()
-	if err := workloadctrl.ConfigsToPod([]workloads.ConfigTemplate{{
-		Name:       "valkey-replication-config",
-		ConfigHash: ptr.To(""),
-	}}, pod); err != nil {
-		t.Fatalf("workloadctrl.ConfigsToPod() error = %v", err)
-	}
-
-	toUpdate, err := workloadctrl.ConfigsToUpdate(inst.Spec.Configs, pod)
-	if err != nil {
-		t.Fatalf("workloadctrl.ConfigsToUpdate() error = %v", err)
-	}
-	if len(toUpdate) != 0 {
-		t.Fatalf("expected no config drift, got %#v", toUpdate)
-	}
-}
-
 func TestSafeMetadataOnlyInPlaceUpdate(t *testing.T) {
 	basePod := builder.NewPodBuilder("default", "valkey-0").
 		AddAnnotations("kept", "value").
@@ -357,33 +334,6 @@ func TestSafeMetadataOnlyInPlaceUpdate(t *testing.T) {
 				t.Fatalf("expected %s not to be a safe metadata-only update", tc.name)
 			}
 		})
-	}
-}
-
-func TestConfigsToUpdateStillReportsRealConfigHashMismatch(t *testing.T) {
-	inst := builder.NewInstanceBuilder("default", "valkey-0").
-		SetConfigs([]workloads.ConfigTemplate{{
-			Name:       "valkey-replication-config",
-			ConfigHash: ptr.To("desired-hash"),
-		}}).
-		GetObject()
-	pod := builder.NewPodBuilder("default", "valkey-0").GetObject()
-	if err := workloadctrl.ConfigsToPod([]workloads.ConfigTemplate{{
-		Name:       "valkey-replication-config",
-		ConfigHash: ptr.To(""),
-	}}, pod); err != nil {
-		t.Fatalf("workloadctrl.ConfigsToPod() error = %v", err)
-	}
-
-	toUpdate, err := workloadctrl.ConfigsToUpdate(inst.Spec.Configs, pod)
-	if err != nil {
-		t.Fatalf("workloadctrl.ConfigsToUpdate() error = %v", err)
-	}
-	if len(toUpdate) != 1 {
-		t.Fatalf("expected one config drift item, got %#v", toUpdate)
-	}
-	if toUpdate[0].Name != "valkey-replication-config" {
-		t.Fatalf("unexpected config name %q", toUpdate[0].Name)
 	}
 }
 
@@ -603,65 +553,6 @@ func TestBuildInstancePodAndPVCs(t *testing.T) {
 	}
 	if len(pvc.OwnerReferences) != 1 || pvc.OwnerReferences[0].Name != "mysql-0" {
 		t.Fatalf("unexpected pvc owner references: %#v", pvc.OwnerReferences)
-	}
-}
-
-func TestConfigsFromPod(t *testing.T) {
-	pod := builder.NewPodBuilder("default", "mysql-0").GetObject()
-	if got, err := workloadctrl.ConfigsFromPod(pod); err != nil || got != nil {
-		t.Fatalf("empty workloadctrl.ConfigsFromPod() = %#v, %v; want nil, nil", got, err)
-	}
-
-	if err := workloadctrl.ConfigsToPod([]workloads.ConfigTemplate{
-		{Name: "z-config", ConfigHash: ptr.To("z")},
-		{Name: "a-config", ConfigHash: ptr.To("a")},
-	}, pod); err != nil {
-		t.Fatalf("workloadctrl.ConfigsToPod() error = %v", err)
-	}
-	got, err := workloadctrl.ConfigsFromPod(pod)
-	if err != nil {
-		t.Fatalf("workloadctrl.ConfigsFromPod() error = %v", err)
-	}
-	want := []workloads.InstanceConfigStatus{
-		{Name: "a-config", ConfigHash: ptr.To("a")},
-		{Name: "z-config", ConfigHash: ptr.To("z")},
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("workloadctrl.ConfigsFromPod() = %#v, want %#v", got, want)
-	}
-
-	pod.Annotations[constant.CMInsConfigurationHashLabelKey] = "not-json"
-	if _, err := workloadctrl.ConfigsFromPod(pod); err == nil {
-		t.Fatal("expected invalid config hash annotation error")
-	}
-}
-
-func TestHasConfigRestart(t *testing.T) {
-	inst := builder.NewInstanceBuilder("default", "mysql-0").
-		SetConfigs([]workloads.ConfigTemplate{
-			{Name: "restart-conf", ConfigHash: ptr.To("new"), Restart: ptr.To(true)},
-			{Name: "reload-conf", ConfigHash: ptr.To("new"), Restart: ptr.To(false)},
-		}).
-		GetObject()
-	pod := builder.NewPodBuilder("default", "mysql-0").GetObject()
-	if err := workloadctrl.ConfigsToPod([]workloads.ConfigTemplate{
-		{Name: "restart-conf", ConfigHash: ptr.To("old")},
-		{Name: "reload-conf", ConfigHash: ptr.To("old")},
-	}, pod); err != nil {
-		t.Fatalf("workloadctrl.ConfigsToPod() error = %v", err)
-	}
-
-	needRestart, names, err := workloadctrl.ConfigsRequireRestart(inst.Spec.Configs, pod)
-	if err != nil {
-		t.Fatalf("workloadctrl.ConfigsRequireRestart() error = %v", err)
-	}
-	if !needRestart || !reflect.DeepEqual(names, []string{"restart-conf"}) {
-		t.Fatalf("workloadctrl.ConfigsRequireRestart() = %v, %v; want true, [restart-conf]", needRestart, names)
-	}
-
-	pod.Annotations[constant.CMInsConfigurationHashLabelKey] = "not-json"
-	if _, _, err := workloadctrl.ConfigsRequireRestart(inst.Spec.Configs, pod); err == nil {
-		t.Fatal("expected invalid config annotation error")
 	}
 }
 

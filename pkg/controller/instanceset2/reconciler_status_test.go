@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
+	kbappsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	instctrl "github.com/apecloud/kubeblocks/pkg/controller/instance"
@@ -1200,6 +1201,34 @@ func setInstanceStatusForTest(tree *kubebuilderx.ObjectTree, its *workloads.Inst
 		return err
 	}
 	return setInstanceStatus(tree, its, instances, assignments, templateNames)
+}
+
+func TestConfigObservationDuringInstanceHandoff(t *testing.T) {
+	its, tree, instances := newITS2InstanceStatusFixture(t, []workloads.ConfigTemplate{
+		{Name: "main", ConfigHash: ptr.To("A"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reload"}}}},
+		{Name: "other", ConfigHash: ptr.To("unchanged")},
+	})
+	inst := instances["demo-0"]
+	inst.Status.UpToDate = false
+	inst.Status.Configs[0] = workloads.InstanceConfigStatus{
+		Name: "main", Reconfigure: &workloads.ReconfigureStatus{ConfigHash: "A", Result: workloads.ReconfigureFailed},
+	}
+	// The parent handed off B, but the child still reports its observation of A.
+	its.Generation++
+	its.Spec.Configs[0].ConfigHash = ptr.To("B")
+	if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
+		t.Fatal(err)
+	}
+	inst.Generation++
+	inst.Spec.Configs[0].ConfigHash = ptr.To("B")
+	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
+		t.Fatal(err)
+	}
+	assertITS2UpToDate(t, its, inst.Name, false)
+	got := its.FindInstanceStatus(inst.Name).Configs
+	if len(got) != 1 || got[0].Name != "other" || ptr.Deref(got[0].ConfigHash, "") != "unchanged" {
+		t.Fatalf("expected the unaffected hash without the obsolete error, got %+v", got)
+	}
 }
 
 func TestConfigObservationWaitsForPresent(t *testing.T) {

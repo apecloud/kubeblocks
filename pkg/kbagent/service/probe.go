@@ -40,7 +40,8 @@ import (
 )
 
 const (
-	defaultProbePeriodSeconds = 60
+	defaultProbePeriodSeconds  = 60
+	failureReportPeriodSeconds = 15
 )
 
 var (
@@ -216,7 +217,7 @@ func (r *probeRunner) report(probe *proto.Probe, output []byte, err error, force
 		succeed && !thresholdPoint && !reflect.DeepEqual(output, r.latestOutput):
 		latestEvent = r.buildEvent(probe.Instance, probe.Action, 0, output, "")
 	}
-	if r.fail(probe) {
+	if r.fail(probe) && r.shouldReportFailure(probe) {
 		latestEvent = r.buildEvent(probe.Instance, probe.Action, -1, r.latestOutput, err.Error())
 	}
 
@@ -250,6 +251,12 @@ func (r *probeRunner) fail(probe *proto.Probe) bool {
 		return r.failedCount >= int64(failureThreshold)
 	}
 	return false
+}
+
+// shouldReportFailure limits the reports of a continuously failing probe to one per failureReportPeriodSeconds.
+func (r *probeRunner) shouldReportFailure(probe *proto.Probe) bool {
+	interval := max(int64(failureReportPeriodSeconds/max(probe.PeriodSeconds, 1)), 1)
+	return (r.failedCount-int64(max(probe.FailureThreshold, 1)))%interval == 0
 }
 
 func (r *probeRunner) launchFileChangeWatchLoop(ctx context.Context, probe *proto.Probe) <-chan struct{} {

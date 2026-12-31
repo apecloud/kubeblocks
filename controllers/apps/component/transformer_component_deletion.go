@@ -111,9 +111,8 @@ func (t *componentDeletionTransformer) deleteCompResources(transCtx *componentTr
 		for _, workload := range workloads {
 			graphCli.Delete(dag, workload)
 		}
-		// wait for the workloads to be deleted to trigger the next reconcile
-		transCtx.Logger.Info(fmt.Sprintf("wait for the workloads to be deleted: %v", workloads))
-		return graph.ErrPrematureStop
+		// don't rely on the deletion event only, it is not delivered if the workload is not owned by the component
+		return intctrlutil.NewRequeueError(time.Second*1, "waiting for the workloads to be deleted")
 	}
 
 	// secondly, delete the other sub-resources owned by the component

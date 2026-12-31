@@ -3187,45 +3187,48 @@ func TestOpsRequestRunningDeletionStillWaitsForCompletion(t *testing.T) {
 	}
 }
 
+func newReconfigureParameter(name string, generation int64) *parametersv1alpha1.ComponentParameter {
+	return &parametersv1alpha1.ComponentParameter{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo-" + name, Namespace: "default", Generation: generation},
+		Spec:       parametersv1alpha1.ComponentParameterSpec{ClusterName: "demo", ComponentName: name},
+		Status:     parametersv1alpha1.ComponentParameterStatus{Phase: parametersv1alpha1.CFinishedPhase, ObservedGeneration: 1},
+	}
+}
+
+func pendingReconfigure(t *testing.T, first opsv1alpha1.ParameterPair, timeout *int32, parameters ...*parametersv1alpha1.ComponentParameter) (*OpsRequestReconciler, *appsv1.Cluster, *opsv1alpha1.OpsRequest) {
+	t.Helper()
+	g := NewWithT(t)
+	cluster, ops := ownerTestObjects()
+	ops.Name = "reconfigure-demo"
+	ops.Spec.Type = opsv1alpha1.ReconfiguringType
+	ops.Labels[constant.OpsRequestTypeLabelKey] = string(ops.Spec.Type)
+	ops.Spec.TimeoutSeconds = timeout
+	ops.Status.Phase = opsv1alpha1.OpsPendingPhase
+	cluster.Spec.ComponentSpecs = nil
+	r := ownerTestReconciler(t)
+	g.Expect(parametersv1alpha1.AddToScheme(r.Scheme)).To(Succeed())
+	builder := fake.NewClientBuilder().WithScheme(r.Scheme).WithStatusSubresource(cluster, ops, &parametersv1alpha1.ComponentParameter{})
+	for i, cp := range parameters {
+		builder.WithObjects(cp)
+		name := cp.Spec.ComponentName
+		cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: name, ComponentDef: "database", Replicas: 1})
+		pair := first
+		if i > 0 {
+			pair = opsv1alpha1.ParameterPair{Key: "general_log", Value: ptr.To("1")}
+		}
+		ops.Spec.Reconfigures = append(ops.Spec.Reconfigures, opsv1alpha1.Reconfigure{
+			ComponentOps: opsv1alpha1.ComponentOps{ComponentName: name},
+			Parameters:   []opsv1alpha1.ParameterPair{pair},
+		})
+	}
+	r.Client = builder.WithObjects(cluster, ops).Build()
+	return r, cluster, ops
+}
+
 func TestReconfigureSubmission(t *testing.T) {
-	parameter := func(name string, generation int64) *parametersv1alpha1.ComponentParameter {
-		return &parametersv1alpha1.ComponentParameter{
-			ObjectMeta: metav1.ObjectMeta{Name: "demo-" + name, Namespace: "default", Generation: generation},
-			Spec:       parametersv1alpha1.ComponentParameterSpec{ClusterName: "demo", ComponentName: name},
-			Status:     parametersv1alpha1.ComponentParameterStatus{Phase: parametersv1alpha1.CFinishedPhase, ObservedGeneration: 1},
-		}
-	}
-	pendingWithPair := func(t *testing.T, first opsv1alpha1.ParameterPair, parameters ...*parametersv1alpha1.ComponentParameter) (*OpsRequestReconciler, *appsv1.Cluster, *opsv1alpha1.OpsRequest) {
-		t.Helper()
-		g := NewWithT(t)
-		cluster, ops := ownerTestObjects()
-		ops.Name = "reconfigure-demo"
-		ops.Spec.Type = opsv1alpha1.ReconfiguringType
-		ops.Labels[constant.OpsRequestTypeLabelKey] = string(ops.Spec.Type)
-		ops.Status.Phase = opsv1alpha1.OpsPendingPhase
-		cluster.Spec.ComponentSpecs = nil
-		r := ownerTestReconciler(t)
-		g.Expect(parametersv1alpha1.AddToScheme(r.Scheme)).To(Succeed())
-		builder := fake.NewClientBuilder().WithScheme(r.Scheme).WithStatusSubresource(cluster, ops, &parametersv1alpha1.ComponentParameter{})
-		for i, cp := range parameters {
-			builder.WithObjects(cp)
-			name := cp.Spec.ComponentName
-			cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: name, ComponentDef: "database", Replicas: 1})
-			pair := first
-			if i > 0 {
-				pair = opsv1alpha1.ParameterPair{Key: "general_log", Value: ptr.To("1")}
-			}
-			ops.Spec.Reconfigures = append(ops.Spec.Reconfigures, opsv1alpha1.Reconfigure{
-				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: name},
-				Parameters:   []opsv1alpha1.ParameterPair{pair},
-			})
-		}
-		r.Client = builder.WithObjects(cluster, ops).Build()
-		return r, cluster, ops
-	}
 	pending := func(t *testing.T, parameters ...*parametersv1alpha1.ComponentParameter) (*OpsRequestReconciler, *appsv1.Cluster, *opsv1alpha1.OpsRequest) {
 		t.Helper()
-		return pendingWithPair(t, opsv1alpha1.ParameterPair{Key: "max_connections", Value: ptr.To("0")}, parameters...)
+		return pendingReconfigure(t, opsv1alpha1.ParameterPair{Key: "max_connections", Value: ptr.To("0")}, nil, parameters...)
 	}
 	start := func(t *testing.T, parameters ...*parametersv1alpha1.ComponentParameter) (*OpsRequestReconciler, *appsv1.Cluster, *opsv1alpha1.OpsRequest) {
 		t.Helper()
@@ -3257,7 +3260,7 @@ func TestReconfigureSubmission(t *testing.T) {
 	t.Run("a stale Creating request cannot submit a rejected change after an unrelated repair", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		db := parameter("db", 1)
+		db := newReconfigureParameter("db", 1)
 		db.Spec.Desired = &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{"bad_key": ptr.To("1")}}
 		db.Status.Phase = parametersv1alpha1.CMergeFailedPhase
 		db.Status.Message = "unknown parameter bad_key"
@@ -3293,8 +3296,8 @@ func TestReconfigureSubmission(t *testing.T) {
 	t.Run("a stale Running event cannot replace a persisted Failed result after repair", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		db := parameter("db", 1)
-		r, cluster, ops := pendingWithPair(t, opsv1alpha1.ParameterPair{Key: "general_log", Value: ptr.To("1")}, db)
+		db := newReconfigureParameter("db", 1)
+		r, cluster, ops := pendingReconfigure(t, opsv1alpha1.ParameterPair{Key: "general_log", Value: ptr.To("1")}, nil, db)
 		base := r.Client.(client.WithWatch)
 		key := client.ObjectKeyFromObject(ops)
 		dbKey := client.ObjectKeyFromObject(db)
@@ -3333,7 +3336,7 @@ func TestReconfigureSubmission(t *testing.T) {
 	t.Run("publishes both submissions when entering Running", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		db, peer := parameter("db", 1), parameter("peer", 2)
+		db, peer := newReconfigureParameter("db", 1), newReconfigureParameter("peer", 2)
 		r, _, ops := start(t, db, peer)
 		base := r.Client.(client.WithWatch)
 		var patches []opsv1alpha1.OpsPhase
@@ -3369,8 +3372,8 @@ func TestReconfigureSubmission(t *testing.T) {
 	t.Run("only submitted changes can succeed after a configuration repair", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		db, peer := parameter("db", 1), parameter("peer", 1)
-		blocked := parameter("blocked", 1)
+		db, peer := newReconfigureParameter("db", 1), newReconfigureParameter("peer", 1)
+		blocked := newReconfigureParameter("blocked", 1)
 		blocked.Spec.Desired = &parametersv1alpha1.ParameterInputs{Assignments: map[string]*string{"max_connections": ptr.To("0")}}
 		blocked.Status.Phase = parametersv1alpha1.CMergeFailedPhase
 		blocked.Status.Message = "invalid max_connections"
@@ -3418,7 +3421,7 @@ func TestReconfigureSubmission(t *testing.T) {
 	t.Run("an apply failure leaves the submitted value intact", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		db := parameter("db", 1)
+		db := newReconfigureParameter("db", 1)
 		r, _, ops := pending(t, db)
 		ops.Spec.Reconfigures[0].Parameters[0].Value = ptr.To("500")
 		g.Expect(r.Update(ctx, ops)).To(Succeed())
@@ -3455,7 +3458,7 @@ func TestReconfigureSubmission(t *testing.T) {
 	t.Run("rollback waits for the rejection to be saved", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		db := parameter("db", 1)
+		db := newReconfigureParameter("db", 1)
 		r, _, ops := start(t, db)
 		base := r.Client.(client.WithWatch)
 		key := client.ObjectKeyFromObject(ops)
@@ -3506,7 +3509,7 @@ func TestReconfigureSubmission(t *testing.T) {
 	t.Run("a stale Running event cannot replace a recorded rejection after rollback", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		db, peer := parameter("db", 1), parameter("peer", 1)
+		db, peer := newReconfigureParameter("db", 1), newReconfigureParameter("peer", 1)
 		r, _, ops := start(t, db, peer)
 		base := r.Client.(client.WithWatch)
 		key := client.ObjectKeyFromObject(ops)
@@ -3553,7 +3556,7 @@ func TestReconfigureSubmission(t *testing.T) {
 	t.Run("a later edit is preserved after rollback while another target is pending", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		db, peer := parameter("db", 1), parameter("peer", 1)
+		db, peer := newReconfigureParameter("db", 1), newReconfigureParameter("peer", 1)
 		r, _, ops := start(t, db, peer)
 		reconcileOwnerTest(t, r, ops)
 		for _, cp := range []*parametersv1alpha1.ComponentParameter{db, peer} {
@@ -3589,7 +3592,7 @@ func TestReconfigureSubmission(t *testing.T) {
 	t.Run("a missing ComponentParameter fails preparation without saving partial values", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		db, peer := parameter("db", 1), parameter("peer", 1)
+		db, peer := newReconfigureParameter("db", 1), newReconfigureParameter("peer", 1)
 		r, cluster, ops := pending(t, db, peer)
 		g.Expect(r.Delete(ctx, peer)).To(Succeed())
 		reconcileOwnerTest(t, r, ops)
@@ -3608,7 +3611,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
 		// A pending validation on the first target must not hide the loss of the second.
-		db, peer := parameter("db", 2), parameter("peer", 1)
+		db, peer := newReconfigureParameter("db", 2), newReconfigureParameter("peer", 1)
 		r, _, ops := start(t, db, peer)
 		g.Expect(r.Delete(ctx, peer)).To(Succeed())
 		reconcileOwnerTest(t, r, ops)
@@ -3622,7 +3625,7 @@ func TestReconfigureSubmission(t *testing.T) {
 	t.Run("losing a target after a partial submission still restores the rejected change", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		db, peer, rest := parameter("db", 1), parameter("peer", 1), parameter("rest", 1)
+		db, peer, rest := newReconfigureParameter("db", 1), newReconfigureParameter("peer", 1), newReconfigureParameter("rest", 1)
 		previous := &parametersv1alpha1.ParameterInputs{
 			Assignments: map[string]*string{"max_connections": ptr.To("500"), "other": ptr.To("unchanged")},
 			Updates: []parametersv1alpha1.ParameterUpdate{
@@ -3675,7 +3678,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		t.Run(fmt.Sprintf("stop survives a lost status response, scale-in=%t", shrink), func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
-			db, peer, rest := parameter("db", 1), parameter("peer", 1), parameter("rest", 1)
+			db, peer, rest := newReconfigureParameter("db", 1), newReconfigureParameter("peer", 1), newReconfigureParameter("rest", 1)
 			r, cluster, ops := pending(t, db, peer, rest)
 			base := r.Client.(client.WithWatch)
 			removed := "rest"
@@ -3696,7 +3699,7 @@ func TestReconfigureSubmission(t *testing.T) {
 						Finalizers: []string{constant.DBComponentFinalizerName},
 					}}
 					g.Expect(r.Create(ctx, shard)).To(Succeed())
-					cp := parameter(name, 1)
+					cp := newReconfigureParameter(name, 1)
 					g.Expect(r.Create(ctx, cp)).To(Succeed())
 					cp.Status = db.Status
 					g.Expect(r.Status().Update(ctx, cp)).To(Succeed())
@@ -3778,7 +3781,7 @@ func TestReconfigureSubmission(t *testing.T) {
 		t.Run("partial submission then "+next, func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
-			db, peer := parameter("db", 1), parameter("peer", 1)
+			db, peer := newReconfigureParameter("db", 1), newReconfigureParameter("peer", 1)
 			r, cluster, ops := start(t, db, peer)
 			base := r.Client.(client.WithWatch)
 			key := client.ObjectKeyFromObject(ops)
@@ -4985,63 +4988,107 @@ func TestReconfigureReloadResults(t *testing.T) {
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
 		g.Expect(&ops.Status).To(Equal(result))
 	}
-	parameter := func(name string, generation int64) *parametersv1alpha1.ComponentParameter {
-		return &parametersv1alpha1.ComponentParameter{
-			ObjectMeta: metav1.ObjectMeta{Name: "demo-" + name, Namespace: "default", Generation: generation},
-			Spec:       parametersv1alpha1.ComponentParameterSpec{ClusterName: "demo", ComponentName: name},
-			Status:     parametersv1alpha1.ComponentParameterStatus{Phase: parametersv1alpha1.CFinishedPhase, ObservedGeneration: 1},
-		}
-	}
-	pending := func(t *testing.T, parameters ...*parametersv1alpha1.ComponentParameter) (*OpsRequestReconciler, *appsv1.Cluster, *opsv1alpha1.OpsRequest) {
+	reconcileTo := func(t *testing.T, r *OpsRequestReconciler, ops *opsv1alpha1.OpsRequest, phase opsv1alpha1.OpsPhase) {
 		t.Helper()
 		g := NewWithT(t)
-		cluster, ops := ownerTestObjects()
-		ops.Name = "reconfigure-demo"
-		ops.Spec.Type = opsv1alpha1.ReconfiguringType
-		ops.Labels[constant.OpsRequestTypeLabelKey] = string(ops.Spec.Type)
-		ops.Spec.TimeoutSeconds = ptr.To(int32(2))
-		ops.Status.Phase = opsv1alpha1.OpsPendingPhase
-		cluster.Spec.ComponentSpecs = nil
-		r := ownerTestReconciler(t)
-		g.Expect(parametersv1alpha1.AddToScheme(r.Scheme)).To(Succeed())
-		builder := fake.NewClientBuilder().WithScheme(r.Scheme).WithStatusSubresource(cluster, ops, &parametersv1alpha1.ComponentParameter{})
-		for i, cp := range parameters {
-			builder.WithObjects(cp)
-			name := cp.Spec.ComponentName
-			cluster.Spec.ComponentSpecs = append(cluster.Spec.ComponentSpecs, appsv1.ClusterComponentSpec{Name: name, ComponentDef: "database", Replicas: 1})
-			pair := opsv1alpha1.ParameterPair{Key: "max_connections", Value: ptr.To("0")}
-			if i > 0 {
-				pair = opsv1alpha1.ParameterPair{Key: "general_log", Value: ptr.To("1")}
-			}
-			ops.Spec.Reconfigures = append(ops.Spec.Reconfigures, opsv1alpha1.Reconfigure{
-				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: name},
-				Parameters:   []opsv1alpha1.ParameterPair{pair},
-			})
-		}
-		r.Client = builder.WithObjects(cluster, ops).Build()
+		reconcileOwnerTest(t, r, ops)
+		g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(ops), ops)).To(Succeed())
+		g.Expect(ops.Status.Phase).To(Equal(phase))
+	}
+	start := func(t *testing.T, parameters ...*parametersv1alpha1.ComponentParameter) (*OpsRequestReconciler, *appsv1.Cluster, *opsv1alpha1.OpsRequest) {
+		t.Helper()
+		pair := opsv1alpha1.ParameterPair{Key: "max_connections", Value: ptr.To("0")}
+		r, cluster, ops := pendingReconfigure(t, pair, ptr.To(int32(2)), parameters...)
+		reconcileTo(t, r, ops, opsv1alpha1.OpsCreatingPhase)
+		reconcileTo(t, r, ops, opsv1alpha1.OpsRunningPhase)
 		return r, cluster, ops
 	}
 	// The fake client does not advance generation on a spec write. Model the
 	// generation observed by Parameters after projecting the desired inputs.
-	reportReload := func(t *testing.T, cli client.Client, cp *parametersv1alpha1.ComponentParameter, result string) {
+	advanceGeneration := func(t *testing.T, cli client.Client, cp *parametersv1alpha1.ComponentParameter) {
 		t.Helper()
 		g := NewWithT(t)
 		g.Expect(cli.Get(t.Context(), client.ObjectKeyFromObject(cp), cp)).To(Succeed())
 		cp.Generation += 2
 		g.Expect(cli.Update(t.Context(), cp)).To(Succeed())
-		phase := parametersv1alpha1.CFailedAndPausePhase
-		if result == "None" {
-			phase = parametersv1alpha1.CFinishedPhase
+	}
+	reportCurrent := func(t *testing.T, cli client.Client, cp *parametersv1alpha1.ComponentParameter, result string) {
+		t.Helper()
+		phase, itemPhase := parametersv1alpha1.CFailedAndPausePhase, parametersv1alpha1.CFailedAndPausePhase
+		switch result {
+		case "None":
+			phase, itemPhase = parametersv1alpha1.CFinishedPhase, parametersv1alpha1.CFinishedPhase
+		case "Retry":
+			phase, itemPhase = parametersv1alpha1.CRunningPhase, parametersv1alpha1.CUpgradingPhase
 		}
 		rev := fmt.Sprint(cp.Generation)
 		cp.Status = parametersv1alpha1.ComponentParameterStatus{
 			Phase: phase, ObservedGeneration: cp.Generation,
 			ConfigurationItemStatus: []parametersv1alpha1.ConfigTemplateItemDetailStatus{{
-				Name: "mysql-config", Phase: phase, UpdateRevision: rev,
+				Name: "mysql-config", Phase: itemPhase, UpdateRevision: rev,
 				ReconcileDetail: &parametersv1alpha1.ReconcileDetail{CurrentRevision: rev, ExecResult: result, ErrMessage: "reload " + result},
 			}},
 		}
-		g.Expect(cli.Status().Update(t.Context(), cp)).To(Succeed())
+		NewWithT(t).Expect(cli.Status().Update(t.Context(), cp)).To(Succeed())
+	}
+	reportReload := func(t *testing.T, cli client.Client, cp *parametersv1alpha1.ComponentParameter, result string) {
+		t.Helper()
+		advanceGeneration(t, cli, cp)
+		reportCurrent(t, cli, cp, result)
+	}
+	for _, observation := range []string{"unobserved", "upgrading", "failed"} {
+		t.Run("completed target survives forced update to another key while "+observation, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			db, peer := newReconfigureParameter("db", 1), newReconfigureParameter("peer", 1)
+			pair := opsv1alpha1.ParameterPair{Key: "max_connections", Value: ptr.To("600")}
+			r, _, first := pendingReconfigure(t, pair, nil, db, peer)
+			reconcileTo(t, r, first, opsv1alpha1.OpsCreatingPhase)
+			reconcileTo(t, r, first, opsv1alpha1.OpsRunningPhase)
+			advanceGeneration(t, r.Client, peer)
+			reportReload(t, r.Client, db, "None")
+			reconcileTo(t, r, first, opsv1alpha1.OpsRunningPhase)
+			saved := first.Status.Components["db"]
+			g.Expect(saved.Reason).To(Equal("ReconfigureSucceeded"))
+
+			_, second := ownerTestObjects()
+			second.Name, second.UID = "forced-reload", "forced"
+			second.Spec.Type = opsv1alpha1.ReconfiguringType
+			second.Labels[constant.OpsRequestTypeLabelKey] = string(second.Spec.Type)
+			second.Spec.Force = true
+			second.Spec.Reconfigures = []opsv1alpha1.Reconfigure{{
+				ComponentOps: opsv1alpha1.ComponentOps{ComponentName: "db"},
+				Parameters:   []opsv1alpha1.ParameterPair{{Key: "expire_logs_days", Value: ptr.To("1")}},
+			}}
+			g.Expect(r.Create(ctx, second)).To(Succeed())
+			reconcileTo(t, r, second, opsv1alpha1.OpsPendingPhase)
+			reconcileTo(t, r, second, opsv1alpha1.OpsCreatingPhase)
+			reconcileTo(t, r, second, opsv1alpha1.OpsRunningPhase)
+			advanceGeneration(t, r.Client, db)
+			g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("expire_logs_days", ptr.To("1")))
+			if observation == "upgrading" {
+				reportCurrent(t, r.Client, db, "Retry")
+			}
+			if observation != "failed" {
+				reconcileTo(t, r, first, opsv1alpha1.OpsRunningPhase)
+				g.Expect(first.Status.Components["db"]).To(Equal(saved))
+			}
+			reportCurrent(t, r.Client, db, "ActionFailed")
+			reconcileTo(t, r, second, opsv1alpha1.OpsRunningPhase)
+			g.Expect(second.Status.Components["db"].Reason).To(Equal("ParameterActionFailed"))
+			// Give the first request both the failure observation and the restore pass.
+			reconcileTo(t, r, first, opsv1alpha1.OpsRunningPhase)
+			reconcileTo(t, r, first, opsv1alpha1.OpsRunningPhase)
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+			g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("600")))
+			g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("expire_logs_days", ptr.To("1")))
+			reportCurrent(t, r.Client, peer, "None")
+			reconcileTo(t, r, first, opsv1alpha1.OpsSucceedPhase)
+			g.Expect(first.Status.Components["db"]).To(Equal(saved))
+			reconcileTo(t, r, second, opsv1alpha1.OpsRunningPhase)
+			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+			g.Expect(db.Spec.Desired.Assignments).To(Equal(map[string]*string{"max_connections": ptr.To("600")}))
+		})
 	}
 	for _, tc := range []struct {
 		original, recovery, reason string
@@ -5054,14 +5101,8 @@ func TestReconfigureReloadResults(t *testing.T) {
 		t.Run(tc.reason, func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
-			db, peer := parameter("db", 1), parameter("peer", 1)
-			r, cluster, ops := pending(t, db, peer)
-			reconcileOwnerTest(t, r, ops)
-			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
-			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsCreatingPhase))
-			reconcileOwnerTest(t, r, ops)
-			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
-			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			db, peer := newReconfigureParameter("db", 1), newReconfigureParameter("peer", 1)
+			r, cluster, ops := start(t, db, peer)
 			reportReload(t, r.Client, peer, "None")
 			reportReload(t, r.Client, db, tc.original)
 			reconcileOwnerTest(t, r, ops)
@@ -5099,14 +5140,12 @@ func TestReconfigureReloadResults(t *testing.T) {
 		t.Run("aggregate rejection, abort and configuration failure with "+tc.reload+" on "+tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
-			db, blocked := parameter(tc.name, 1), parameter("blocked", 1)
-			removed, invalid := parameter("removed", 1), parameter("invalid", 1)
-			rejected := parameter("rejected", 1)
+			db, blocked := newReconfigureParameter(tc.name, 1), newReconfigureParameter("blocked", 1)
+			removed, invalid := newReconfigureParameter("removed", 1), newReconfigureParameter("invalid", 1)
+			rejected := newReconfigureParameter("rejected", 1)
 			blocked.Status.Phase = parametersv1alpha1.CMergeFailedPhase
 			blocked.Status.Message = "internal client error"
-			r, _, ops := pending(t, db, blocked, removed, invalid, rejected)
-			reconcileOwnerTest(t, r, ops)
-			reconcileOwnerTest(t, r, ops)
+			r, _, ops := start(t, db, blocked, removed, invalid, rejected)
 			reportReload(t, r.Client, db, tc.reload)
 			g.Expect(r.Delete(ctx, removed)).To(Succeed())
 			for _, cp := range []*parametersv1alpha1.ComponentParameter{invalid, rejected} {
@@ -5127,13 +5166,9 @@ func TestReconfigureReloadResults(t *testing.T) {
 			}
 			g.Expect(r.Status().Update(ctx, rejected)).To(Succeed())
 
-			reconcileOwnerTest(t, r, ops)
-			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
-			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			reconcileTo(t, r, ops, opsv1alpha1.OpsRunningPhase)
 			g.Expect(ops.Status.Components["rejected"].Reason).To(Equal("ReconfigureRejected"))
-			reconcileOwnerTest(t, r, ops)
-			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
-			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+			reconcileTo(t, r, ops, opsv1alpha1.OpsFailedPhase)
 			g.Expect(ops.Status.Components["blocked"].Reason).To(Equal("ReconfigureBlocked"))
 			g.Expect(ops.Status.Components["blocked"].Message).To(ContainSubstring("internal client error"))
 			g.Expect(ops.Status.Components["rejected"].Reason).To(Equal("ReconfigureRejected"))
@@ -5160,10 +5195,8 @@ func TestReconfigureReloadResults(t *testing.T) {
 	t.Run("keep both diagnostics when the original and rollback errors are long", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		db, peer := parameter("db", 1), parameter("peer", 1)
-		r, _, ops := pending(t, db, peer)
-		reconcileOwnerTest(t, r, ops)
-		reconcileOwnerTest(t, r, ops)
+		db, peer := newReconfigureParameter("db", 1), newReconfigureParameter("peer", 1)
+		r, _, ops := start(t, db, peer)
 		reportReload(t, r.Client, peer, "None")
 		for i, label := range []string{"original error", "restore error"} {
 			reportReload(t, r.Client, db, "ActionFailed")
@@ -5189,10 +5222,8 @@ func TestReconfigureReloadResults(t *testing.T) {
 	t.Run("failed progress write cannot authorize a restore", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		db := parameter("db", 1)
-		r, _, ops := pending(t, db)
-		reconcileOwnerTest(t, r, ops)
-		reconcileOwnerTest(t, r, ops)
+		db := newReconfigureParameter("db", 1)
+		r, _, ops := start(t, db)
 		reportReload(t, r.Client, db, "ActionFailed")
 		base := r.Client.(client.WithWatch)
 		writeErr := errors.New("progress write failed")
@@ -5216,9 +5247,7 @@ func TestReconfigureReloadResults(t *testing.T) {
 		detail := db.Status.ConfigurationItemStatus[0].ReconcileDetail
 		detail.ExecResult, detail.ErrMessage = "OutcomeUnknown", "reload OutcomeUnknown"
 		g.Expect(r.Status().Update(ctx, db)).To(Succeed())
-		reconcileOwnerTest(t, r, ops)
-		g.Expect(r.Get(ctx, key, ops)).To(Succeed())
-		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsFailedPhase))
+		reconcileTo(t, r, ops, opsv1alpha1.OpsFailedPhase)
 		g.Expect(ops.Status.Components["db"].Reason).To(Equal("ParameterOutcomeUnknown"))
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
 		g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
@@ -5227,10 +5256,8 @@ func TestReconfigureReloadResults(t *testing.T) {
 		t.Run("retry a conflicting restore with "+retryResult, func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
-			db, peer := parameter("db", 1), parameter("peer", 1)
-			r, _, ops := pending(t, db, peer)
-			reconcileOwnerTest(t, r, ops)
-			reconcileOwnerTest(t, r, ops)
+			db, peer := newReconfigureParameter("db", 1), newReconfigureParameter("peer", 1)
+			r, _, ops := start(t, db, peer)
 			reportReload(t, r.Client, db, "ActionFailed")
 			reportReload(t, r.Client, peer, "OutcomeUnknown")
 			reconcileOwnerTest(t, r, ops)
@@ -5258,22 +5285,16 @@ func TestReconfigureReloadResults(t *testing.T) {
 			g.Expect(saved.Reason).To(Equal("ParameterActionFailed"))
 			g.Expect(saved.Message).To(ContainSubstring("reload ActionFailed"))
 			g.Expect(ops.Status.Components["peer"].Reason).To(Equal("ParameterOutcomeUnknown"))
-			reconcileOwnerTest(t, r, ops)
-			g.Expect(r.Get(ctx, key, ops)).To(Succeed())
-			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			reconcileTo(t, r, ops, opsv1alpha1.OpsRunningPhase)
 			g.Expect(ops.Status.Components["db"]).To(Equal(saved))
 			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
 			g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("max_connections", ptr.To("0")))
 
-			db.Status.ObservedGeneration = db.Generation
-			db.Status.Phase = parametersv1alpha1.CUpgradingPhase
-			g.Expect(r.Status().Update(ctx, db)).To(Succeed())
-			reconcileOwnerTest(t, r, ops)
-			g.Expect(r.Get(ctx, key, ops)).To(Succeed())
-			g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsRunningPhase))
+			reportCurrent(t, r.Client, db, "Retry")
+			reconcileTo(t, r, ops, opsv1alpha1.OpsRunningPhase)
 			g.Expect(ops.Status.Components["db"]).To(Equal(saved))
 
-			reportReload(t, r.Client, db, retryResult)
+			reportCurrent(t, r.Client, db, retryResult)
 			reconcileOwnerTest(t, r, ops)
 			g.Expect(r.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
 			g.Expect(db.Spec.Desired.Assignments).To(HaveKeyWithValue("general_log", ptr.To("1")))
@@ -5302,10 +5323,8 @@ func TestReconfigureReloadResults(t *testing.T) {
 		t.Run(fmt.Sprintf("preserve unknown outcome on terminal write retry expired=%t", expired), func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
-			db := parameter("db", 1)
-			r, cluster, ops := pending(t, db)
-			reconcileOwnerTest(t, r, ops)
-			reconcileOwnerTest(t, r, ops)
+			db := newReconfigureParameter("db", 1)
+			r, cluster, ops := start(t, db)
 			reportReload(t, r.Client, db, "OutcomeUnknown")
 			// A definite failure on another template must not override the unknown result.
 			item := db.Status.ConfigurationItemStatus[0].DeepCopy()
@@ -5361,10 +5380,8 @@ func TestReconfigureReloadResults(t *testing.T) {
 	t.Run("timeout during recovery preserves the original failure", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		db := parameter("db", 1)
-		r, cluster, ops := pending(t, db)
-		reconcileOwnerTest(t, r, ops)
-		reconcileOwnerTest(t, r, ops)
+		db := newReconfigureParameter("db", 1)
+		r, cluster, ops := start(t, db)
 		reportReload(t, r.Client, db, "ActionFailed")
 		reconcileOwnerTest(t, r, ops)
 		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
@@ -5373,9 +5390,7 @@ func TestReconfigureReloadResults(t *testing.T) {
 		g.Expect(saved.Message).To(ContainSubstring("reload ActionFailed"))
 		ops.Status.StartTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
 		g.Expect(r.Status().Update(ctx, ops)).To(Succeed())
-		reconcileOwnerTest(t, r, ops)
-		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(ops), ops)).To(Succeed())
-		g.Expect(ops.Status.Phase).To(Equal(opsv1alpha1.OpsAbortedPhase))
+		reconcileTo(t, r, ops, opsv1alpha1.OpsAbortedPhase)
 		g.Expect(ops.Status.Components["db"]).To(Equal(saved))
 		condition := meta.FindStatusCondition(ops.Status.Conditions, opsv1alpha1.ConditionTypeAborted)
 		g.Expect(condition).NotTo(BeNil())

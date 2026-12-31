@@ -240,6 +240,9 @@ parameter: {
 					Expect(testapps.GetAndChangeObjStatus(&testCtx, client.ObjectKeyFromObject(cp), func(cp *parametersv1alpha1.ComponentParameter) {
 						rev := strconv.FormatInt(cp.Generation, 10)
 						cp.Status.ObservedGeneration, cp.Status.Phase = cp.Generation, phase
+						if phase == parametersv1alpha1.CUpgradingPhase {
+							cp.Status.Phase = parametersv1alpha1.CRunningPhase
+						}
 						cp.Status.ConfigurationItemStatus = []parametersv1alpha1.ConfigTemplateItemDetailStatus{{
 							Name: "mysql-config", Phase: phase, UpdateRevision: rev,
 							ReconcileDetail: &parametersv1alpha1.ReconcileDetail{CurrentRevision: rev, ExecResult: result},

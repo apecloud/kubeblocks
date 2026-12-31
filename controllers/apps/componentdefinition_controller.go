@@ -531,7 +531,6 @@ func (r *ComponentDefinitionReconciler) validateLifecycleActions(cli client.Clie
 		actionFields := []actionField{
 			{"spec.lifecycleActions.postProvision", actions.PostProvision},
 			{"spec.lifecycleActions.preTerminate", actions.PreTerminate},
-			{"spec.lifecycleActions.switchover", actions.Switchover},
 			{"spec.lifecycleActions.memberJoin", actions.MemberJoin},
 			{"spec.lifecycleActions.memberLeave", actions.MemberLeave},
 			{"spec.lifecycleActions.readonly", actions.Readonly},

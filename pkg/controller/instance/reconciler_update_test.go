@@ -25,6 +25,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/utils/ptr"
@@ -37,6 +38,9 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
+	"github.com/apecloud/kubeblocks/pkg/kbagent"
+	kbacli "github.com/apecloud/kubeblocks/pkg/kbagent/client"
+	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
 )
 
 func TestInstanceConfigUpdateRouting(t *testing.T) {
@@ -237,6 +241,18 @@ func (s *instanceConfigUpdateSpy) Switchover(_ context.Context, _ client.Reader,
 
 func newInstanceConfigUpdateFixture(t *testing.T) (*workloads.Instance, *corev1.Pod, *kubebuilderx.ObjectTree, *instanceConfigUpdateSpy) {
 	t.Helper()
+	inst, pod, tree := newInstanceUpdateFixture(t)
+	spy := &instanceConfigUpdateSpy{}
+	original := newLifecycleAction
+	newLifecycleAction = func(_ *workloads.Instance, _ []*corev1.Pod, _ *corev1.Pod) (lifecycle.Lifecycle, error) {
+		return spy, nil
+	}
+	t.Cleanup(func() { newLifecycleAction = original })
+	return inst, pod, tree, spy
+}
+
+func newInstanceUpdateFixture(t *testing.T) (*workloads.Instance, *corev1.Pod, *kubebuilderx.ObjectTree) {
+	t.Helper()
 	inst := builder.NewInstanceBuilder("default", "mysql-0").
 		SetPodTemplate(corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 			Containers: []corev1.Container{{Name: "mysql", Image: "mysql:8.4", VolumeMounts: []corev1.VolumeMount{{Name: "config", MountPath: "/etc/mysql"}}}},
@@ -260,11 +276,112 @@ func newInstanceConfigUpdateFixture(t *testing.T) (*workloads.Instance, *corev1.
 	if err := tree.Add(pod); err != nil {
 		t.Fatal(err)
 	}
-	spy := &instanceConfigUpdateSpy{}
-	original := newLifecycleAction
-	newLifecycleAction = func(_ *workloads.Instance, _ []*corev1.Pod, _ *corev1.Pod) (lifecycle.Lifecycle, error) {
-		return spy, nil
+	return inst, pod, tree
+}
+
+func TestInstanceNonBlockingSwitchover(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		nonBlocking  bool
+		asyncAgent   bool
+		lostResponse bool
+	}{
+		{"blocking", false, false, false},
+		{"non-blocking", true, true, false},
+		{"old agent still runs asynchronously during a switch to blocking", false, true, false},
+		{"old agent still blocks during a switch to non-blocking", true, false, false},
+		{"lost execute response from an old async agent", false, true, true},
+		{"lost execute response from an old blocking agent", true, false, true},
+		{"lost execute response from an async agent", true, true, true},
+		{"lost execute response from a blocking agent", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inst, pod, tree := newInstanceUpdateFixture(t)
+			inst.Spec.LifecycleActions.Switchover = &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"switch"}}, NonBlocking: tc.nonBlocking}
+			inst.Spec.Template.Spec.Containers[0].Image = "mysql:9"
+			env, err := kbagent.BuildEnv4Server([]proto.Action{{Name: "switchover", NonBlocking: tc.asyncAgent}}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runningAgent := corev1.Container{Name: kbagent.ContainerName, Image: "agent", Env: env}
+			pod.Spec.Containers = append(pod.Spec.Containers, runningAgent)
+			inst.Spec.Template.Spec.Containers = append(inst.Spec.Template.Spec.Containers, runningAgent)
+			resize := intctrlutil.SupportResizeSubResource
+			intctrlutil.SupportResizeSubResource = func() (bool, error) { return false, nil }
+			t.Cleanup(func() { intctrlutil.SupportResizeSubResource = resize })
+
+			agent := kbacli.NewMockClient(gomock.NewController(t))
+			kbacli.SetMockClient(agent, nil)
+			t.Cleanup(kbacli.UnsetMockClient)
+			wantQueries := []bool{false}
+			if tc.lostResponse && (tc.nonBlocking || tc.asyncAgent) {
+				wantQueries = append(wantQueries, false)
+			}
+			if tc.asyncAgent {
+				wantQueries = append(wantQueries, true)
+			}
+			rounds := len(wantQueries)
+			inst.Spec.Configs[0].Reconfigure = &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reload"}}}
+			inst.Spec.Configs[0].ConfigHash = ptr.To("new")
+			reloads := 0
+			queries := []bool{}
+			agent.EXPECT().Action(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(func(_ context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
+				if req.Action == "reconfigure" {
+					if (tc.asyncAgent || tc.nonBlocking) && len(queries) != len(wantQueries) {
+						t.Fatal("reloaded during switchover")
+					}
+					reloads++
+					return proto.ActionResponse{}, nil
+				}
+				queries = append(queries, req.Query)
+				if tc.lostResponse && len(queries) == 1 {
+					return proto.ActionResponse{}, errors.New("connection reset after execute")
+				}
+				if req.Query || !tc.asyncAgent {
+					return proto.ActionResponse{Error: proto.Error2Type(proto.ErrTimedOut)}, nil
+				}
+				return proto.ActionResponse{Error: proto.Error2Type(proto.ErrInProgress)}, nil
+			})
+
+			for i := 0; i < rounds; i++ {
+				result, err := NewUpdateReconciler().Reconcile(tree)
+				if err != nil {
+					t.Fatal(err)
+				}
+				obj, err := tree.Get(pod)
+				if err != nil || obj == nil || obj.GetUID() != pod.UID {
+					t.Fatalf("lost original Pod: %v", err)
+				}
+				image := obj.(*corev1.Pod).Spec.Containers[0].Image
+				if i < rounds-1 && (result.RetryAfter <= 0 || image != "mysql:8.4") {
+					t.Fatalf("updated before switchover finished: %v, %s", result, image)
+				}
+				if i == rounds-1 && image != "mysql:9" {
+					t.Fatalf("best-effort timeout blocked in-place update: %s", image)
+				}
+			}
+			if reloads != 1 {
+				t.Fatalf("reloaded config %d times", reloads)
+			}
+			calls, err := lifecycle.LoadSwitchovers(inst)
+			if err != nil || len(calls) != 0 || !reflect.DeepEqual(queries, wantQueries) {
+				t.Fatalf("queries=%v, saved targets=%v, error=%v", queries, calls, err)
+			}
+		})
 	}
-	t.Cleanup(func() { newLifecycleAction = original })
-	return inst, pod, tree, spy
+}
+
+func TestBlockingReloadFailurePreventsSwitchover(t *testing.T) {
+	inst, pod, tree, spy := newInstanceConfigUpdateFixture(t)
+	inst.Spec.Configs[0].ConfigHash = ptr.To("new")
+	inst.Spec.Configs[0].Restart = ptr.To(true)
+	spy.reloadErr = errors.New("reload failed")
+	for range 2 {
+		if _, err := NewUpdateReconciler().Reconcile(tree); !errors.Is(err, spy.reloadErr) {
+			t.Fatal(err)
+		}
+	}
+	if obj, err := tree.Get(pod); err != nil || obj == nil || spy.switchoverCalls != 0 {
+		t.Fatalf("pod=%v, switchovers=%d, err=%v", obj, spy.switchoverCalls, err)
+	}
 }

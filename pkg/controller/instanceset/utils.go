@@ -207,11 +207,19 @@ func getMemberUpdateStrategy(its *workloads.InstanceSet) workloads.MemberUpdateS
 	return updateStrategy
 }
 
+func currentPods(tree *kubebuilderx.ObjectTree) []*corev1.Pod {
+	pods := make([]*corev1.Pod, 0)
+	for _, object := range tree.List(&corev1.Pod{}) {
+		pods = append(pods, object.(*corev1.Pod))
+	}
+	return pods
+}
+
 // newLifecycleAction is a package-level variable so tests can substitute a
 // spy implementation to assert call-site behavior (e.g., that switchover is
 // not invoked when an in-place update is metadata-only). Production behavior
 // is unchanged.
-var newLifecycleAction = func(its *workloads.InstanceSet, tree *kubebuilderx.ObjectTree, pod *corev1.Pod) (lifecycle.Lifecycle, error) {
+var newLifecycleAction = func(its *workloads.InstanceSet, pods []*corev1.Pod, pod *corev1.Pod) (lifecycle.Lifecycle, error) {
 	var (
 		clusterName      = its.Labels[constant.AppInstanceLabelKey]
 		compName         = its.Labels[constant.KBAppComponentLabelKey]
@@ -220,10 +228,6 @@ var newLifecycleAction = func(its *workloads.InstanceSet, tree *kubebuilderx.Obj
 			Reconfigure: its.Spec.LifecycleActions.Reconfigure,
 		}
 	)
-	pods := make([]*corev1.Pod, 0)
-	for _, object := range tree.List(&corev1.Pod{}) {
-		pods = append(pods, object.(*corev1.Pod))
-	}
 	return lifecycle.New(its.Namespace, clusterName, compName,
 		lifecycleActions, its.Spec.LifecycleActions.TemplateVars, pod, pods)
 }

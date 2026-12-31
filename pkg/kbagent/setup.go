@@ -79,6 +79,31 @@ func BuildEnv4Server(actions []proto.Action, probes []proto.Probe, streaming []s
 	return append(util.DefaultEnvVars(), envVars...), nil
 }
 
+// ActionNonBlocking reads the action mode installed on a running Pod.
+// During an upgrade it may differ from the desired action definition.
+func ActionNonBlocking(pod *corev1.Pod, name string) (nonBlocking, found bool) {
+	for _, container := range pod.Spec.Containers {
+		if container.Name != ContainerName {
+			continue
+		}
+		for _, env := range container.Env {
+			if env.Name != actionEnvName {
+				continue
+			}
+			actions, _, err := deserializeActionNProbe(env.Value, "")
+			if err != nil {
+				return false, false
+			}
+			for _, action := range actions {
+				if action.Name == name {
+					return action.NonBlocking, true
+				}
+			}
+		}
+	}
+	return false, false
+}
+
 func BuildEnv4Worker(tasks []proto.Task) (*corev1.EnvVar, error) {
 	dt, err := serializeTask(tasks)
 	if err != nil {

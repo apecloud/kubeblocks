@@ -85,7 +85,14 @@ func (a *kbagent) RoleProbe(ctx context.Context, cli client.Reader, opts *Option
 }
 
 func (a *kbagent) Switchover(ctx context.Context, cli client.Reader, opts *Options, candidate string) error {
-	roleName := a.pod.Labels[constant.RoleLabelKey]
+	spec := a.lifecycleActions.Switchover
+	if opts != nil && opts.switchover != nil && spec.Defined() {
+		return a.automaticSwitchover(ctx, cli, opts.switchover)
+	}
+	return a.switchover(ctx, cli, opts, a.pod.Labels[constant.RoleLabelKey], candidate)
+}
+
+func (a *kbagent) switchover(ctx context.Context, cli client.Reader, opts *Options, roleName, candidate string) error {
 	lfa := &switchover{
 		namespace:    a.namespace,
 		clusterName:  a.clusterName,
@@ -94,7 +101,11 @@ func (a *kbagent) Switchover(ctx context.Context, cli client.Reader, opts *Optio
 		currentPod:   a.pod.Name,
 		candidatePod: candidate,
 	}
-	return a.ignoreOutput(a.checkedCallAction(ctx, cli, a.lifecycleActions.Switchover, lfa, opts))
+	spec := a.lifecycleActions.Switchover
+	if cli == nil && spec != nil && spec.PreCondition != nil && *spec.PreCondition != appsv1.ImmediatelyPreConditionType && (opts == nil || !opts.Query) {
+		return ErrPreconditionFailed
+	}
+	return a.ignoreOutput(a.checkedCallAction(ctx, cli, spec, lfa, opts))
 }
 
 func (a *kbagent) MemberJoin(ctx context.Context, cli client.Reader, opts *Options) error {
@@ -383,6 +394,9 @@ func (a *kbagent) templateVarsParameters() (map[string]string, error) {
 	return m, nil
 }
 
+// Only failures from the RPC itself can hide an accepted Execute.
+var errActionTransport = errors.New("http error occurred")
+
 func (a *kbagent) callActionWithSelector(ctx context.Context, spec *appsv1.Action, lfa lifecycleAction,
 	req *proto.ActionRequest, opts *Options) ([]byte, error) {
 	pods, err := a.selectTargetPods(spec, opts)
@@ -432,7 +446,7 @@ func (a *kbagent) callActionWithSelector(ctx context.Context, spec *appsv1.Actio
 		_ = cli.Close()
 
 		if err != nil {
-			actionErr := errors.Wrapf(err, "http error occurred when executing action %s at pod %s", lfa.name(), pod.Name)
+			actionErr := fmt.Errorf("%w when executing action %s at pod %s: %w", errActionTransport, lfa.name(), pod.Name, err)
 			if !aggregateErrors {
 				return nil, actionErr
 			}

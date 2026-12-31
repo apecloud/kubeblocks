@@ -409,7 +409,8 @@ func ObserveTarget(ctx Context, target *appsv1.ClusterComponentConfig) Status {
 				case workloads.ReconfigureUnknown:
 					unknown = append(unknown, detail)
 				}
-			} else if ptr.Equal(cfg.ConfigHash, configHash) {
+			} else if ptr.Equal(cfg.ConfigHash, configHash) && (!syncExec || inst.UpToDate) {
+				// A restored hash can predate the current reload when instance observations lag.
 				updated++
 			}
 		}

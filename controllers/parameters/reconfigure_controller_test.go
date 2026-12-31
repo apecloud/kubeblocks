@@ -597,8 +597,9 @@ var _ = Describe("Reconfigure Controller", func() {
 				sets[index].Status.InstanceStatus = nil
 				for ordinal, hash := range observedHashes {
 					sets[index].Status.InstanceStatus = append(sets[index].Status.InstanceStatus, workloads.InstanceStatus{
-						PodName: fmt.Sprintf("%s-%d", sets[index].Name, ordinal),
-						Configs: []workloads.InstanceConfigStatus{{Name: configSpecName, ConfigHash: ptr.To(hash)}},
+						PodName:  fmt.Sprintf("%s-%d", sets[index].Name, ordinal),
+						UpToDate: hash == hashes[index],
+						Configs:  []workloads.InstanceConfigStatus{{Name: configSpecName, ConfigHash: ptr.To(hash)}},
 					})
 				}
 				Expect(k8sClient.Status().Update(ctx, sets[index])).Should(Succeed())
@@ -2144,11 +2145,14 @@ func TestSkippedReload(t *testing.T) {
 			checkCP(parametersv1alpha1.CRunningPhase, "34")
 			its.Spec.Configs = []workloads.ConfigTemplate{{Name: name, ConfigHash: restored.ConfigHash, Reconfigure: template.Reconfigure, ReconfigureArgs: restored.ReconfigureArgs}}
 			its.Status.InstanceStatus = []workloads.InstanceStatus{
-				{PodName: comp.Name + "-0", Configs: []workloads.InstanceConfigStatus{{Name: name}}},
+				{PodName: comp.Name + "-0", Configs: []workloads.InstanceConfigStatus{{Name: name,
+					Reconfigure: &workloads.ReconfigureStatus{ConfigHash: *old.ConfigHash, Result: workloads.ReconfigureFailed}}}},
 				{PodName: comp.Name + "-1", Configs: []workloads.InstanceConfigStatus{{Name: name, ConfigHash: restored.ConfigHash}}},
 			}
 			g.Expect(cli.Update(ctx, its)).To(Succeed())
-			g.Expect(run().SucceedCount).To(Equal(int32(1)))
+			pending := run()
+			g.Expect(pending.Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
+			g.Expect(pending.SucceedCount).To(BeZero())
 			checkCP(parametersv1alpha1.CRunningPhase, "34")
 			// A pruned success cannot be reconstructed from a failed or pending revision.
 			delete(cm.Annotations, parameterscore.GenerateRevisionPhaseKey("34"))
@@ -2156,7 +2160,15 @@ func TestSkippedReload(t *testing.T) {
 			cp.Status.ConfigurationItemStatus[0].LastDoneRevision = "38"
 			g.Expect(cli.Status().Update(ctx, cp)).To(Succeed())
 			checkCP(parametersv1alpha1.CRunningPhase, "")
-			its.Status.InstanceStatus[0].Configs[0].ConfigHash = restored.ConfigHash
+			// The second instance still reports the original hash without confirming the restore.
+			its.Status.InstanceStatus[0].Configs[0] = workloads.InstanceConfigStatus{Name: name, ConfigHash: restored.ConfigHash}
+			its.Status.InstanceStatus[0].UpToDate = true
+			g.Expect(cli.Update(ctx, its)).To(Succeed())
+			pending = run()
+			g.Expect(pending.Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
+			g.Expect(pending.SucceedCount).To(Equal(int32(1)))
+			checkCP(parametersv1alpha1.CRunningPhase, "")
+			its.Status.InstanceStatus[1].UpToDate = true
 			g.Expect(cli.Update(ctx, its)).To(Succeed())
 			g.Expect(run().ExecResult).To(Equal(reconfigure.StatusNone))
 			checkCP(parametersv1alpha1.CFinishedPhase, "38")
@@ -2323,7 +2335,7 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 	checkTarget([][]string{{"connect_timeout", "20"}, {"expire_logs_days", "1"}, {"sql_mode", ""}}, otherValue)
 	failedHash := target().ConfigHash
 	its.Status.InstanceStatus = []workloads.InstanceStatus{
-		{PodName: "db-mysql-0", Configs: []workloads.InstanceConfigStatus{{Name: name, ConfigHash: failedHash}}},
+		{PodName: "db-mysql-0", UpToDate: true, Configs: []workloads.InstanceConfigStatus{{Name: name, ConfigHash: failedHash}}},
 		{PodName: "db-mysql-1", Configs: []workloads.InstanceConfigStatus{{Name: name, Reconfigure: &workloads.ReconfigureStatus{ConfigHash: *failedHash, Result: workloads.ReconfigureFailed}}}},
 	}
 	propagate()
@@ -2349,6 +2361,7 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 	g.Expect(failed.SucceedCount).To(Equal(int32(1)))
 	g.Expect(cm.Annotations[constant.DisableUpgradeInsConfigurationAnnotationKey]).NotTo(Equal("true"))
 	g.Expect(cm.Annotations[constant.LastAppliedConfigAnnotationKey]).To(Equal(string(applied)))
+	its.Status.InstanceStatus[0].UpToDate = false
 	its.Status.InstanceStatus[0].Configs[0] = workloads.InstanceConfigStatus{Name: name, Reconfigure: &workloads.ReconfigureStatus{ConfigHash: *failedHash, Result: workloads.ReconfigureUnknown}}
 	g.Expect(cli.Update(ctx, its)).To(Succeed())
 	unknown := run()
@@ -2395,6 +2408,7 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 			g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
 		case "lagging", "applied":
 			for i := range its.Status.InstanceStatus {
+				its.Status.InstanceStatus[i].UpToDate = true
 				its.Status.InstanceStatus[i].Configs[0] = applied
 			}
 			if tc.restoreObservation == "applied" {
@@ -2420,6 +2434,7 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 	g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
 	g.Expect(cluster.ResourceVersion).To(Equal(version))
 	for i := range its.Status.InstanceStatus {
+		its.Status.InstanceStatus[i].UpToDate = true
 		its.Status.InstanceStatus[i].Configs[0] = workloads.InstanceConfigStatus{Name: name, ConfigHash: target().ConfigHash}
 	}
 	// Old instance hashes cannot complete the new target before its arguments arrive.
@@ -2427,11 +2442,13 @@ func (tc reloadFeedbackCase) check(t *testing.T) {
 	g.Expect(run().Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
 	if tc.restart || tc.mandatoryRestart {
 		// Only the replacement publishes the matching hash for a restart target.
+		its.Status.InstanceStatus[1].UpToDate = false
 		its.Status.InstanceStatus[1].Configs[0].ConfigHash = nil
 		propagate()
 		waiting := run()
 		g.Expect(waiting.Phase).To(Equal(parametersv1alpha1.CUpgradingPhase))
 		g.Expect(waiting.SucceedCount).To(Equal(int32(1)))
+		its.Status.InstanceStatus[1].UpToDate = true
 		its.Status.InstanceStatus[1].Configs[0].ConfigHash = target().ConfigHash
 	}
 	propagate()

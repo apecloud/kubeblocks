@@ -514,8 +514,36 @@ func (t *componentStatusTransformer) checkNSetCondition(
 	return nil
 }
 
-// Workloads publishes errors only for the current effective configuration.
-// Wait for both generations before attributing them to this Component.
+// Instance configuration observations can lag behind the observed generation.
+func matchesReconfigureTarget(spec *workloads.InstanceSetSpec, templateName *string, status workloads.InstanceConfigStatus) bool {
+	if status.Reconfigure == nil {
+		return false
+	}
+	sameName := func(c workloads.ConfigTemplate) bool { return c.Name == status.Name }
+	i := slices.IndexFunc(spec.Configs, sameName)
+	if i < 0 {
+		return false
+	}
+	target := &spec.Configs[i]
+	// A nil template name is unknown. Only an empty name identifies the default template.
+	if templateName == nil && len(spec.Instances) > 0 {
+		return false
+	}
+	if templateName != nil && *templateName != "" {
+		idx := slices.IndexFunc(spec.Instances, func(t workloads.InstanceTemplate) bool { return t.Name == *templateName })
+		if idx < 0 {
+			return false
+		}
+		overrides := spec.Instances[idx].Configs
+		if override := slices.IndexFunc(overrides, sameName); override >= 0 {
+			target = &overrides[override]
+		}
+	}
+	action := target.Reconfigure
+	return action != nil && action.Exec != nil && !action.NonBlocking &&
+		status.Reconfigure.ConfigHash == ptr.Deref(target.ConfigHash, "")
+}
+
 func (t *componentStatusTransformer) reconfigureDiagnostic() (string, string) {
 	its := t.runningITS
 	if !t.isWorkloadObserved() || !its.DeletionTimestamp.IsZero() || !metav1.IsControlledBy(its, t.comp) ||
@@ -525,7 +553,7 @@ func (t *componentStatusTransformer) reconfigureDiagnostic() (string, string) {
 	var unknown string
 	for _, inst := range its.ActivePresentInstanceStatuses() {
 		for _, cfg := range inst.Configs {
-			if cfg.Reconfigure == nil {
+			if !matchesReconfigureTarget(&its.Spec, inst.TemplateName, cfg) {
 				continue
 			}
 			switch cfg.Reconfigure.Result {

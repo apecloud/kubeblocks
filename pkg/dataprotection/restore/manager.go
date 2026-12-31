@@ -447,6 +447,10 @@ func (r *RestoreManager) RestorePVCFromSnapshot(reqCtx intctrlutil.RequestCtx, c
 
 func (r *RestoreManager) prepareBackupRepo(reqCtx intctrlutil.RequestCtx, cli client.Client, backupSet BackupActionSet) (*dpv1alpha1.BackupRepo, error) {
 	if backupSet.Backup.Status.BackupRepoName == "" {
+		if backupSet.UseVolumeSnapshot {
+			// volume snapshot backups do not use a backup repository.
+			return nil, nil
+		}
 		return nil, intctrlutil.NewFatalError(fmt.Sprintf("backup %s has no backup repository", backupSet.Backup.Name))
 	}
 	backupRepo := &dpv1alpha1.BackupRepo{}

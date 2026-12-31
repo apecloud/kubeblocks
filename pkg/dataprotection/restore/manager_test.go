@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -265,6 +266,68 @@ func BenchmarkPITRBaseBackupSelection(b *testing.B) {
 					b.Fatalf("expected %s, got %v, error %v", want, got, err)
 				}
 			}
+		})
+	}
+}
+
+func TestBuildPrepareDataJobsWithoutBackupRepo(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, batchv1.AddToScheme(scheme))
+	require.NoError(t, dpv1alpha1.AddToScheme(scheme))
+	for _, useVolumeSnapshot := range []bool{true, false} {
+		t.Run(fmt.Sprintf("useVolumeSnapshot=%t", useVolumeSnapshot), func(t *testing.T) {
+			target := &dpv1alpha1.BackupStatusTarget{BackupTarget: dpv1alpha1.BackupTarget{
+				PodSelector: &dpv1alpha1.PodSelector{Strategy: dpv1alpha1.PodSelectionStrategyAny},
+			}}
+			backupSet := BackupActionSet{
+				UseVolumeSnapshot: useVolumeSnapshot,
+				Backup: &dpv1alpha1.Backup{
+					ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: "default"},
+					Status: dpv1alpha1.BackupStatus{
+						Target: target,
+						BackupMethod: &dpv1alpha1.BackupMethod{
+							SnapshotVolumes: &useVolumeSnapshot,
+							TargetVolumes: &dpv1alpha1.TargetVolumeInfo{
+								VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/data"}},
+							},
+						},
+					},
+				},
+				ActionSet: &dpv1alpha1.ActionSet{Spec: dpv1alpha1.ActionSetSpec{
+					Restore: &dpv1alpha1.RestoreActionSpec{PrepareData: &dpv1alpha1.JobActionSpec{
+						BaseJobActionSpec: dpv1alpha1.BaseJobActionSpec{Image: "tools", Command: []string{"prepare"}},
+					}},
+				}},
+			}
+			restore := &dpv1alpha1.Restore{
+				ObjectMeta: metav1.ObjectMeta{Name: "restore", Namespace: "default", UID: "restore-uid"},
+				Spec: dpv1alpha1.RestoreSpec{PrepareDataConfig: &dpv1alpha1.PrepareDataConfig{
+					RestoreVolumeClaims: []dpv1alpha1.RestoreVolumeClaim{{
+						ObjectMeta:   metav1.ObjectMeta{Name: "data-restored"},
+						VolumeConfig: dpv1alpha1.VolumeConfig{VolumeSource: "data"},
+					}},
+				}},
+			}
+			cli := fake.NewClientBuilder().WithScheme(scheme).Build()
+			manager := NewRestoreManager(restore, record.NewFakeRecorder(1), scheme, cli)
+
+			jobs, err := manager.BuildPrepareDataJobs(intctrlutil.RequestCtx{Ctx: context.Background()}, cli, backupSet, target, "prepare")
+
+			if !useVolumeSnapshot {
+				require.True(t, intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal))
+				require.ErrorContains(t, err, "has no backup repository")
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, jobs, 1)
+			podSpec := jobs[0].Spec.Template.Spec
+			require.Equal(t, []string{"prepare"}, podSpec.Containers[0].Command)
+			for _, volume := range podSpec.Volumes {
+				require.NotEqual(t, "dp-backup-data", volume.Name)
+				require.NotEqual(t, "dp-datasafed-config", volume.Name)
+			}
+			require.Equal(t, "data-restored", podSpec.Volumes[0].PersistentVolumeClaim.ClaimName)
 		})
 	}
 }

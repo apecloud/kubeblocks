@@ -152,6 +152,9 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 		}
 
 		switch updatePolicy {
+		case noOpsPolicy:
+			// No further Pod changes are needed after reconfigure.
+			continue
 		case inPlaceUpdatePolicy:
 			newMergedPod := copyAndMerge(pod, desiredPod)
 			supportResizeSubResource, err := intctrlutil.SupportResizeSubResource()
@@ -202,7 +205,7 @@ func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, inst *work
 		return kubebuilderx.Continue, err
 	}
 
-	newAction := func(action *kbappsv1.Action) (lifecycle.Lifecycle, error) {
+	newLifecycle := func(action *kbappsv1.Action) (lifecycle.Lifecycle, error) {
 		instCopy := inst.DeepCopy()
 		if instCopy.Spec.LifecycleActions == nil {
 			instCopy.Spec.LifecycleActions = &workloads.LifecycleActions{}
@@ -211,7 +214,7 @@ func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, inst *work
 
 		return newLifecycleAction(instCopy, []*corev1.Pod{pod}, pod)
 	}
-	return workloadctrl.ReconcileConfigs(tree, pod, pending, policy == recreatePolicy, &inst.Status.Configs, newAction)
+	return workloadctrl.ExecuteReconfigureActions(tree, pod, pending, policy == recreatePolicy, &inst.Status.Configs, newLifecycle)
 }
 
 func (r *updateReconciler) switchover(tree *kubebuilderx.ObjectTree, inst *workloads.Instance, pod *corev1.Pod) error {

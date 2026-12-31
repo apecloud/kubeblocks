@@ -254,17 +254,17 @@ func (r *statusReconciler) observeRoleAndConfigs(inst *workloads.Instance, pod *
 	invalidated := false
 	if !ptr.Deref(inst.Spec.Stop, false) && !model.IsReconciliationPaused(inst) && !onDelete {
 		var err error
-		invalidated, err = workloadctrl.InvalidateRoleDelivery(pod, inst.Spec.Configs, inst.Status.Role, role, inst.Spec.PodUpdatePolicy)
+		invalidated, err = workloadctrl.InvalidateConfigHashesOnRoleChange(pod, inst.Spec.Configs, inst.Status.Role, role, inst.Spec.PodUpdatePolicy)
 		if err != nil {
 			return false, err
 		}
 	}
-	configs, err := workloadctrl.ConfigsFromPod(pod)
+	configs, err := workloadctrl.ConfigStatusFromPod(pod, inst.Spec.Configs, inst.Status.Configs)
 	if err != nil {
 		return false, err
 	}
 	inst.Status.Role = role
-	inst.Status.Configs = workloadctrl.ConfigStatusWithErrors(inst.Spec.Configs, configs, inst.Status.Configs)
+	inst.Status.Configs = configs
 	return invalidated, nil
 }
 

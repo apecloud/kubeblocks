@@ -1205,7 +1205,7 @@ func setInstanceStatusForTest(tree *kubebuilderx.ObjectTree, its *workloads.Inst
 
 func TestConfigObservationDuringInstanceHandoff(t *testing.T) {
 	its, tree, instances := newITS2InstanceStatusFixture(t, []workloads.ConfigTemplate{
-		{Name: "main", ConfigHash: ptr.To("A"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reload"}}}},
+		{Name: "main", ConfigHash: ptr.To("A"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reconfigure"}}}},
 		{Name: "other", ConfigHash: ptr.To("unchanged")},
 	})
 	inst := instances["demo-0"]

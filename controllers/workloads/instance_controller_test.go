@@ -582,10 +582,10 @@ var _ = Describe("Instance Controller", func() {
 		})
 
 		It("reconfigure", func() {
-			calls := mockReload(false)
+			calls := mockReconfigure(false)
 
 			createInstObj(instName, func(f *testapps.MockInstanceFactory) {
-				f.AddContainer(reloadAgentContainer())
+				f.AddContainer(reconfigureAgentContainer())
 				f.AddConfigs(
 					workloads.ConfigTemplate{
 						Name:       "log",
@@ -611,7 +611,7 @@ var _ = Describe("Instance Controller", func() {
 				inst.Spec.Configs[0].Parameters = map[string]string{"foo": "bar"}
 			})()).Should(Succeed())
 
-			var call reloadCall
+			var call reconfigureCall
 			Eventually(calls).Should(Receive(&call))
 			Expect(call.request.Action).Should(Equal("reconfigure"))
 			Expect(call.request.Parameters).Should(HaveKeyWithValue("foo", "bar"))
@@ -685,10 +685,10 @@ var _ = Describe("Instance Controller", func() {
 		})
 
 		It("reconfigure and restart", func() {
-			calls := mockReload(true)
+			calls := mockReconfigure(true)
 
 			createInstObj(instName, func(f *testapps.MockInstanceFactory) {
-				f.AddContainer(reloadAgentContainer())
+				f.AddContainer(reconfigureAgentContainer())
 				f.AddConfigs(
 					workloads.ConfigTemplate{
 						Name:       "log",
@@ -718,7 +718,7 @@ var _ = Describe("Instance Controller", func() {
 				inst.Spec.Configs[0].Parameters = map[string]string{"foo": "bar"}
 			})()).Should(Succeed())
 
-			var call reloadCall
+			var call reconfigureCall
 			Eventually(calls).Should(Receive(&call))
 			Expect(call.request.Action).Should(Equal("reconfigure"))
 			Expect(call.request.Parameters).Should(HaveKeyWithValue("foo", "bar"))
@@ -1126,7 +1126,7 @@ func TestInstanceStopSkipsUpdateActionsAndPreservesRevision(t *testing.T) {
 	got.Spec.Stop = ptr.To(true)
 	got.Spec.Template.Spec.DNSPolicy = corev1.DNSClusterFirstWithHostNet
 	got.Spec.Configs[0].ConfigHash = ptr.To("new")
-	got.Spec.Configs[0].Reconfigure = &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reload-config"}}}
+	got.Spec.Configs[0].Reconfigure = &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reconfigure"}}}
 	got.Generation++
 	if err := cli.Update(context.Background(), got); err != nil {
 		t.Fatal(err)

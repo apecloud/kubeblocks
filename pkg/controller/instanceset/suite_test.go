@@ -284,7 +284,7 @@ func newDirectConfigFixture(t *testing.T, layout string) (*workloads.InstanceSet
 	its.Spec.PodManagementPolicy = apps.ParallelPodManagement
 	its.Spec.PodUpdatePolicy = kbappsv1.PreferInPlacePodUpdatePolicyType
 	its.Spec.PodUpgradePolicy = kbappsv1.PreferInPlacePodUpdatePolicyType
-	action := &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reload"}}}
+	action := &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reconfigure"}}}
 	its.Spec.LifecycleActions = &workloads.LifecycleActions{Switchover: action}
 	its.Spec.Configs = []workloads.ConfigTemplate{
 		{Name: "main", ConfigHash: ptr.To("global"), Volume: &workloads.ConfigVolumeBinding{VolumeName: "config", ConfigMapName: "main"}, Reconfigure: action, Parameters: map[string]string{"id": "global-main"}},

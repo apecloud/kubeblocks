@@ -415,7 +415,7 @@ func buildInstancePodByTemplate(name string, template *instancetemplate.Instance
 	})
 
 	// 4. build configs annotation
-	if err = workloadctrl.ConfigsToPod(template.Configs, pod); err != nil {
+	if err = workloadctrl.InitPodConfigHashes(template.Configs, pod); err != nil {
 		return nil, err
 	}
 

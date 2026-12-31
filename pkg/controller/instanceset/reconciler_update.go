@@ -181,11 +181,13 @@ func (r *updateReconciler) Reconcile(tree *kubebuilderx.ObjectTree) (kubebuilder
 		if err != nil || res != kubebuilderx.Continue {
 			return res, err
 		}
-		if configPending && updatePolicy == noOpsPolicy {
-			updatingPods++
-		}
 
 		switch updatePolicy {
+		case noOpsPolicy:
+			// A configuration-only update still counts against the rolling quota.
+			if configPending {
+				updatingPods++
+			}
 		case inPlaceUpdatePolicy:
 			newPod := desiredPod
 			newMergedPod := copyAndMerge(pod, newPod)
@@ -297,7 +299,7 @@ func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, its *workl
 	if err != nil || len(pending) == 0 {
 		return false, kubebuilderx.Continue, err
 	}
-	if res, err := workloadctrl.CheckReloadTargets(pending, pods); err != nil || res != kubebuilderx.Continue {
+	if res, err := workloadctrl.CheckReconfigureTargets(pending, pods); err != nil || res != kubebuilderx.Continue {
 		return true, res, err
 	}
 
@@ -305,7 +307,7 @@ func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, its *workl
 	if status := its.FindInstanceStatus(pod.Name); status != nil {
 		observed = &status.Configs
 	}
-	newAction := func(action *kbappsv1.Action) (lifecycle.Lifecycle, error) {
+	newLifecycle := func(action *kbappsv1.Action) (lifecycle.Lifecycle, error) {
 		itsCopy := its.DeepCopy()
 		if itsCopy.Spec.LifecycleActions == nil {
 			itsCopy.Spec.LifecycleActions = &workloads.LifecycleActions{}
@@ -313,7 +315,7 @@ func (r *updateReconciler) reconfigure(tree *kubebuilderx.ObjectTree, its *workl
 		itsCopy.Spec.LifecycleActions.Reconfigure = action
 		return newLifecycleAction(itsCopy, tree, pod)
 	}
-	res, err := workloadctrl.ReconcileConfigs(tree, pod, pending, policy == recreatePolicy, observed, newAction)
+	res, err := workloadctrl.ExecuteReconfigureActions(tree, pod, pending, policy == recreatePolicy, observed, newLifecycle)
 	return true, res, err
 }
 

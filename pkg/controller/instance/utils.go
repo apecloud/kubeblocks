@@ -231,7 +231,7 @@ func buildInstancePod(inst *workloads.Instance, revision string) (*corev1.Pod, e
 			return v.Name == item.Name
 		}
 	})
-	if err := workloadctrl.ConfigsToPod(inst.Spec.Configs, pod); err != nil {
+	if err := workloadctrl.InitPodConfigHashes(inst.Spec.Configs, pod); err != nil {
 		return nil, err
 	}
 

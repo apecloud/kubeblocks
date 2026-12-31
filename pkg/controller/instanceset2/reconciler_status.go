@@ -452,7 +452,7 @@ func setInstanceStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet
 				Ready:           intctrlutil.IsInstanceReady(inst),
 				Available:       available,
 				Failed:          meta.IsStatusConditionTrue(inst.Status.Conditions, string(workloads.InstanceFailure)),
-				Configs:         workloadctrl.ConfigsFromInstance(inst, desiredInstances[inst.Name]),
+				Configs:         workloadctrl.ConfigStatusFromInstance(inst, desiredInstances[inst.Name]),
 				VolumeExpansion: inst.Status.VolumeExpansion,
 			}
 			if inst.Status.Ready {

@@ -19694,7 +19694,7 @@ ReconfigureStatus
 </td>
 <td>
 <em>(Optional)</em>
-<p>Reconfigure reports a failure or an unknown outcome of a reconfigure action.
+<p>Reconfigure reports an error from the reconfigure action.
 Its absence alone does not indicate that the configuration has been applied.</p>
 </td>
 </tr>
@@ -21507,7 +21507,7 @@ Members with different priorities may update together.</p>
 (<em>Appears on:</em><a href="#workloads.kubeblocks.io/v1.InstanceConfigStatus">InstanceConfigStatus</a>)
 </p>
 <div>
-<p>ReconfigureStatus describes a failure or an unknown outcome of a reconfigure action for one instance configuration.</p>
+<p>ReconfigureStatus describes a reconfigure error for one instance configuration.</p>
 </div>
 <table>
 <thead>

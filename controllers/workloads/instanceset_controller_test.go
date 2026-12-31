@@ -1453,6 +1453,60 @@ func TestReconfigureSelectedPod(t *testing.T) {
 	}
 }
 
+func TestReconfigureRoleMatchesPodLabel(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		t.Run(fmt.Sprintf("InstanceAPI=%t", child), func(t *testing.T) {
+			cli, reconcile, mock := newReconfigureFixture(t, child, 2, true)
+			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+				set.Spec.Roles = []workloads.ReplicaRole{{Name: "Primary", UpdatePriority: 2}, {Name: "Secondary", UpdatePriority: 1}}
+				set.Spec.MemberUpdateStrategy = ptr.To(workloads.SerialUpdateStrategy)
+			})
+			reconcile(4)
+			markSetStopPodsReady(t, cli)
+			setPrimaryRole(t, cli, "demo-0")
+			reconcile(5)
+
+			// The probe writes lowercase labels, while status preserves declared role names.
+			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+				cfg := &set.Spec.Configs[0]
+				cfg.ConfigHash = ptr.To("B")
+				cfg.Reconfigure.TargetPodSelector = kbappsv1.RoleSelector
+				cfg.Reconfigure.MatchingKey = "Primary"
+			})
+			reconcile(8)
+			for _, status := range readSetStop(t, cli).Status.InstanceStatus {
+				if status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "A" {
+					t.Fatalf("admitted a selector that matches no Pod label: %+v", status)
+				}
+			}
+
+			want := workloads.ReconfigureStatus{ConfigHash: "B", Error: "failed", Message: "rejected"}
+			response := kbaproto.ActionResponse{Error: want.Error, Message: want.Message}
+			mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, kbaproto.ActionRequest) (kbaproto.ActionResponse, error) {
+				return response, nil
+			}).AnyTimes()
+			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+				set.Spec.Configs[0].Reconfigure.MatchingKey = "primary"
+			})
+			for _, primary := range []string{"demo-0", "demo-1"} {
+				setPrimaryRole(t, cli, primary)
+				reconcile(10)
+				status := readSetStop(t, cli).FindInstanceStatus(primary)
+				if status == nil || status.Role != "Primary" || status.UpToDate {
+					t.Fatalf("unexpected primary status for %s: %+v", primary, status)
+				}
+				assertReconfigureError(t, status.Configs, want)
+			}
+			response = kbaproto.ActionResponse{}
+			reconcile(8)
+			set := readSetStop(t, cli)
+			if set.Status.UpdatedReplicas != 2 || set.FindInstanceStatus("demo-1").Configs[0].Reconfigure != nil {
+				t.Fatalf("reconfigure did not converge after switchover: %+v", set.Status.InstanceStatus)
+			}
+		})
+	}
+}
+
 func TestReconfigureAmbiguousOrdinal(t *testing.T) {
 	for _, child := range []bool{false, true} {
 		t.Run(fmt.Sprintf("InstanceAPI=%t", child), func(t *testing.T) {

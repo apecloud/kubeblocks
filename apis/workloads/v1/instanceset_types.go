@@ -790,22 +790,20 @@ type InstanceConfigStatus struct {
 	// +optional
 	ConfigHash *string `json:"configHash,omitempty"`
 
-	// Reconfigure reports a failure or an unknown outcome of a reconfigure action.
+	// Reconfigure reports an error from the reconfigure action.
 	// Its absence alone does not indicate that the configuration has been applied.
 	//
 	// +optional
 	Reconfigure *ReconfigureStatus `json:"reconfigure,omitempty"`
 }
 
-// ReconfigureStatus describes a failure or an unknown outcome of a reconfigure action for one instance configuration.
+// ReconfigureStatus describes a reconfigure error for one instance configuration.
 type ReconfigureStatus struct {
 	// ConfigHash identifies the target configuration for the reconfigure action.
 	ConfigHash string `json:"configHash"`
 
 	// Error is the error code of the reconfigure action.
 	// Only "failed" confirms failure. Any other code indicates an unconfirmed outcome.
-	//
-	// +kubebuilder:validation:MinLength=1
 	Error string `json:"error"`
 
 	// Message describes the error.

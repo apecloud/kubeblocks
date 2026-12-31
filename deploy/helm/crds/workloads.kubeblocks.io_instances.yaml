@@ -12120,7 +12120,7 @@ spec:
                       type: string
                     reconfigure:
                       description: |-
-                        Reconfigure reports a failure or an unknown outcome of a reconfigure action.
+                        Reconfigure reports an error from the reconfigure action.
                         Its absence alone does not indicate that the configuration has been applied.
                       properties:
                         configHash:
@@ -12131,7 +12131,6 @@ spec:
                           description: |-
                             Error is the error code of the reconfigure action.
                             Only "failed" confirms failure. Any other code indicates an unconfirmed outcome.
-                          minLength: 1
                           type: string
                         message:
                           description: Message describes the error.

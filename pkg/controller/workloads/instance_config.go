@@ -276,53 +276,44 @@ func invokeReconfigureViaLifecycle(tree *kubebuilderx.ObjectTree, config workloa
 
 func reconfigureOptions(config workloadsv1.ConfigTemplate, podName string) *lifecycle.Options {
 	opts := &lifecycle.Options{Arguments: config.ReconfigureArgs}
-	selector := effectiveReconfigureSelector(config.Reconfigure)
-	if podName != "" && (selector == kbappsv1.AnyReplica || selector == kbappsv1.AllReplicas || syncExecTargetsRoleOrOrdinal(config)) {
-		// Run on the admitted Pod whose hash and status we update.
+	selector, _ := lifecycle.ResolveTargetPodSelector(config.Reconfigure)
+	switch selector {
+	case kbappsv1.AnyReplica, kbappsv1.AllReplicas, kbappsv1.RoleSelector, kbappsv1.OrdinalSelector:
+		// Synchronous Exec targets the admitted Pod whose hash and status we update.
 		opts.TargetPodName = podName
-	} else if len(opts.Arguments) == 0 {
+	}
+	if opts.TargetPodName == "" && len(opts.Arguments) == 0 {
 		return nil
 	}
 	return opts
 }
 
-func effectiveReconfigureSelector(action *kbappsv1.Action) kbappsv1.TargetPodSelector {
-	if action.TargetPodSelector == "" && action.Exec != nil {
-		return action.Exec.TargetPodSelector
-	}
-	return action.TargetPodSelector
-}
-
-func syncExecTargetsRoleOrOrdinal(config workloadsv1.ConfigTemplate) bool {
+// reconfigureMemberSelector returns only selectors that restrict which members run synchronous Exec.
+func reconfigureMemberSelector(config workloadsv1.ConfigTemplate) (kbappsv1.TargetPodSelector, string) {
 	if !hasSyncReconfigureExec(config) {
-		return false
+		return "", ""
 	}
-	selector := effectiveReconfigureSelector(config.Reconfigure)
-	return selector == kbappsv1.RoleSelector || selector == kbappsv1.OrdinalSelector
-}
-
-// inPlaceReconfigureRole returns the role that needs an action for this delivery.
-// A replacement Pod starts with the desired configuration independently of role.
-func inPlaceReconfigureRole(config workloadsv1.ConfigTemplate, policy workloadsv1.PodUpdatePolicyType) string {
-	if policy == kbappsv1.ReCreatePodUpdatePolicyType || ptr.Deref(config.Restart, false) || !hasSyncReconfigureExec(config) ||
-		effectiveReconfigureSelector(config.Reconfigure) != kbappsv1.RoleSelector {
-		return ""
+	selector, key := lifecycle.ResolveTargetPodSelector(config.Reconfigure)
+	if selector == kbappsv1.RoleSelector || selector == kbappsv1.OrdinalSelector {
+		return selector, key
 	}
-	if config.Reconfigure.TargetPodSelector == "" {
-		return config.Reconfigure.Exec.MatchingKey
-	}
-	return config.Reconfigure.MatchingKey
+	return "", ""
 }
 
 // InvalidateConfigHashesOnRoleChange clears hashes when a Pod gains a role
 // that requires an in-place action or loses its non-target role during an election.
 func InvalidateConfigHashesOnRoleChange(pod *corev1.Pod, configs []workloadsv1.ConfigTemplate, previous, current string, policy workloadsv1.PodUpdatePolicyType) (bool, error) {
-	if previous == "" || previous == current {
+	if previous == "" || previous == current || policy == kbappsv1.ReCreatePodUpdatePolicyType {
 		return false, nil
 	}
+	// Status preserves declared role names. The role probe writes lowercase Pod labels.
+	previous, current = strings.ToLower(previous), strings.ToLower(current)
 	var affected []workloadsv1.ConfigTemplate
 	for _, config := range configs {
-		role := inPlaceReconfigureRole(config, policy)
+		selector, role := reconfigureMemberSelector(config)
+		if selector != kbappsv1.RoleSelector || ptr.Deref(config.Restart, false) {
+			continue
+		}
 		if role != "" && previous != role && (current == "" || current == role) {
 			affected = append(affected, config)
 		}
@@ -350,10 +341,11 @@ func InvalidateConfigHashesOnRoleChange(pod *corev1.Pod, configs []workloadsv1.C
 // The configuration and its restart policy still apply.
 func filterReconfigureActionsForPod(pending []workloadsv1.ConfigTemplate, pod *corev1.Pod) (kubebuilderx.Result, error) {
 	for i, config := range pending {
-		if !syncExecTargetsRoleOrOrdinal(config) {
+		selector, _ := reconfigureMemberSelector(config)
+		if selector == "" {
 			continue
 		}
-		if effectiveReconfigureSelector(config.Reconfigure) == kbappsv1.RoleSelector && pod.Labels[constant.RoleLabelKey] == "" {
+		if selector == kbappsv1.RoleSelector && pod.Labels[constant.RoleLabelKey] == "" {
 			return kubebuilderx.RetryAfter(time.Second), nil
 		}
 		targets, err := lifecycle.SelectTargetPods([]*corev1.Pod{pod}, pod, config.Reconfigure)
@@ -371,7 +363,7 @@ func filterReconfigureActionsForPod(pending []workloadsv1.ConfigTemplate, pod *c
 // It waits for a match and rejects an ordinal shared by multiple Pods.
 func CheckReconfigureTargets(pending []workloadsv1.ConfigTemplate, pods []*corev1.Pod) (kubebuilderx.Result, error) {
 	for _, config := range pending {
-		if !syncExecTargetsRoleOrOrdinal(config) {
+		if selector, _ := reconfigureMemberSelector(config); selector == "" {
 			continue
 		}
 		targets, err := lifecycle.SelectTargetPods(pods, nil, config.Reconfigure)
@@ -391,11 +383,12 @@ func CheckReconfigureTargets(pending []workloadsv1.ConfigTemplate, pods []*corev
 func CheckInstanceReconfigureTargets(current, desired *workloadsv1.Instance, members []*workloadsv1.Instance) (kubebuilderx.Result, error) {
 	var pending []workloadsv1.ConfigTemplate
 	for _, config := range desired.Spec.Configs {
-		if !syncExecTargetsRoleOrOrdinal(config) {
+		selector, _ := reconfigureMemberSelector(config)
+		if selector == "" {
 			continue
 		}
 		// Without declared roles, only the Instance can see the Pod's role label.
-		if effectiveReconfigureSelector(config.Reconfigure) == kbappsv1.RoleSelector && len(desired.Spec.Roles) == 0 {
+		if selector == kbappsv1.RoleSelector && len(desired.Spec.Roles) == 0 {
 			continue
 		}
 		if !slices.ContainsFunc(current.Spec.Configs, func(old workloadsv1.ConfigTemplate) bool {
@@ -413,7 +406,7 @@ func CheckInstanceReconfigureTargets(current, desired *workloadsv1.Instance, mem
 	for _, member := range members {
 		pod := &corev1.Pod{}
 		pod.Name = member.Name
-		pod.Labels = map[string]string{constant.RoleLabelKey: member.Status.Role}
+		pod.Labels = map[string]string{constant.RoleLabelKey: strings.ToLower(member.Status.Role)}
 		candidates = append(candidates, pod)
 	}
 	return CheckReconfigureTargets(pending, candidates)

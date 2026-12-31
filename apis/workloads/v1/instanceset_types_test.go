@@ -181,9 +181,9 @@ func TestLifecycleActionsGeneratedSchemas(t *testing.T) {
 	for _, status := range statusSchemas {
 		reconfigure := status.Properties["configs"].Items.Schema.Properties["reconfigure"]
 		code := reconfigure.Properties["error"]
-		if code.Type != "string" || ptr.Deref(code.MinLength, 0) != 1 || len(code.Enum) != 0 ||
+		if code.Type != "string" || code.MinLength != nil || len(code.Enum) != 0 ||
 			!reflect.DeepEqual(reconfigure.Required, []string{"configHash", "error"}) {
-			t.Fatalf("expected a required, non-empty, open reconfigure error code: %+v", reconfigure)
+			t.Fatalf("expected a required, unconstrained reconfigure error code: %+v", reconfigure)
 		}
 		for _, name := range []string{"provisioned", "dataLoaded", "memberJoined"} {
 			property, ok := status.Properties[name]

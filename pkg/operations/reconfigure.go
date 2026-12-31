@@ -255,16 +255,6 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 	}
 
 	phase, rollbacks, resultErr := evaluateReconfigureTargets(&ops.Status, names, targets)
-	if len(rollbacks) > 0 {
-		// A cached failure may have been superseded by an unknown outcome.
-		// Check only the request version. Keep this pass's results for OpsManager.
-		guard := ops.DeepCopy()
-		patch := client.MergeFromWithOptions(ops, client.MergeFromWithOptimisticLock{})
-		if err := cli.Status().Patch(reqCtx.Ctx, guard, patch); err != nil {
-			return "", 0, err
-		}
-		ops.ResourceVersion = guard.ResourceVersion
-	}
 	for _, rollback := range rollbacks {
 		previous := ops.Status.LastConfiguration.Components[rollback.name].Parameters
 		if err := restoreParameterValues(reqCtx.Ctx, cli, targets[rollback.name].parameter, previous, rollback.keys); err != nil {

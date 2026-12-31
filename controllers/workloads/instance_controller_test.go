@@ -767,6 +767,7 @@ func mockPodStatusReady(namespace, podName string, readyTime metav1.Time) {
 	}
 	Eventually(testapps.CheckObjExists(&testCtx, podKey, &corev1.Pod{}, true)).Should(Succeed())
 	Eventually(testapps.GetAndChangeObjStatus(&testCtx, podKey, func(pod *corev1.Pod) {
+		pod.Status.PodIP = "127.0.0.1"
 		pod.Status.Phase = corev1.PodRunning
 		pod.Status.Conditions = []corev1.PodCondition{
 			{

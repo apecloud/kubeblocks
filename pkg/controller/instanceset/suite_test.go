@@ -318,6 +318,7 @@ func newDirectConfigFixture(t *testing.T, layout string) (*workloads.InstanceSet
 	pods := map[string]*corev1.Pod{}
 	for _, obj := range tree.List(&corev1.Pod{}) {
 		pod := obj.(*corev1.Pod)
+		pod.Status.PodIP = "127.0.0.1"
 		pod.Status.Phase = corev1.PodRunning
 		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 		pods[pod.Name] = pod

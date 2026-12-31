@@ -121,6 +121,19 @@ func TestInstanceLifecycleStatusDeepCopy(t *testing.T) {
 	}
 }
 
+func TestReconfigureStatusIsFailed(t *testing.T) {
+	var status *ReconfigureStatus
+	if status.IsFailed() {
+		t.Fatal("missing status reported a failure")
+	}
+	for _, code := range []string{"failed", "unknown", "timedOut", "futureCode", ""} {
+		status = &ReconfigureStatus{Error: code, Message: "failed"}
+		if status.IsFailed() != (code == "failed") {
+			t.Fatalf("unexpected failure classification for %q", code)
+		}
+	}
+}
+
 func TestLifecycleActionsGeneratedSchemas(t *testing.T) {
 	readCRD := func(path string) *apiextensionsv1.CustomResourceDefinition {
 		t.Helper()
@@ -166,6 +179,12 @@ func TestLifecycleActionsGeneratedSchemas(t *testing.T) {
 		instanceSchema.Properties["status"],
 	}
 	for _, status := range statusSchemas {
+		reconfigure := status.Properties["configs"].Items.Schema.Properties["reconfigure"]
+		code := reconfigure.Properties["error"]
+		if code.Type != "string" || ptr.Deref(code.MinLength, 0) != 1 || len(code.Enum) != 0 ||
+			!reflect.DeepEqual(reconfigure.Required, []string{"configHash", "error"}) {
+			t.Fatalf("expected a required, non-empty, open reconfigure error code: %+v", reconfigure)
+		}
 		for _, name := range []string{"provisioned", "dataLoaded", "memberJoined"} {
 			property, ok := status.Properties[name]
 			if !ok || property.Type != "boolean" || property.Default != nil {

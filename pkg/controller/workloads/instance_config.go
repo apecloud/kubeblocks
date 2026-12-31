@@ -237,8 +237,11 @@ func executeReconfigureAction(tree *kubebuilderx.ObjectTree, pod *corev1.Pod, co
 		}
 		return kubebuilderx.RetryAfter(time.Second), nil
 	}
+	if pod.Status.PodIP == "" {
+		return kubebuilderx.RetryAfter(time.Second), nil
+	}
 	err := invokeReconfigureViaLifecycle(tree, config, newLifecycle, pod.Name)
-	if errors.Is(err, lifecycle.ErrPreconditionFailed) {
+	if errors.Is(err, lifecycle.ErrPreconditionFailed) || errors.Is(err, lifecycle.ErrActionInProgress) || errors.Is(err, lifecycle.ErrActionBusy) {
 		return kubebuilderx.RetryAfter(time.Second), nil
 	}
 	if observed != nil {
@@ -457,7 +460,7 @@ func updateReconfigureError(observed *[]workloadsv1.InstanceConfigStatus, config
 		})
 		return
 	}
-	entry := workloadsv1.InstanceConfigStatus{Name: config.Name, Reconfigure: reconfigureErrorStatus(config, err)}
+	entry := workloadsv1.InstanceConfigStatus{Name: config.Name, Reconfigure: reconfigureErrorStatus(config.ConfigHash, err)}
 	for i := range *observed {
 		if (*observed)[i].Name == config.Name {
 			(*observed)[i] = entry
@@ -468,32 +471,14 @@ func updateReconfigureError(observed *[]workloadsv1.InstanceConfigStatus, config
 	sortConfigStatuses(*observed)
 }
 
-func reconfigureErrorStatus(config workloadsv1.ConfigTemplate, err error) *workloadsv1.ReconfigureStatus {
-	status := &workloadsv1.ReconfigureStatus{
-		ConfigHash: ptr.Deref(config.ConfigHash, ""),
-		Result:     workloadsv1.ReconfigureUnknown,
-		Reason:     "ActionResultUnknown",
-		Message:    "Could not confirm the reconfigure action result.",
+func reconfigureErrorStatus(configHash *string, err error) *workloadsv1.ReconfigureStatus {
+	code, message := lifecycle.ActionErrorDetails(err)
+	if code == "" {
+		code = proto.Error2Type(proto.ErrUnknown)
 	}
-	switch {
-	case errors.Is(err, lifecycle.ErrActionFailed):
-		status.Result = workloadsv1.ReconfigureFailed
-		status.Reason = "ActionFailed"
-		status.Message = "The reconfigure action failed."
-	case errors.Is(err, lifecycle.ErrActionTimedOut):
-		status.Reason = "ActionTimedOut"
-		status.Message = "The reconfigure action timed out."
-	case !errors.Is(err, proto.ErrUnknown):
-		// Internal errors and waiting responses can contain private details.
-		return status
+	return &workloadsv1.ReconfigureStatus{
+		ConfigHash: ptr.Deref(configHash, ""),
+		Error:      code,
+		Message:    message,
 	}
-	// Only the default reconfigure action and this template's generated actions provide
-	// user-facing diagnostics. Other custom actions may return raw errors.
-	switch config.ReconfigureActionName {
-	case "", "reconfigure-cmpd-" + config.Name, "reconfigure-user-" + config.Name:
-		if message := lifecycle.ActionMessage(err); message != "" {
-			status.Message = message
-		}
-	}
-	return status
 }

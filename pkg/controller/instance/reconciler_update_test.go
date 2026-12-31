@@ -294,6 +294,7 @@ func newInstanceConfigUpdateFixture(t *testing.T) (*workloads.Instance, *corev1.
 	}
 	inst.Status.UpdateRevision = "revision"
 	pod.UID = "old-pod"
+	pod.Status.PodIP = "127.0.0.1"
 	pod.Status.Phase = corev1.PodRunning
 	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 	tree := kubebuilderx.NewObjectTree()

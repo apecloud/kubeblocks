@@ -1211,7 +1211,7 @@ func TestConfigObservationDuringInstanceHandoff(t *testing.T) {
 	inst := instances["demo-0"]
 	inst.Status.UpToDate = false
 	inst.Status.Configs[0] = workloads.InstanceConfigStatus{
-		Name: "main", Reconfigure: &workloads.ReconfigureStatus{ConfigHash: "A", Result: workloads.ReconfigureFailed},
+		Name: "main", Reconfigure: &workloads.ReconfigureStatus{ConfigHash: "A", Error: "failed"},
 	}
 	// The parent handed off B, but the child still reports its observation of A.
 	its.Generation++

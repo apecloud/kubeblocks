@@ -1008,6 +1008,7 @@ func TestDirectConfigOverrideMemberPlan(t *testing.T) {
 func TestDirectAnyReconfigureTargetsReportedMember(t *testing.T) {
 	its, tree, _, member := newDirectConfigFixture(t, "named")
 	spy := installDirectConfigSpy(t)
+	// The spy has no agent response. A Go error alone cannot supply its code.
 	spy.reconfigureErr = lifecycle.ErrActionFailed
 	mutateDirectTemplate(t, its, tree, func(tpl *workloads.InstanceTemplate) {
 		cfg := &tpl.Configs[0]
@@ -1031,9 +1032,9 @@ func TestDirectAnyReconfigureTargetsReportedMember(t *testing.T) {
 	}
 	if !slices.ContainsFunc(status.Configs, func(cfg workloads.InstanceConfigStatus) bool {
 		return cfg.Name == "main" && cfg.ConfigHash == nil && cfg.Reconfigure != nil &&
-			cfg.Reconfigure.ConfigHash == "new" && cfg.Reconfigure.Result == workloads.ReconfigureFailed
+			cfg.Reconfigure.ConfigHash == "new" && cfg.Reconfigure.Error == "unknown" && cfg.Reconfigure.Message == ""
 	}) {
-		t.Fatalf("missing failure on %s: %+v", member, status.Configs)
+		t.Fatalf("missing unconfirmed outcome on %s: %+v", member, status.Configs)
 	}
 }
 
@@ -1099,6 +1100,7 @@ func TestDirectLegacyConfigReconfigureOnUnrelatedMountChange(t *testing.T) {
 		t.Fatalf("fixture created %d pods", len(objects))
 	}
 	pod := objects[0].(*corev1.Pod)
+	pod.Status.PodIP = "127.0.0.1"
 	pod.Status.Phase = corev1.PodRunning
 	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 	run(NewStatusReconciler())
@@ -1206,6 +1208,7 @@ func TestDirectConfigRollbackPreservesInheritedSameMountReconfigure(t *testing.T
 				t.Fatal("starting member creation failed")
 			}
 			pod := obj.(*corev1.Pod)
+			pod.Status.PodIP = "127.0.0.1"
 			pod.Status.Phase = corev1.PodRunning
 			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 			if pod.Spec.Volumes[0].ConfigMap.Name != "main-a" || pod.Spec.Volumes[1].ConfigMap.Name != "aux" {

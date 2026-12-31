@@ -44,7 +44,7 @@ func TestConfigsApplied(t *testing.T) {
 		}, want: true},
 		{name: "error without an applied hash is not an empty hash", observed: []workloads.InstanceConfigStatus{
 			{Name: "dynamic", ConfigHash: ptr.To("new")},
-			{Name: "restart", Reconfigure: &workloads.ReconfigureStatus{Result: workloads.ReconfigureFailed}},
+			{Name: "restart", Reconfigure: &workloads.ReconfigureStatus{Error: "failed"}},
 		}},
 		{name: "desired hash is stale", observed: []workloads.InstanceConfigStatus{
 			{Name: "dynamic", ConfigHash: ptr.To("old")},
@@ -65,11 +65,11 @@ func TestConfigsApplied(t *testing.T) {
 
 func TestCopyConfigsIsolatesReconfigureError(t *testing.T) {
 	observed := []workloads.InstanceConfigStatus{{
-		Name: "main", Reconfigure: &workloads.ReconfigureStatus{ConfigHash: "B", Result: workloads.ReconfigureFailed},
+		Name: "main", Reconfigure: &workloads.ReconfigureStatus{ConfigHash: "B", Error: "failed"},
 	}}
 	copied := copyConfigs(observed)
-	copied[0].Reconfigure.Result = workloads.ReconfigureUnknown
-	if observed[0].Reconfigure.Result != workloads.ReconfigureFailed {
+	copied[0].Reconfigure.Error = "unknown"
+	if !observed[0].Reconfigure.IsFailed() {
 		t.Fatal("updating the copy changed the observed error")
 	}
 }

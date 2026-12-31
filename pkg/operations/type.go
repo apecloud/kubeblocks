@@ -34,10 +34,10 @@ import (
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
+// OpsHandler records only confirmed progress in Status.Components and Status.Progress.
+// OpsManager persists changes after Action and ReconcileAction, including on errors and requeues.
 type OpsHandler interface {
 	// Action The action duration should be short. if it fails, it will be reconciled by the OpsRequest controller.
-	// Do not patch OpsRequest status in this function with k8s client, just modify the status of ops.
-	// The opsRequest controller will patch it to the k8s apiServer.
 	Action(reqCtx intctrlutil.RequestCtx, cli client.Client, opsResource *OpsResource) error
 
 	// ReconcileAction returns the operation phase and the delay before the next reconcile.

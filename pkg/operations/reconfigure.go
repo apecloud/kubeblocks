@@ -114,14 +114,9 @@ func (r *reconfigureAction) Action(reqCtx intctrlutil.RequestCtx, cli client.Cli
 	if err := PatchOpsStatus(reqCtx.Ctx, cli, resource, ops.Status.Phase); err != nil {
 		return err
 	}
-	before := ops.Status.DeepCopy()
 	ready := prepareSubmissions(ops, names, targets)
 	for _, name := range ready {
 		if err := targets[name].submit(reqCtx.Ctx, cli, ops, name); err != nil {
-			// Keep completed submissions when a later target needs a retry.
-			if patchErr := PatchOpsProgress(reqCtx.Ctx, cli, ops, before); patchErr != nil {
-				return patchErr
-			}
 			return err
 		}
 	}
@@ -138,14 +133,7 @@ func (r *reconfigureAction) ReconcileAction(reqCtx intctrlutil.RequestCtx, cli c
 		return "", 0, err
 	}
 
-	// Persist all component results before restoring any rejected changes.
-	before := ops.DeepCopy()
 	phase, rollbacks := evaluateReconfigureTargets(&ops.Status, names, targets)
-	if !reflect.DeepEqual(before.Status.Components, ops.Status.Components) {
-		if err := PatchOpsStatusWithOpsDeepCopy(reqCtx.Ctx, cli, resource, before, ops.Status.Phase); err != nil {
-			return "", 0, err
-		}
-	}
 	for _, rollback := range rollbacks {
 		previous := ops.Status.LastConfiguration.Components[rollback.name].Parameters
 		if err := restoreParameterValues(reqCtx.Ctx, cli, targets[rollback.name].parameter, previous, rollback.keys); err != nil {
@@ -189,6 +177,12 @@ func evaluateReconfigureTargets(status *opsv1alpha1.OpsRequestStatus, names []st
 		}
 		setParameterResult(status, name, reason, message)
 		if len(keys) > 0 {
+			// Restoring the previous values erases the validation error. The
+			// OpsRequest status update wakes us once the rejection is durable.
+			if previous.Reason != reconfigureRejected {
+				waiting = true
+				continue
+			}
 			rollbacks = append(rollbacks, parameterRollback{name: name, keys: keys})
 		}
 	}
@@ -234,7 +228,6 @@ func (r *reconfigureAction) loadTargets(ctx context.Context, cli client.Reader, 
 }
 
 // checkSubmissionPreconditions waits only for targets that still need a write.
-// The controller discards in-memory results when Action returns NeedWaiting.
 func checkSubmissionPreconditions(ops *opsv1alpha1.OpsRequest, names []string, targets map[string]reconfigureTarget) error {
 	waiting := false
 	for _, name := range names {

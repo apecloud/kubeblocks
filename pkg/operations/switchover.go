@@ -201,7 +201,6 @@ func handleSwitchovers(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes 
 	var completedCount, failedCount int32
 
 	opsRequest := opsRes.OpsRequest
-	oldOpsRequestStatus := opsRequest.Status.DeepCopy()
 
 	var reconcileErr error
 	for _, switchover := range opsRequest.Spec.SwitchoverList {
@@ -229,9 +228,6 @@ func handleSwitchovers(reqCtx intctrlutil.RequestCtx, cli client.Client, opsRes 
 		if completed > 0 && details == expectCount {
 			opsRequest.Status.Progress = fmt.Sprintf("%d/%d", completed, expectCount)
 		}
-	}
-	if err := PatchOpsProgress(reqCtx.Ctx, cli, opsRequest, oldOpsRequestStatus); err != nil {
-		return expectCount, completedCount, failedCount, err
 	}
 
 	return expectCount, completedCount, failedCount, reconcileErr

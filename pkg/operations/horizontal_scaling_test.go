@@ -638,7 +638,7 @@ var _ = Describe("HorizontalScaling OpsRequest", func() {
 				},
 			}, true)
 			By("expect replicas not be changed")
-			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsCreatingPhase), fmt.Sprintf("info: %v", opsRes.OpsRequest))
+			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsRunningPhase), fmt.Sprintf("info: %v", opsRes.OpsRequest))
 			Expect(opsRes.Cluster.Spec.GetComponentByName(defaultCompName).Replicas).Should(BeEquivalentTo(3))
 		})
 
@@ -655,7 +655,7 @@ var _ = Describe("HorizontalScaling OpsRequest", func() {
 					OnlineInstancesToOffline: []string{testPodName, testPodName},
 				},
 			}, true)
-			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
+			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsRunningPhase))
 			Expect(opsRes.Cluster.Spec.GetComponentByName(defaultCompName).Replicas).Should(BeEquivalentTo(2))
 			// expect the not exist pod still in opsRequest
 			onlineToOfflineInstances := opsRes.OpsRequest.Spec.HorizontalScalingList[0].ScaleIn.OnlineInstancesToOffline
@@ -681,7 +681,7 @@ var _ = Describe("HorizontalScaling OpsRequest", func() {
 					OnlineInstancesToOffline: []string{testPodName, testPodName},
 				},
 			}, true)
-			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsCreatingPhase))
+			Eventually(testops.GetOpsRequestPhase(&testCtx, client.ObjectKeyFromObject(opsRes.OpsRequest))).Should(Equal(opsv1alpha1.OpsRunningPhase))
 			Expect(opsRes.Cluster.Spec.GetComponentByName(defaultCompName).Replicas).Should(BeEquivalentTo(2))
 			By("expect the not exist pod still in opsRequest")
 			onlineToOfflineInstances := opsRes.OpsRequest.Spec.HorizontalScalingList[0].ScaleIn.OnlineInstancesToOffline
@@ -2115,7 +2115,7 @@ func TestHorizontalScalingRejectsInvalidInstanceTargets(t *testing.T) {
 				!strings.Contains(fmt.Sprint(ops.Status.Conditions), `instance "missing" specified in onlineInstancesToOffline is not online`)) {
 				t.Fatalf("expected invalid-instance failure, got %+v", ops.Status)
 			}
-			if tc.ignore && ops.Status.Phase != opsv1alpha1.OpsCreatingPhase {
+			if tc.ignore && ops.Status.Phase != opsv1alpha1.OpsRunningPhase {
 				t.Fatalf("ignore mode did not reach Action: %+v", ops.Status)
 			}
 			spec := cluster.Spec.ComponentSpecs[0]
@@ -2326,16 +2326,23 @@ func TestHorizontalScalingProgressPatchFailureRetries(t *testing.T) {
 	interrupted := interceptor.NewClient(f.cli.(client.WithWatch), interceptor.Funcs{SubResourcePatch: func(ctx context.Context, cli client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 		return failedPatch
 	}})
-	phase, _, err := (horizontalScalingOpsHandler{}).ReconcileAction(f.req, interrupted, f.res)
-	if phase != opsv1alpha1.OpsRunningPhase || !errors.Is(err, failedPatch) {
-		t.Fatalf("phase=%s err=%v", phase, err)
+	if _, err := GetOpsManager().Reconcile(f.req, interrupted, f.res); !errors.Is(err, failedPatch) {
+		t.Fatalf("expected progress patch failure, got %v", err)
 	}
 	resumed := &opsv1alpha1.OpsRequest{}
 	if err := f.cli.Get(f.req.Ctx, client.ObjectKeyFromObject(f.res.OpsRequest), resumed); err != nil {
 		t.Fatal(err)
 	}
 	f.res.OpsRequest = resumed
-	f.reconcile(t, opsv1alpha1.OpsSucceedPhase)
+	if _, err := GetOpsManager().Reconcile(f.req, f.cli, f.res); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.cli.Get(f.req.Ctx, client.ObjectKeyFromObject(resumed), resumed); err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Status.Phase != opsv1alpha1.OpsSucceedPhase || resumed.Status.Progress != "2/2" {
+		t.Fatalf("retry result: %s, progress: %s", resumed.Status.Phase, resumed.Status.Progress)
+	}
 }
 
 var _ = Describe("HorizontalScaling component recovery", func() {

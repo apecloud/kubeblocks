@@ -21,12 +21,16 @@ package parameters
 
 import (
 	"fmt"
+	"maps"
 	"math"
+	"os"
+	"slices"
 	"testing"
 
 	"k8s.io/utils/pointer"
 
 	parametersv1alpha1 "github.com/apecloud/kubeblocks/apis/parameters/v1alpha1"
+	"github.com/apecloud/kubeblocks/pkg/parameters/openapi"
 	testparameters "github.com/apecloud/kubeblocks/pkg/testutil/parameters"
 )
 
@@ -162,6 +166,60 @@ parameter: {
 			}
 			if !tt.wantErr && err != nil {
 				t.Fatalf("expected no validation error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateComponentParameterAssignmentsMultipleDefinitions(t *testing.T) {
+	newParamsDef := func(name, schema string) *parametersv1alpha1.ParametersDefinition {
+		return testparameters.NewParametersDefinitionFactory(name).Schema(schema).GetObject()
+	}
+	paramsDefs := []*parametersv1alpha1.ParametersDefinition{
+		nil,
+		{},
+		newParamsDef("first", `parameter: {shared?: int & <=10}`),
+		newParamsDef("second", `parameter: {shared?: int & <=100, second?: int & <=100}`),
+	}
+	tests := []struct {
+		name, key, value string
+		wantErr          bool
+	}{
+		{name: "match the later definition", key: "second", value: "50"},
+		{name: "reject by the later definition", key: "second", value: "101", wantErr: true},
+		{name: "the first matched definition wins", key: "shared", value: "50", wantErr: true},
+		{name: "reject unknown parameter", key: "unknown", value: "1", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateComponentParameterAssignments(parametersv1alpha1.ComponentParameters{tt.key: &tt.value}, paramsDefs)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("wantErr %v, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+func BenchmarkValidateComponentParameterAssignments(b *testing.B) {
+	schema, err := os.ReadFile("../../test/testdata/cue_testdata/pg14.cue")
+	if err != nil {
+		b.Fatal(err)
+	}
+	paramsDef := testparameters.NewParametersDefinitionFactory("pg14").Schema(string(schema)).GetObject()
+	properties := openapi.FlattenSchema(paramsDef.Spec.ParametersSchema.SchemaInJSON.Properties[openapi.DefaultSchemaName]).Properties
+	for _, n := range []int{5, 20, 50} {
+		assignments := parametersv1alpha1.ComponentParameters{}
+		for _, key := range slices.Sorted(maps.Keys(properties)) {
+			if property := properties[key]; len(assignments) < n && property.Type == "integer" && property.Minimum != nil {
+				assignments[key] = pointer.String(fmt.Sprintf("%d", int64(*property.Minimum)))
+			}
+		}
+		b.Run(fmt.Sprintf("%d", len(assignments)), func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				if err := ValidateComponentParameterAssignments(assignments, []*parametersv1alpha1.ParametersDefinition{paramsDef}); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}

@@ -51,11 +51,12 @@ func ValidateComponentParameterAssignments(assignments parametersv1alpha1.Compon
 	if !hasParameterSchema(paramsDefs) {
 		return nil
 	}
+	schemas := flattenParameterSchemas(paramsDefs)
 	var validationErrors ParameterValidationErrors
 	for _, key := range slices.Sorted(maps.Keys(assignments)) {
 		value := assignments[key]
 		field := parameterscore.GetValidFieldName(key)
-		paramSchema, ok := findParameterSchema(paramsDefs, field)
+		paramSchema, ok := findParameterSchema(schemas, field)
 		if !ok {
 			validationErrors = append(validationErrors, parametersv1alpha1.ParameterValidationError{
 				Parameter: field,
@@ -103,7 +104,8 @@ func hasParameterSchema(paramsDefs []*parametersv1alpha1.ParametersDefinition) b
 	return false
 }
 
-func findParameterSchema(paramsDefs []*parametersv1alpha1.ParametersDefinition, key string) (apiext.JSONSchemaProps, bool) {
+func flattenParameterSchemas(paramsDefs []*parametersv1alpha1.ParametersDefinition) []map[string]apiext.JSONSchemaProps {
+	var schemas []map[string]apiext.JSONSchemaProps
 	for _, paramsDef := range paramsDefs {
 		if paramsDef == nil || paramsDef.Spec.ParametersSchema == nil || paramsDef.Spec.ParametersSchema.SchemaInJSON == nil {
 			continue
@@ -112,8 +114,14 @@ func findParameterSchema(paramsDefs []*parametersv1alpha1.ParametersDefinition, 
 		if !ok {
 			continue
 		}
-		flattenedSchema := openapi.FlattenSchema(specSchema)
-		if schema, ok := FindParameterSchema(flattenedSchema.Properties, key); ok {
+		schemas = append(schemas, openapi.FlattenSchema(specSchema).Properties)
+	}
+	return schemas
+}
+
+func findParameterSchema(schemas []map[string]apiext.JSONSchemaProps, key string) (apiext.JSONSchemaProps, bool) {
+	for _, properties := range schemas {
+		if schema, ok := FindParameterSchema(properties, key); ok {
 			return schema, true
 		}
 	}

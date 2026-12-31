@@ -33,33 +33,13 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/revisionmap"
 )
 
-func TestStatusObservesConfigsBeforeRevisionUpdate(t *testing.T) {
-	its := revisionTestInstanceSet()
-	its.Status.ObservedGeneration = its.Generation - 1
-	tree := kubebuilderx.NewObjectTree()
-	tree.SetRoot(its)
-	if result := NewStatusReconciler().PreCondition(tree); result != kubebuilderx.ConditionSatisfied {
-		t.Fatalf("status reconciler rejected pending generation: %#v", result)
-	}
-	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
-		t.Fatal(err)
-	}
-	if len(its.Status.InstanceStatus) != 0 || len(its.Status.Conditions) != 0 {
-		t.Fatalf("published runtime status before revision update: %#v", its.Status)
-	}
-	if result := NewRevisionUpdateReconciler().PreCondition(tree); result != kubebuilderx.ConditionSatisfied {
-		t.Fatalf("revision reconciler did not accept the pending generation: %#v", result)
-	}
-	its.Status.ObservedGeneration = its.Generation
-	if result := NewStatusReconciler().PreCondition(tree); result != kubebuilderx.ConditionSatisfied {
-		t.Fatalf("status reconciler did not accept the observed generation: %#v", result)
-	}
-}
-
 func TestRevisionUpdatePublishesRevisionsBeforeInstanceStatus(t *testing.T) {
 	its := revisionTestInstanceSet()
 	tree := kubebuilderx.NewObjectTree()
 	tree.SetRoot(its)
+	if result := NewRevisionUpdateReconciler().PreCondition(tree); result != kubebuilderx.ConditionSatisfied {
+		t.Fatalf("revision reconciler did not accept the pending generation: %#v", result)
+	}
 	if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
 		t.Fatal(err)
 	}

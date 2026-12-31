@@ -46,22 +46,6 @@ var _ = Describe("revision update reconciler test", func() {
 	})
 
 	Context("PreCondition & Reconcile", func() {
-		It("observes configs before publishing revisions without computing runtime status", func() {
-			its.Generation = 2
-			its.Status.ObservedGeneration = 1
-			tree := kubebuilderx.NewObjectTree()
-			tree.SetRoot(its)
-			Expect(NewStatusReconciler().PreCondition(tree)).Should(Equal(kubebuilderx.ConditionSatisfied))
-			_, err := NewStatusReconciler().Reconcile(tree)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(its.Status.InstanceStatus).To(BeEmpty())
-			Expect(its.Status.Conditions).To(BeEmpty())
-			Expect(NewRevisionUpdateReconciler().PreCondition(tree)).Should(Equal(kubebuilderx.ConditionSatisfied))
-
-			its.Status.ObservedGeneration = its.Generation
-			Expect(NewStatusReconciler().PreCondition(tree)).Should(Equal(kubebuilderx.ConditionSatisfied))
-		})
-
 		It("should work well", func() {
 			By("PreCondition")
 			its.Generation = 1

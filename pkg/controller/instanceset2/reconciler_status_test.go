@@ -1246,3 +1246,23 @@ func TestConfigObservationBeforeRevisionUpdate(t *testing.T) {
 		t.Fatalf("expected only the withdrawn hash to change before revision publication: %+v", its.Status)
 	}
 }
+
+func TestStatusDefersRuntimeUntilRevisionPublication(t *testing.T) {
+	its := revisionTestInstanceSet()
+	its.Status.ObservedGeneration = its.Generation - 1
+	tree := kubebuilderx.NewObjectTree()
+	tree.SetRoot(its)
+	if result := NewStatusReconciler().PreCondition(tree); result != kubebuilderx.ConditionSatisfied {
+		t.Fatalf("status reconciler rejected pending generation: %#v", result)
+	}
+	if _, err := NewStatusReconciler().Reconcile(tree); err != nil {
+		t.Fatal(err)
+	}
+	if len(its.Status.InstanceStatus) != 0 || len(its.Status.Conditions) != 0 {
+		t.Fatalf("published runtime status before revision update: %#v", its.Status)
+	}
+	its.Status.ObservedGeneration = its.Generation
+	if result := NewStatusReconciler().PreCondition(tree); result != kubebuilderx.ConditionSatisfied {
+		t.Fatalf("status reconciler did not accept the observed generation: %#v", result)
+	}
+}

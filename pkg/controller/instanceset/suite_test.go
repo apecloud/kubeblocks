@@ -48,6 +48,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
+	"github.com/apecloud/kubeblocks/pkg/kbagent"
 	testutil "github.com/apecloud/kubeblocks/pkg/testutil/k8s"
 	"github.com/apecloud/kubeblocks/pkg/testutil/k8s/mocks"
 )
@@ -278,11 +279,12 @@ func newDirectConfigFixture(t *testing.T, layout string) (*workloads.InstanceSet
 	intctrlutil.SupportResizeSubResource = func() (bool, error) { return false, nil }
 	t.Cleanup(func() { intctrlutil.SupportResizeSubResource = originalResizeSupport })
 	its := legacyInstanceStatusSet(2)
+	addConfigAgent(its)
 	its.Spec.FlatInstanceOrdinal = layout == "compressed flat"
 	its.Spec.PodManagementPolicy = apps.ParallelPodManagement
 	its.Spec.PodUpdatePolicy = kbappsv1.PreferInPlacePodUpdatePolicyType
 	its.Spec.PodUpgradePolicy = kbappsv1.PreferInPlacePodUpdatePolicyType
-	action := &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reload"}}}
+	action := &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reconfigure"}}}
 	its.Spec.LifecycleActions = &workloads.LifecycleActions{Switchover: action}
 	its.Spec.Configs = []workloads.ConfigTemplate{
 		{Name: "main", ConfigHash: ptr.To("global"), Volume: &workloads.ConfigVolumeBinding{VolumeName: "config", ConfigMapName: "main"}, Reconfigure: action, Parameters: map[string]string{"id": "global-main"}},
@@ -316,6 +318,7 @@ func newDirectConfigFixture(t *testing.T, layout string) (*workloads.InstanceSet
 	pods := map[string]*corev1.Pod{}
 	for _, obj := range tree.List(&corev1.Pod{}) {
 		pod := obj.(*corev1.Pod)
+		pod.Status.PodIP = "127.0.0.1"
 		pod.Status.Phase = corev1.PodRunning
 		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 		pods[pod.Name] = pod
@@ -377,4 +380,10 @@ func mutateDirectTemplate(t *testing.T, its *workloads.InstanceSet, tree *kubebu
 	}
 	mutate(&templates[0])
 	setDirectCompressedTemplate(t, its, tree, templates[0])
+}
+
+func addConfigAgent(its *workloads.InstanceSet) {
+	its.Spec.Template.Spec.Containers = append(its.Spec.Template.Spec.Containers, corev1.Container{
+		Name: kbagent.ContainerName, Image: "agent:v1", Ports: []corev1.ContainerPort{{Name: kbagent.DefaultHTTPPortName, ContainerPort: 3501}},
+	})
 }

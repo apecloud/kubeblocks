@@ -36,6 +36,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instancestatus"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
@@ -494,27 +495,27 @@ func setInstanceStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet
 	observations := make([]instancestatus.Observation, 0, len(pods))
 	roleMap := composeRoleMap(*its)
 	for _, pod := range pods {
-		observation, err := observePodRuntime(its, pod, roleMap)
+		var template *instancetemplate.InstanceTemplateExt
+		if _, active := desiredNames[pod.Name]; active && !stopped && isCreated(pod) {
+			template = nameToTemplateMap[pod.Name]
+		}
+		observation, err := observePodRuntime(its, pod, roleMap, template)
 		if err != nil {
 			return err
 		}
-		if observation.State == workloads.InstanceCurrentStatePresent && isCreated(pod) {
-			template := nameToTemplateMap[pod.Name]
-			if _, active := desiredNames[pod.Name]; !stopped && active && template != nil {
-				podApplied, err := isDesiredPodApplied(its, pod, template)
-				if err != nil {
-					return err
-				}
-				if previous := its.FindInstanceStatus(pod.Name); previous != nil {
-					observation.UpToDate = previous.UpToDate
-				}
-				pending, observed := hasPendingPVCExpansion(its.Name, pod.Name, template.VolumeClaimTemplates, pvcsByName)
-				if observed {
-					observation.UpToDate = !pending
-				}
-				observation.UpToDate = observation.UpToDate && podApplied &&
-					instancestatus.ConfigsApplied(template.Configs, observation.Configs)
+		if template != nil && observation.State == workloads.InstanceCurrentStatePresent {
+			podApplied, err := isDesiredPodApplied(its, pod, template)
+			if err != nil {
+				return err
 			}
+			pending, observed := hasPendingPVCExpansion(its.Name, pod.Name, template.VolumeClaimTemplates, pvcsByName)
+			if observed {
+				observation.UpToDate = !pending
+			} else if previous := its.FindInstanceStatus(pod.Name); previous != nil {
+				observation.UpToDate = previous.UpToDate
+			}
+			observation.UpToDate = observation.UpToDate && podApplied &&
+				instancestatus.ConfigsApplied(template.Configs, observation.Configs)
 		}
 		observations = append(observations, observation)
 	}
@@ -550,7 +551,8 @@ func setInstanceStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet
 	return nil
 }
 
-func observePodRuntime(its *workloads.InstanceSet, pod *corev1.Pod, roles map[string]workloads.ReplicaRole) (instancestatus.Observation, error) {
+func observePodRuntime(its *workloads.InstanceSet, pod *corev1.Pod, roles map[string]workloads.ReplicaRole,
+	template *instancetemplate.InstanceTemplateExt) (instancestatus.Observation, error) {
 	observation := instancestatus.Observation{
 		InstanceName: pod.Name,
 		State:        workloads.InstanceCurrentStatePresent,
@@ -569,13 +571,20 @@ func observePodRuntime(its *workloads.InstanceSet, pod *corev1.Pod, roles map[st
 			observation.Role = role.Name
 		}
 	}
-	configs, err := configsFromPod(pod)
+
+	var desired []workloads.ConfigTemplate
+	var previous []workloads.InstanceConfigStatus
+	if template != nil && len(template.Configs) > 0 {
+		desired = template.Configs
+		if status := its.FindInstanceStatus(pod.Name); status != nil {
+			previous = status.Configs
+		}
+	}
+	configs, err := workloadctrl.ConfigStatusFromPod(pod, desired, previous)
 	if err != nil && !isStopRequested(its) {
 		return observation, err
 	}
-	for _, config := range configs {
-		observation.Configs = append(observation.Configs, workloads.InstanceConfigStatus{Name: config.Name, ConfigHash: config.ConfigHash})
-	}
+	observation.Configs = configs
 	return observation, nil
 }
 

@@ -13967,12 +13967,34 @@ spec:
                       items:
                         properties:
                           configHash:
-                            description: Represents a checksum or hash of the config
-                              content.
+                            description: |-
+                              ConfigHash identifies the configuration observed as applied to the instance.
+                              It is omitted when the applied configuration cannot be confirmed.
                             type: string
                           name:
                             description: The name of the config.
                             type: string
+                          reconfigure:
+                            description: |-
+                              Reconfigure reports an error from the reconfigure action.
+                              Its absence alone does not indicate that the configuration has been applied.
+                            properties:
+                              configHash:
+                                description: ConfigHash identifies the target configuration
+                                  for the reconfigure action.
+                                type: string
+                              error:
+                                description: |-
+                                  Error is the error code of the reconfigure action.
+                                  Only "failed" confirms failure. Any other code indicates an unconfirmed outcome.
+                                type: string
+                              message:
+                                description: Message describes the error.
+                                type: string
+                            required:
+                            - configHash
+                            - error
+                            type: object
                         required:
                         - name
                         type: object

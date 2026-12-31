@@ -37,6 +37,7 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
 	"github.com/apecloud/kubeblocks/pkg/controller/revisionmap"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	"github.com/apecloud/kubeblocks/pkg/controller/workloads/instancestatus"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
@@ -451,7 +452,7 @@ func setInstanceStatus(tree *kubebuilderx.ObjectTree, its *workloads.InstanceSet
 				Ready:           intctrlutil.IsInstanceReady(inst),
 				Available:       available,
 				Failed:          meta.IsStatusConditionTrue(inst.Status.Conditions, string(workloads.InstanceFailure)),
-				Configs:         inst.Status.Configs,
+				Configs:         workloadctrl.ConfigStatusFromInstance(inst, desiredInstances[inst.Name]),
 				VolumeExpansion: inst.Status.VolumeExpansion,
 			}
 			if inst.Status.Ready {

@@ -582,22 +582,10 @@ var _ = Describe("Instance Controller", func() {
 		})
 
 		It("reconfigure", func() {
-			var (
-				reconfigure string
-				parameters  map[string]string
-			)
-			testapps.MockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
-				recorder.Action(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, req kbagentproto.ActionRequest) (kbagentproto.ActionResponse, error) {
-					if req.Action == "reconfigure" {
-						reconfigure = req.Action
-						parameters = req.Parameters
-					}
-					return kbagentproto.ActionResponse{}, nil
-				}).AnyTimes()
-			})
-			defer kbacli.UnsetMockClient()
+			calls := mockReconfigure(false)
 
 			createInstObj(instName, func(f *testapps.MockInstanceFactory) {
+				f.AddContainer(reconfigureAgentContainer())
 				f.AddConfigs(
 					workloads.ConfigTemplate{
 						Name:       "log",
@@ -611,6 +599,11 @@ var _ = Describe("Instance Controller", func() {
 			})
 
 			mockPodReady(instObj.Namespace, instObj.Name)
+			Eventually(testapps.CheckObj(&testCtx, instKey, func(g Gomega, inst *workloads.Instance) {
+				g.Expect(inst.Status.Ready).Should(BeTrue())
+				g.Expect(inst.Status.UpToDate).Should(BeTrue())
+			})).Should(Succeed())
+			Expect(calls).ShouldNot(Receive())
 
 			Expect(testapps.GetAndChangeObj(&testCtx, instKey, func(inst *workloads.Instance) {
 				inst.Spec.Configs[0].ConfigHash = ptr.To("abcdef")
@@ -618,10 +611,10 @@ var _ = Describe("Instance Controller", func() {
 				inst.Spec.Configs[0].Parameters = map[string]string{"foo": "bar"}
 			})()).Should(Succeed())
 
-			Eventually(func(g Gomega) {
-				g.Expect(reconfigure).Should(Equal("reconfigure"))
-				g.Expect(parameters).Should(HaveKeyWithValue("foo", "bar"))
-			}).Should(Succeed())
+			var call reconfigureCall
+			Eventually(calls).Should(Receive(&call))
+			Expect(call.request.Action).Should(Equal("reconfigure"))
+			Expect(call.request.Parameters).Should(HaveKeyWithValue("foo", "bar"))
 
 			podKey := instKey
 			Eventually(testapps.CheckObj(&testCtx, podKey, func(g Gomega, pod *corev1.Pod) {
@@ -692,25 +685,10 @@ var _ = Describe("Instance Controller", func() {
 		})
 
 		It("reconfigure and restart", func() {
-			var (
-				reconfigure          string
-				parameters           map[string]string
-				reconfigureTimestamp time.Time
-			)
-			testapps.MockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
-				recorder.Action(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, req kbagentproto.ActionRequest) (kbagentproto.ActionResponse, error) {
-					if req.Action == "reconfigure" {
-						reconfigure = req.Action
-						parameters = req.Parameters
-						reconfigureTimestamp = time.Now()
-						time.Sleep(1200 * time.Millisecond)
-					}
-					return kbagentproto.ActionResponse{}, nil
-				}).AnyTimes()
-			})
-			defer kbacli.UnsetMockClient()
+			calls := mockReconfigure(true)
 
 			createInstObj(instName, func(f *testapps.MockInstanceFactory) {
+				f.AddContainer(reconfigureAgentContainer())
 				f.AddConfigs(
 					workloads.ConfigTemplate{
 						Name:       "log",
@@ -724,6 +702,11 @@ var _ = Describe("Instance Controller", func() {
 			})
 
 			mockPodReady(instObj.Namespace, instObj.Name)
+			Eventually(testapps.CheckObj(&testCtx, instKey, func(g Gomega, inst *workloads.Instance) {
+				g.Expect(inst.Status.Ready).Should(BeTrue())
+				g.Expect(inst.Status.UpToDate).Should(BeTrue())
+			})).Should(Succeed())
+			Expect(calls).ShouldNot(Receive())
 			podKey := instKey
 			podObj := &corev1.Pod{}
 			Expect(k8sClient.Get(ctx, podKey, podObj)).Should(Succeed())
@@ -735,14 +718,14 @@ var _ = Describe("Instance Controller", func() {
 				inst.Spec.Configs[0].Parameters = map[string]string{"foo": "bar"}
 			})()).Should(Succeed())
 
-			Eventually(func(g Gomega) {
-				g.Expect(reconfigure).Should(Equal("reconfigure"))
-				g.Expect(parameters).Should(HaveKeyWithValue("foo", "bar"))
-			}).Should(Succeed())
+			var call reconfigureCall
+			Eventually(calls).Should(Receive(&call))
+			Expect(call.request.Action).Should(Equal("reconfigure"))
+			Expect(call.request.Parameters).Should(HaveKeyWithValue("foo", "bar"))
 
 			Eventually(testapps.CheckObj(&testCtx, podKey, func(g Gomega, pod *corev1.Pod) {
 				g.Expect(pod.UID).ShouldNot(Equal(podObj.UID))
-				g.Expect(pod.CreationTimestamp.Time.After(reconfigureTimestamp)).Should(BeTrue())
+				g.Expect(pod.CreationTimestamp.Time.After(call.started)).Should(BeTrue())
 				expectConfigHashAnnotation(g, pod, map[string]string{
 					"log":    "abcdef",
 					"server": "123456",
@@ -784,6 +767,7 @@ func mockPodStatusReady(namespace, podName string, readyTime metav1.Time) {
 	}
 	Eventually(testapps.CheckObjExists(&testCtx, podKey, &corev1.Pod{}, true)).Should(Succeed())
 	Eventually(testapps.GetAndChangeObjStatus(&testCtx, podKey, func(pod *corev1.Pod) {
+		pod.Status.PodIP = "127.0.0.1"
 		pod.Status.Phase = corev1.PodRunning
 		pod.Status.Conditions = []corev1.PodCondition{
 			{
@@ -1143,7 +1127,7 @@ func TestInstanceStopSkipsUpdateActionsAndPreservesRevision(t *testing.T) {
 	got.Spec.Stop = ptr.To(true)
 	got.Spec.Template.Spec.DNSPolicy = corev1.DNSClusterFirstWithHostNet
 	got.Spec.Configs[0].ConfigHash = ptr.To("new")
-	got.Spec.Configs[0].Reconfigure = &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reload-config"}}}
+	got.Spec.Configs[0].Reconfigure = &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reconfigure"}}}
 	got.Generation++
 	if err := cli.Update(context.Background(), got); err != nil {
 		t.Fatal(err)

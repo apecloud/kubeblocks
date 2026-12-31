@@ -21,6 +21,10 @@ package lifecycle
 
 import (
 	"errors"
+	"slices"
+	"strings"
+
+	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
 )
 
 var (
@@ -44,19 +48,35 @@ func IgnoreNotDefined(err error) error {
 
 type actionError struct {
 	error
+	code    string
 	message string
 }
 
 func (e *actionError) Unwrap() error { return e.error }
 
+// ActionErrorDetails preserves a single agent response. For aggregated failures
+// it returns the common code (unknown if mixed or missing) and joins agent messages.
+func ActionErrorDetails(err error) (code, message string) {
+	var aggregate *actionAggregateError
+	if errors.As(err, &aggregate) {
+		return aggregate.details()
+	}
+	return singleActionErrorDetails(err)
+}
+
+func singleActionErrorDetails(err error) (code, message string) {
+	var result *actionError
+	if errors.As(err, &result) {
+		return result.code, result.message
+	}
+	return "", ""
+}
+
 // ActionMessage returns the agent's message for a single action error.
 // The action defines its contents. Callers must decide whether to display it.
 func ActionMessage(err error) string {
-	var result *actionError
-	if errors.As(err, &result) {
-		return result.message
-	}
-	return ""
+	_, message := singleActionErrorDetails(err)
+	return message
 }
 
 // IsActionFailure reports whether err contains at least one real action
@@ -96,6 +116,29 @@ func newActionAggregateError(errs []error) error {
 
 func (e *actionAggregateError) Error() string {
 	return errors.Join(e.errs...).Error()
+}
+
+func (e *actionAggregateError) details() (string, string) {
+	var code string
+	var messages []string
+	for _, err := range e.errs {
+		if !IsActionFailure(err) {
+			continue
+		}
+		childCode, message := singleActionErrorDetails(err)
+		if childCode == "" || (code != "" && code != childCode) {
+			code = proto.Error2Type(proto.ErrUnknown)
+		} else {
+			code = childCode
+		}
+		if message != "" {
+			messages = append(messages, message)
+		}
+	}
+	// Pod iteration order can change between reconciles. Keep the same
+	// diagnostics stable without changing the order of action execution.
+	slices.Sort(messages)
+	return code, strings.Join(messages, "\n")
 }
 
 func (e *actionAggregateError) Is(target error) bool {

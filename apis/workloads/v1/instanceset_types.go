@@ -784,10 +784,37 @@ type InstanceConfigStatus struct {
 	// +kubebuilder:validation:Required
 	Name string `json:"name"`
 
-	// Represents a checksum or hash of the config content.
+	// ConfigHash identifies the configuration observed as applied to the instance.
+	// It is omitted when the applied configuration cannot be confirmed.
 	//
 	// +optional
 	ConfigHash *string `json:"configHash,omitempty"`
+
+	// Reconfigure reports an error from the reconfigure action.
+	// Its absence alone does not indicate that the configuration has been applied.
+	//
+	// +optional
+	Reconfigure *ReconfigureStatus `json:"reconfigure,omitempty"`
+}
+
+// ReconfigureStatus describes a reconfigure error for one instance configuration.
+type ReconfigureStatus struct {
+	// ConfigHash identifies the target configuration for the reconfigure action.
+	ConfigHash string `json:"configHash"`
+
+	// Error is the error code of the reconfigure action.
+	// Only "failed" confirms failure. Any other code indicates an unconfirmed outcome.
+	Error string `json:"error"`
+
+	// Message describes the error.
+	//
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
+// IsFailed reports whether the reconfigure action explicitly failed.
+func (s *ReconfigureStatus) IsFailed() bool {
+	return s != nil && s.Error == "failed"
 }
 
 // InstanceTemplateStatus aggregates the status of replicas for each InstanceTemplate

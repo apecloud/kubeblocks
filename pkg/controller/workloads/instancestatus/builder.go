@@ -67,7 +67,7 @@ func ConfigsApplied(desired []workloads.ConfigTemplate, observed []workloads.Ins
 	for _, config := range desired {
 		found := false
 		for _, status := range observed {
-			if status.Name == config.Name && ptr.Deref(status.ConfigHash, "") == ptr.Deref(config.ConfigHash, "") {
+			if status.Name == config.Name && status.ConfigHash != nil && *status.ConfigHash == ptr.Deref(config.ConfigHash, "") {
 				found = true
 				break
 			}
@@ -249,11 +249,8 @@ func copyConfigs(configs []workloads.InstanceConfigStatus) []workloads.InstanceC
 		return nil
 	}
 	result := make([]workloads.InstanceConfigStatus, len(configs))
-	copy(result, configs)
 	for i := range result {
-		if configs[i].ConfigHash != nil {
-			result[i].ConfigHash = ptr.To(*configs[i].ConfigHash)
-		}
+		configs[i].DeepCopyInto(&result[i])
 	}
 	return result
 }

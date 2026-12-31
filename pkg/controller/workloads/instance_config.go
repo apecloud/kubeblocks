@@ -1,0 +1,343 @@
+/*
+Copyright (C) 2022-2026 ApeCloud Co., Ltd
+
+This file is part of KubeBlocks project
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+package workloads
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
+
+	kbappsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
+	workloadsv1 "github.com/apecloud/kubeblocks/apis/workloads/v1"
+	"github.com/apecloud/kubeblocks/pkg/constant"
+	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
+	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
+	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
+	kbagt "github.com/apecloud/kubeblocks/pkg/kbagent"
+	"github.com/apecloud/kubeblocks/pkg/kbagent/proto"
+)
+
+// InitPodConfigHashes initializes the applied hashes on a desired Pod.
+func InitPodConfigHashes(configs []workloadsv1.ConfigTemplate, pod *corev1.Pod) error {
+	if len(configs) == 0 {
+		return nil
+	}
+	hashes := make(map[string]string, len(configs))
+	for _, config := range configs {
+		hashes[config.Name] = ptr.Deref(config.ConfigHash, "")
+	}
+	return writeConfigHashes(pod, hashes)
+}
+
+func writeConfigHashes(pod *corev1.Pod, hashes map[string]string) error {
+	data, err := json.Marshal(hashes)
+	if err != nil {
+		return err
+	}
+	if pod.Annotations == nil {
+		pod.Annotations = make(map[string]string)
+	}
+	pod.Annotations[constant.CMInsConfigurationHashLabelKey] = string(data)
+	return nil
+}
+
+func readConfigHashes(pod *corev1.Pod) (map[string]string, error) {
+	var hashes map[string]string
+	if raw := pod.Annotations[constant.CMInsConfigurationHashLabelKey]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), &hashes); err != nil {
+			return nil, err
+		}
+	}
+	if hashes == nil {
+		hashes = make(map[string]string)
+	}
+	return hashes, nil
+}
+
+// Withdraw both the Pod hashes and their status observations before the first
+// action, since a batch can fail after changing some values.
+func invalidateConfigHashes(hashes map[string]string, configs []workloadsv1.ConfigTemplate, observed *[]workloadsv1.InstanceConfigStatus) bool {
+	before := len(hashes)
+	for _, config := range configs {
+		if hasSyncReconfigureExec(config) {
+			delete(hashes, config.Name)
+		}
+	}
+	if len(hashes) == before {
+		return false
+	}
+	if observed != nil {
+		*observed = slices.DeleteFunc(*observed, func(status workloadsv1.InstanceConfigStatus) bool {
+			_, applied := hashes[status.Name]
+			return status.ConfigHash != nil && !applied
+		})
+	}
+	return true
+}
+
+// ConfigStatusFromPod reports applied hashes and retains a current reconfigure
+// error only while the Pod has no applied hash for that configuration.
+func ConfigStatusFromPod(pod *corev1.Pod, desired []workloadsv1.ConfigTemplate,
+	previous []workloadsv1.InstanceConfigStatus) ([]workloadsv1.InstanceConfigStatus, error) {
+	hashes, err := readConfigHashes(pod)
+	if err != nil {
+		return nil, err
+	}
+	var configs []workloadsv1.InstanceConfigStatus
+	for name, hash := range hashes {
+		configs = append(configs, workloadsv1.InstanceConfigStatus{Name: name, ConfigHash: ptr.To(hash)})
+	}
+	for _, status := range previous {
+		if _, applied := hashes[status.Name]; !applied && isCurrentReconfigureError(desired, status) {
+			configs = append(configs, status)
+		}
+	}
+	sortConfigStatuses(configs)
+	return configs, nil
+}
+
+// ConfigsToUpdate returns configurations whose applied hash is missing or differs from the desired hash.
+func ConfigsToUpdate(desired []workloadsv1.ConfigTemplate, pod *corev1.Pod) ([]workloadsv1.ConfigTemplate, error) {
+	if len(desired) == 0 {
+		return nil, nil
+	}
+	hashes, err := readConfigHashes(pod)
+	if err != nil {
+		return nil, err
+	}
+	var pending []workloadsv1.ConfigTemplate
+	for _, config := range desired {
+		if hash, ok := hashes[config.Name]; !ok || hash != ptr.Deref(config.ConfigHash, "") {
+			pending = append(pending, config)
+		}
+	}
+	return pending, nil
+}
+
+// ConfigsRequireRestart reports pending configurations that require Pod replacement.
+func ConfigsRequireRestart(configs []workloadsv1.ConfigTemplate, pod *corev1.Pod) (bool, []string, error) {
+	pending, err := ConfigsToUpdate(configs, pod)
+	if err != nil {
+		return false, nil, err
+	}
+	var names []string
+	for _, config := range pending {
+		if ptr.Deref(config.Restart, false) {
+			names = append(names, config.Name)
+		}
+	}
+	return len(names) > 0, names, nil
+}
+
+type reconfigureLifecycleFactory func(*kbappsv1.Action) (lifecycle.Lifecycle, error)
+
+func hasSyncReconfigureExec(config workloadsv1.ConfigTemplate) bool {
+	action := config.Reconfigure
+	return action != nil && action.Exec != nil && !action.NonBlocking
+}
+
+// ExecuteReconfigureActions executes pending configuration actions in spec order.
+// It withdraws affected hashes before synchronous Exec and publishes them on
+// success for in-place updates. A replacement Pod starts with the desired hashes.
+func ExecuteReconfigureActions(tree *kubebuilderx.ObjectTree, pod *corev1.Pod, pending []workloadsv1.ConfigTemplate,
+	recreate bool, observed *[]workloadsv1.InstanceConfigStatus, newLifecycle reconfigureLifecycleFactory) (kubebuilderx.Result, error) {
+	batch, hasSyncExec := selectReconfigureBatch(pending, recreate)
+	var hashes map[string]string
+	if hasSyncExec {
+		var err error
+		hashes, err = readConfigHashes(pod)
+		if err != nil {
+			return kubebuilderx.Continue, err
+		}
+		if invalidateConfigHashes(hashes, batch, observed) {
+			return updateConfigHashesAndRequeue(tree, pod, hashes)
+		}
+	}
+
+	for _, config := range batch {
+		if config.Reconfigure == nil {
+			continue
+		}
+		res, err := executeReconfigureAction(tree, pod, config, recreate, observed, newLifecycle)
+		if err != nil || res != kubebuilderx.Continue {
+			return res, err
+		}
+	}
+
+	// Publishing hashes on an old Pod could cancel a policy-required replacement.
+	if recreate || !hasSyncExec {
+		return kubebuilderx.Continue, nil
+	}
+	for _, config := range batch {
+		hashes[config.Name] = ptr.Deref(config.ConfigHash, "")
+	}
+	return updateConfigHashesAndRequeue(tree, pod, hashes)
+}
+
+// Commit each in-place synchronous Exec before processing the next configuration.
+// All actions preceding a replacement must finish in the pass that deletes the Pod.
+func selectReconfigureBatch(pending []workloadsv1.ConfigTemplate, recreate bool) ([]workloadsv1.ConfigTemplate, bool) {
+	for i, config := range pending {
+		if hasSyncReconfigureExec(config) {
+			if recreate {
+				return pending, true
+			}
+			return pending[:i+1], true
+		}
+	}
+	return pending, false
+}
+
+func executeReconfigureAction(tree *kubebuilderx.ObjectTree, pod *corev1.Pod, config workloadsv1.ConfigTemplate,
+	recreate bool, observed *[]workloadsv1.InstanceConfigStatus, newLifecycle reconfigureLifecycleFactory) (kubebuilderx.Result, error) {
+	if !hasSyncReconfigureExec(config) {
+		err := invokeReconfigureViaLifecycle(tree, config, newLifecycle)
+		if errors.Is(err, lifecycle.ErrPreconditionFailed) {
+			return kubebuilderx.Continue, intctrlutil.NewDelayedRequeueError(time.Second,
+				fmt.Sprintf("replicas not up-to-date when reconfiguring: %s", err.Error()))
+		}
+		if errors.Is(err, lifecycle.ErrActionNotDefined) {
+			return kubebuilderx.Continue, nil
+		}
+		return kubebuilderx.Continue, err
+	}
+
+	// Lifecycle skips Pods without an agent. Allow a planned replacement to
+	// install the agent, but never confirm a skipped in-place action.
+	if _, err := intctrlutil.GetPortByName(*pod, kbagt.ContainerName, kbagt.DefaultHTTPPortName); err != nil {
+		if recreate {
+			return kubebuilderx.Continue, nil
+		}
+		return kubebuilderx.RetryAfter(time.Second), nil
+	}
+	if pod.Status.PodIP == "" {
+		return kubebuilderx.RetryAfter(time.Second), nil
+	}
+	err := invokeReconfigureViaLifecycle(tree, config, newLifecycle)
+	if !lifecycle.IsActionFailure(err) && (errors.Is(err, lifecycle.ErrPreconditionFailed) ||
+		errors.Is(err, lifecycle.ErrActionInProgress) || errors.Is(err, lifecycle.ErrActionBusy)) {
+		return kubebuilderx.RetryAfter(time.Second), nil
+	}
+	if observed != nil {
+		updateReconfigureError(observed, config, err)
+	}
+	if err != nil {
+		// Returning the action error would discard the status change at Commit.
+		return kubebuilderx.RetryAfter(5 * time.Second), nil
+	}
+	return kubebuilderx.Continue, nil
+}
+
+func updateConfigHashesAndRequeue(tree *kubebuilderx.ObjectTree, pod *corev1.Pod, hashes map[string]string) (kubebuilderx.Result, error) {
+	updated := pod.DeepCopy()
+	if err := writeConfigHashes(updated, hashes); err != nil {
+		return kubebuilderx.Continue, err
+	}
+	return kubebuilderx.RetryAfter(0), tree.Update(updated)
+}
+
+func invokeReconfigureViaLifecycle(tree *kubebuilderx.ObjectTree, config workloadsv1.ConfigTemplate, newLifecycle reconfigureLifecycleFactory) error {
+	lfa, err := newLifecycle(config.Reconfigure)
+	if err != nil {
+		return err
+	}
+	opts := reconfigureOptions(config)
+	if config.ReconfigureActionName == "" {
+		return lfa.Reconfigure(tree.Context, nil, opts, config.Parameters)
+	}
+	return lfa.UserDefined(tree.Context, nil, opts, config.ReconfigureActionName, config.Reconfigure, config.Parameters)
+}
+
+func reconfigureOptions(config workloadsv1.ConfigTemplate) *lifecycle.Options {
+	if len(config.ReconfigureArgs) == 0 {
+		return nil
+	}
+	return &lifecycle.Options{Arguments: config.ReconfigureArgs}
+}
+
+// ConfigStatusFromInstance keeps observed hashes and only errors for the desired target.
+func ConfigStatusFromInstance(inst, desired *workloadsv1.Instance) []workloadsv1.InstanceConfigStatus {
+	if intctrlutil.IsInstanceTerminating(inst) {
+		return nil
+	}
+	var result []workloadsv1.InstanceConfigStatus
+	for _, status := range inst.Status.Configs {
+		if status.Reconfigure == nil || (desired != nil && isCurrentReconfigureError(desired.Spec.Configs, status)) {
+			result = append(result, status)
+		}
+	}
+	return result
+}
+
+func isCurrentReconfigureError(desired []workloadsv1.ConfigTemplate, status workloadsv1.InstanceConfigStatus) bool {
+	if status.Reconfigure == nil {
+		return false
+	}
+	for _, config := range desired {
+		if config.Name == status.Name {
+			return hasSyncReconfigureExec(config) && status.Reconfigure.ConfigHash == ptr.Deref(config.ConfigHash, "")
+		}
+	}
+	return false
+}
+
+func sortConfigStatuses(statuses []workloadsv1.InstanceConfigStatus) {
+	slices.SortFunc(statuses, func(a, b workloadsv1.InstanceConfigStatus) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+}
+
+func updateReconfigureError(observed *[]workloadsv1.InstanceConfigStatus, config workloadsv1.ConfigTemplate, err error) {
+	if err == nil {
+		// A later action may still block replacement. Clear this error without
+		// publishing a hash before the replacement Pod exists.
+		*observed = slices.DeleteFunc(*observed, func(status workloadsv1.InstanceConfigStatus) bool {
+			return status.Name == config.Name && status.Reconfigure != nil
+		})
+		return
+	}
+	entry := workloadsv1.InstanceConfigStatus{Name: config.Name, Reconfigure: reconfigureErrorStatus(config.ConfigHash, err)}
+	for i := range *observed {
+		if (*observed)[i].Name == config.Name {
+			(*observed)[i] = entry
+			return
+		}
+	}
+	*observed = append(*observed, entry)
+	sortConfigStatuses(*observed)
+}
+
+func reconfigureErrorStatus(configHash *string, err error) *workloadsv1.ReconfigureStatus {
+	code, message := lifecycle.ActionErrorDetails(err)
+	if code == "" {
+		code = proto.Error2Type(proto.ErrUnknown)
+	}
+	return &workloadsv1.ReconfigureStatus{
+		ConfigHash: ptr.Deref(configHash, ""),
+		Error:      code,
+		Message:    message,
+	}
+}

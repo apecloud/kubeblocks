@@ -164,33 +164,38 @@ var _ = Describe("lifecycle", func() {
 		kbacli.UnsetMockClient()
 	})
 
-	It("extracts only the diagnostic without changing the action error", func() {
-		result := &actionError{error: ErrActionFailed, message: "sql_mode: rejected"}
-		wrapped := fmt.Errorf("internal detail: %w", result)
-		Expect(errors.Is(wrapped, ErrActionFailed)).To(BeTrue())
-		Expect(ActionMessage(wrapped)).To(Equal("sql_mode: rejected"))
-		Expect(ActionMessage(nil)).To(BeEmpty())
-		Expect(ActionMessage(fmt.Errorf("raw: %w", ErrActionFailed))).To(BeEmpty())
-		Expect(ActionMessage(newActionAggregateError([]error{result, ErrActionTimedOut}))).To(BeEmpty())
+	It("does not infer agent details from a local error", func() {
+		for _, err := range []error{nil, fmt.Errorf("raw: %w", ErrActionFailed)} {
+			code, message := ActionErrorDetails(err)
+			Expect(code).To(BeEmpty())
+			Expect(message).To(BeEmpty())
+			Expect(ActionMessage(err)).To(BeEmpty())
+		}
 	})
 
-	DescribeTable("keeps agent messages separate from lifecycle context", func(spec *appsv1.Action, kind string, want error) {
+	DescribeTable("preserves agent error details separately from lifecycle context", func(spec *appsv1.Action, kind string, want error) {
+		const diagnostic = " agent message\n"
 		pods[0].Name = "demo-0"
 		lfa, err := New(namespace, clusterName, compName, lifecycleActions, nil, nil, pods)
 		Expect(err).NotTo(HaveOccurred())
 		mockKBAgentClient(func(r *kbacli.MockClientMockRecorder) {
 			r.Action(gomock.Any(), gomock.Any()).Return(proto.ActionResponse{
-				Error: kind, Message: "agent message",
+				Error: kind, Message: diagnostic,
 			}, nil).Times(1)
 		})
 		err = lfa.UserDefined(ctx, nil, &Options{TargetPodName: pods[0].Name}, "backup", spec, nil)
-		Expect(errors.Is(err, want)).To(BeTrue())
-		Expect(ActionMessage(err)).To(Equal("agent message"))
+		wrapped := fmt.Errorf("internal detail: %w", err)
+		Expect(errors.Is(wrapped, want)).To(BeTrue())
+		code, message := ActionErrorDetails(wrapped)
+		Expect(code).To(Equal(kind))
+		Expect(message).To(Equal(diagnostic))
+		Expect(ActionMessage(err)).To(Equal(diagnostic))
 		Expect(err.Error()).To(ContainSubstring("demo-0"))
 	},
 		Entry("Exec", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "failed", ErrActionFailed),
 		Entry("HTTP", &appsv1.Action{HTTP: &appsv1.HTTPAction{}}, "unknown", proto.ErrUnknown),
 		Entry("gRPC", &appsv1.Action{GRPC: &appsv1.GRPCAction{}}, "timedOut", ErrActionTimedOut),
+		Entry("bad request", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "badRequest", ErrActionInternalError),
 		Entry("internal", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "internalError", ErrActionInternalError),
 		Entry("unrecognized", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "unexpected", proto.ErrUnknown),
 		Entry("in progress", &appsv1.Action{Exec: &appsv1.ExecAction{}}, "inProgress", ErrActionInProgress),
@@ -209,6 +214,9 @@ var _ = Describe("lifecycle", func() {
 		err = lfa.Reconfigure(ctx, nil, nil, nil)
 		Expect(err).To(HaveOccurred())
 		Expect(errors.Is(err, ErrActionFailed)).To(BeFalse())
+		code, message := ActionErrorDetails(err)
+		Expect(code).To(BeEmpty())
+		Expect(message).To(BeEmpty())
 		Expect(ActionMessage(err)).To(BeEmpty())
 	})
 
@@ -691,7 +699,11 @@ var _ = Describe("lifecycle", func() {
 					return proto.ActionResponse{Error: proto.Error2Type(proto.ErrResultNotFound)}, nil
 				}).Times(1)
 			})
-			Expect(errors.Is(lfa.PostProvision(ctx, reader, &Options{Query: true}), ErrActionResultNotFound)).Should(BeTrue())
+			err = lfa.PostProvision(ctx, reader, &Options{Query: true})
+			Expect(errors.Is(err, ErrActionResultNotFound)).Should(BeTrue())
+			code, message := ActionErrorDetails(err)
+			Expect(code).To(Equal(proto.Error2Type(proto.ErrResultNotFound)))
+			Expect(message).To(BeEmpty())
 			Expect(errors.Is(lfa.PostProvision(ctx, reader, nil), ErrPreconditionFailed)).Should(BeTrue())
 		})
 
@@ -955,7 +967,7 @@ var _ = Describe("lifecycle", func() {
 				recorder.Action(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, req proto.ActionRequest) (proto.ActionResponse, error) {
 					callCount++
 					if callCount == 1 {
-						return proto.ActionResponse{Error: proto.Error2Type(proto.ErrInProgress)}, nil
+						return proto.ActionResponse{Error: proto.Error2Type(proto.ErrInProgress), Message: "pending"}, nil
 					}
 					return proto.ActionResponse{Error: proto.Error2Type(proto.ErrBusy)}, nil
 				}).Times(2)
@@ -965,6 +977,10 @@ var _ = Describe("lifecycle", func() {
 			Expect(err).ShouldNot(BeNil())
 			Expect(errors.Is(err, ErrActionInProgress)).Should(BeTrue())
 			Expect(errors.Is(err, ErrActionBusy)).Should(BeTrue())
+			code, message := ActionErrorDetails(err)
+			Expect(code).To(BeEmpty())
+			Expect(message).To(BeEmpty())
+			Expect(ActionMessage(err)).To(BeEmpty())
 			Expect(err.Error()).Should(ContainSubstring("pod-0"))
 			Expect(err.Error()).Should(ContainSubstring("pod-1"))
 			Expect(callCount).Should(Equal(2))

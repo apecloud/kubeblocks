@@ -46,18 +46,6 @@ var _ = Describe("revision update reconciler test", func() {
 	})
 
 	Context("PreCondition & Reconcile", func() {
-		It("keeps instance status behind revision publication", func() {
-			its.Generation = 2
-			its.Status.ObservedGeneration = 1
-			tree := kubebuilderx.NewObjectTree()
-			tree.SetRoot(its)
-			Expect(NewStatusReconciler().PreCondition(tree)).Should(Equal(kubebuilderx.ConditionUnsatisfied))
-			Expect(NewRevisionUpdateReconciler().PreCondition(tree)).Should(Equal(kubebuilderx.ConditionSatisfied))
-
-			its.Status.ObservedGeneration = its.Generation
-			Expect(NewStatusReconciler().PreCondition(tree)).Should(Equal(kubebuilderx.ConditionSatisfied))
-		})
-
 		It("should work well", func() {
 			By("PreCondition")
 			its.Generation = 1
@@ -192,9 +180,6 @@ func TestRevisionUpdateInvalidatesOnlyAffectedLegacyInstances(t *testing.T) {
 			its.Generation++
 			tt.mutate(its)
 
-			if NewStatusReconciler().PreCondition(tree) != kubebuilderx.ConditionUnsatisfied {
-				t.Fatal("status reconciler must remain before revision update and wait for the new generation target")
-			}
 			if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
 				t.Fatal(err)
 			}
@@ -225,9 +210,6 @@ func TestRevisionUpdateInvalidatesMissingLegacyPod(t *testing.T) {
 	its.Generation++
 	its.Spec.Instances[0].Resources = &corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
-	}
-	if NewStatusReconciler().PreCondition(tree) != kubebuilderx.ConditionUnsatisfied {
-		t.Fatal("status reconciler must wait for revision publication")
 	}
 	if _, err := NewRevisionUpdateReconciler().Reconcile(tree); err != nil {
 		t.Fatal(err)

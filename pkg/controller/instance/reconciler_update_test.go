@@ -21,7 +21,6 @@ package instance
 
 import (
 	"context"
-	"errors"
 	"reflect"
 	"testing"
 
@@ -36,27 +35,29 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/controller/builder"
 	"github.com/apecloud/kubeblocks/pkg/controller/kubebuilderx"
 	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
+	workloadctrl "github.com/apecloud/kubeblocks/pkg/controller/workloads"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
+	"github.com/apecloud/kubeblocks/pkg/kbagent"
 )
 
 func TestInstanceConfigUpdateRouting(t *testing.T) {
 	for _, tc := range []struct {
 		name                                        string
 		changeSource, addMount, restart, injectedCM bool
-		reloadErr                                   error
+		reconfigureErr                              error
 	}{
 		{name: "source switch", changeSource: true},
 		{name: "added mount", addMount: true},
-		{name: "same mount reload"},
-		{name: "same mount reload before restart", restart: true},
-		{name: "failed reload retains hash", reloadErr: errors.New("reload failed")},
+		{name: "reconfigure on the same mount"},
+		{name: "reconfigure on the same mount before restart", restart: true},
+		{name: "failed reconfigure action leaves hash absent", reconfigureErr: lifecycle.ErrActionFailed},
 		{name: "injected old-only ConfigMap", injectedCM: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inst, pod, tree, spy := newInstanceConfigUpdateFixture(t)
 			inst.Spec.Configs[0].ConfigHash = ptr.To("desired-hash")
 			inst.Spec.Configs[0].Restart = ptr.To(tc.restart)
-			spy.reloadErr = tc.reloadErr
+			spy.reconfigureErr = tc.reconfigureErr
 			if tc.changeSource {
 				inst.Spec.Template.Spec.Volumes[0].ConfigMap.Name = "desired-config"
 				inst.Spec.Configs[0].Volume.ConfigMapName = "desired-config"
@@ -72,16 +73,23 @@ func TestInstanceConfigUpdateRouting(t *testing.T) {
 			origSupportResize := intctrlutil.SupportResizeSubResource
 			intctrlutil.SupportResizeSubResource = func() (bool, error) { return false, nil }
 			t.Cleanup(func() { intctrlutil.SupportResizeSubResource = origSupportResize })
-			_, err := NewUpdateReconciler().Reconcile(tree)
-			if !errors.Is(err, tc.reloadErr) {
-				t.Fatalf("Reconcile() error = %v, want %v", err, tc.reloadErr)
+			if _, err := NewUpdateReconciler().Reconcile(tree); err != nil {
+				t.Fatal(err)
+			}
+			if !mountChanged {
+				if len(spy.configs) != 0 {
+					t.Fatal("action ran before invalidation")
+				}
+				if _, err := NewUpdateReconciler().Reconcile(tree); err != nil {
+					t.Fatal(err)
+				}
 			}
 			var wantCalls []string
 			if !mountChanged {
 				wantCalls = []string{"main"}
 			}
 			if !reflect.DeepEqual(spy.configs, wantCalls) {
-				t.Fatalf("reloads = %v, want %v", spy.configs, wantCalls)
+				t.Fatalf("reconfigure calls = %v, want %v", spy.configs, wantCalls)
 			}
 			pods := tree.List(&corev1.Pod{})
 			if mountChanged || tc.restart {
@@ -102,13 +110,16 @@ func TestInstanceConfigUpdateRouting(t *testing.T) {
 				t.Fatalf("expected same Pod without switchover, Pods=%v, switchover=%d", pods, spy.switchoverCalls)
 			}
 			updated := pods[0].(*corev1.Pod)
-			wantHash := "desired-hash"
-			if tc.reloadErr != nil {
-				wantHash = "old-hash"
+			configs, err := workloadctrl.ConfigStatusFromPod(updated, nil, nil)
+			if err != nil {
+				t.Fatal(err)
 			}
-			configs, err := configsFromPod(updated)
-			if err != nil || len(configs) != 1 || ptr.Deref(configs[0].ConfigHash, "") != wantHash {
-				t.Fatalf("updated Pod configs = %#v, %v; want %q", configs, err, wantHash)
+			if tc.reconfigureErr != nil {
+				if len(configs) != 0 || len(inst.Status.Configs) != 1 || inst.Status.Configs[0].Reconfigure == nil {
+					t.Fatalf("hashes after reconfigure failure %v, status %v", configs, inst.Status.Configs)
+				}
+			} else if len(configs) != 1 || ptr.Deref(configs[0].ConfigHash, "") != "desired-hash" {
+				t.Fatalf("updated Pod configs = %#v", configs)
 			}
 			if tc.injectedCM && len(updated.Spec.Volumes) != 2 {
 				t.Fatal("metadata update removed injected ConfigMap volume")
@@ -145,7 +156,7 @@ func TestInstanceConfigMountUpdateRestrictions(t *testing.T) {
 				t.Fatalf("Reconcile() error = %v", err)
 			}
 			if len(tree.List(&corev1.Pod{})) != 1 || spy.switchoverCalls != 0 || len(spy.configs) != 0 {
-				t.Fatalf("restriction allowed update, Pods=%d, switchover=%d, reloads=%v", len(tree.List(&corev1.Pod{})), spy.switchoverCalls, spy.configs)
+				t.Fatalf("restriction allowed update, Pods=%d, switchover=%d, reconfigure calls=%v", len(tree.List(&corev1.Pod{})), spy.switchoverCalls, spy.configs)
 			}
 			if meta.IsStatusConditionTrue(inst.Status.Conditions, string(workloads.InstanceUpdateRestricted)) != tc.blocked {
 				t.Fatalf("update restriction condition = %v, want blocked=%v", inst.Status.Conditions, tc.blocked)
@@ -158,9 +169,11 @@ func TestInstanceMixedConfigUpdateRouting(t *testing.T) {
 	for _, tc := range []struct {
 		name                            string
 		switchedRestart, mountedRestart bool
+		grpc                            bool
 		updatePolicy, upgradePolicy     workloads.PodUpdatePolicyType
 	}{
-		{name: "reload unchanged mount", updatePolicy: kbappsv1.PreferInPlacePodUpdatePolicyType, upgradePolicy: kbappsv1.PreferInPlacePodUpdatePolicyType},
+		{name: "gRPC reconfigure on unchanged mount", grpc: true, updatePolicy: kbappsv1.PreferInPlacePodUpdatePolicyType, upgradePolicy: kbappsv1.PreferInPlacePodUpdatePolicyType},
+		{name: "reconfigure on unchanged mount", updatePolicy: kbappsv1.PreferInPlacePodUpdatePolicyType, upgradePolicy: kbappsv1.PreferInPlacePodUpdatePolicyType},
 		{name: "switched config cannot select strict restart policy", switchedRestart: true, updatePolicy: kbappsv1.StrictInPlacePodUpdatePolicyType, upgradePolicy: kbappsv1.PreferInPlacePodUpdatePolicyType},
 		{name: "mounted config restart precedes strict upgrade policy", mountedRestart: true, updatePolicy: kbappsv1.PreferInPlacePodUpdatePolicyType, upgradePolicy: kbappsv1.StrictInPlacePodUpdatePolicyType},
 	} {
@@ -172,11 +185,15 @@ func TestInstanceMixedConfigUpdateRouting(t *testing.T) {
 			inst.Spec.Template.Spec.Containers[0].VolumeMounts = append(inst.Spec.Template.Spec.Containers[0].VolumeMounts, mount)
 			pod.Spec.Volumes = append(pod.Spec.Volumes, volume)
 			pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, mount)
+			action := inst.Spec.Configs[0].Reconfigure
+			if tc.grpc {
+				action = &kbappsv1.Action{GRPC: &kbappsv1.GRPCAction{Port: "50051", Service: "config", Method: "Reconfigure"}}
+			}
 			inst.Spec.Configs = append(inst.Spec.Configs, workloads.ConfigTemplate{
-				Name: "aux", ConfigHash: ptr.To("old-aux"), Reconfigure: &kbappsv1.Action{}, Parameters: map[string]string{"id": "aux"},
+				Name: "aux", ConfigHash: ptr.To("old-aux"), Reconfigure: action, Parameters: map[string]string{"id": "aux"},
 				Volume: &workloads.ConfigVolumeBinding{VolumeName: "aux", ConfigMapName: "aux-config"},
 			})
-			if err := configsToPod(inst.Spec.Configs, pod); err != nil {
+			if err := workloadctrl.InitPodConfigHashes(inst.Spec.Configs, pod); err != nil {
 				t.Fatal(err)
 			}
 			inst.Spec.Configs[0].ConfigHash = ptr.To("desired-main")
@@ -191,8 +208,21 @@ func TestInstanceMixedConfigUpdateRouting(t *testing.T) {
 			if _, err := NewUpdateReconciler().Reconcile(tree); err != nil {
 				t.Fatal(err)
 			}
+			if !tc.grpc {
+				current, err := tree.Get(pod)
+				if err != nil || current == nil || len(spy.configs) != 0 || spy.switchoverCalls != 0 {
+					t.Fatalf("expected only hash invalidation before Exec: calls=%v, err=%v", spy.configs, err)
+				}
+				hashes, err := workloadctrl.ConfigStatusFromPod(current.(*corev1.Pod), nil, nil)
+				if err != nil || len(hashes) != 1 || hashes[0].Name != "main" || ptr.Deref(hashes[0].ConfigHash, "") != "old-hash" {
+					t.Fatalf("expected only the mounted aux hash to be withdrawn: %v, %v", hashes, err)
+				}
+				if _, err := NewUpdateReconciler().Reconcile(tree); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if !reflect.DeepEqual(spy.configs, []string{"aux"}) {
-				t.Fatalf("reloads = %v, want only unchanged mount aux", spy.configs)
+				t.Fatalf("reconfigure calls = %v, want only unchanged mount aux", spy.configs)
 			}
 			if len(tree.List(&corev1.Pod{})) != 0 || spy.switchoverCalls != 1 {
 				t.Fatalf("expected recreation after aux action, Pods=%d, switchover=%d", len(tree.List(&corev1.Pod{})), spy.switchoverCalls)
@@ -222,12 +252,12 @@ type instanceConfigUpdateSpy struct {
 	lifecycle.Lifecycle
 	configs         []string
 	switchoverCalls int
-	reloadErr       error
+	reconfigureErr  error
 }
 
 func (s *instanceConfigUpdateSpy) Reconfigure(_ context.Context, _ client.Reader, _ *lifecycle.Options, parameters map[string]string) error {
 	s.configs = append(s.configs, parameters["id"])
-	return s.reloadErr
+	return s.reconfigureErr
 }
 
 func (s *instanceConfigUpdateSpy) Switchover(_ context.Context, _ client.Reader, _ *lifecycle.Options, _ string) error {
@@ -239,10 +269,13 @@ func newInstanceConfigUpdateFixture(t *testing.T) (*workloads.Instance, *corev1.
 	t.Helper()
 	inst := builder.NewInstanceBuilder("default", "mysql-0").
 		SetPodTemplate(corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "mysql", Image: "mysql:8.4", VolumeMounts: []corev1.VolumeMount{{Name: "config", MountPath: "/etc/mysql"}}}},
-			Volumes:    []corev1.Volume{{Name: "config", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "old-config"}}}}},
+			Containers: []corev1.Container{
+				{Name: "mysql", Image: "mysql:8.4", VolumeMounts: []corev1.VolumeMount{{Name: "config", MountPath: "/etc/mysql"}}},
+				{Name: kbagent.ContainerName, Image: "agent:v1", Ports: []corev1.ContainerPort{{Name: kbagent.DefaultHTTPPortName, ContainerPort: 3501}}},
+			},
+			Volumes: []corev1.Volume{{Name: "config", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "old-config"}}}}},
 		}}).
-		SetConfigs([]workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("old-hash"), Reconfigure: &kbappsv1.Action{}, Parameters: map[string]string{"id": "main"}, Volume: &workloads.ConfigVolumeBinding{VolumeName: "config", ConfigMapName: "old-config"}}}).
+		SetConfigs([]workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("old-hash"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reconfigure"}}}, Parameters: map[string]string{"id": "main"}, Volume: &workloads.ConfigVolumeBinding{VolumeName: "config", ConfigMapName: "old-config"}}}).
 		SetPodUpdatePolicy(kbappsv1.PreferInPlacePodUpdatePolicyType).
 		SetPodUpgradePolicy(kbappsv1.PreferInPlacePodUpdatePolicyType).
 		GetObject()
@@ -253,6 +286,7 @@ func newInstanceConfigUpdateFixture(t *testing.T) (*workloads.Instance, *corev1.
 	}
 	inst.Status.UpdateRevision = "revision"
 	pod.UID = "old-pod"
+	pod.Status.PodIP = "127.0.0.1"
 	pod.Status.Phase = corev1.PodRunning
 	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 	tree := kubebuilderx.NewObjectTree()

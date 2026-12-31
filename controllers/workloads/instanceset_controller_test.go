@@ -55,9 +55,11 @@ import (
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/builder"
 	"github.com/apecloud/kubeblocks/pkg/controller/instancetemplate"
+	"github.com/apecloud/kubeblocks/pkg/controller/lifecycle"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 	"github.com/apecloud/kubeblocks/pkg/generics"
+	"github.com/apecloud/kubeblocks/pkg/kbagent"
 	kbacli "github.com/apecloud/kubeblocks/pkg/kbagent/client"
 	kbaproto "github.com/apecloud/kubeblocks/pkg/kbagent/proto"
 	testapps "github.com/apecloud/kubeblocks/pkg/testutil/apps"
@@ -129,6 +131,7 @@ var _ = Describe("InstanceSet Controller", func() {
 				Name:      podName,
 			}
 			Eventually(testapps.GetAndChangeObjStatus(&testCtx, podKey, func(pod *corev1.Pod) {
+				pod.Status.PodIP = "127.0.0.1"
 				pod.Status.Phase = corev1.PodRunning
 				pod.Status.Conditions = []corev1.PodCondition{
 					{
@@ -500,22 +503,10 @@ var _ = Describe("InstanceSet Controller", func() {
 		})
 
 		It("reconfigure", func() {
-			By("mock reconfigure action calls")
-			var (
-				reconfigure string
-				parameters  map[string]string
-			)
-			testapps.MockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
-				recorder.Action(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, req kbaproto.ActionRequest) (kbaproto.ActionResponse, error) {
-					if req.Action == "reconfigure" || strings.HasPrefix(req.Action, "udf-reconfigure") {
-						reconfigure = req.Action
-						parameters = req.Parameters
-					}
-					return kbaproto.ActionResponse{}, nil
-				}).AnyTimes()
-			})
+			calls := mockReconfigure(false)
 
 			createITSObj(itsName, func(f *testapps.MockInstanceSetFactory) {
+				f.AddContainer(reconfigureAgentContainer())
 				f.SetInstanceUpdateStrategy(&workloads.InstanceUpdateStrategy{
 					Type: kbappsv1.RollingUpdateStrategyType,
 				}).AddConfigs([]workloads.ConfigTemplate{
@@ -533,10 +524,7 @@ var _ = Describe("InstanceSet Controller", func() {
 			mockPodReady(fmt.Sprintf("%s-0", itsObj.Name))
 
 			By("check the reconfigure action NOT called")
-			Consistently(func(g Gomega) {
-				g.Expect(reconfigure).Should(BeEmpty())
-				g.Expect(parameters).Should(BeNil())
-			}).Should(Succeed())
+			Consistently(calls).ShouldNot(Receive())
 
 			By("check the init instance status")
 			Eventually(testapps.CheckObj(&testCtx, itsKey, func(g Gomega, its *workloads.InstanceSet) {
@@ -568,11 +556,10 @@ var _ = Describe("InstanceSet Controller", func() {
 			})()).ShouldNot(HaveOccurred())
 
 			By("check the reconfigure action call")
-			Eventually(func(g Gomega) {
-				g.Expect(reconfigure).Should(Equal("reconfigure"))
-				g.Expect(parameters).ShouldNot(BeNil())
-				g.Expect(parameters).Should(HaveKeyWithValue("foo", "bar"))
-			}).Should(Succeed())
+			var call reconfigureCall
+			Eventually(calls).Should(Receive(&call))
+			Expect(call.request.Action).Should(Equal("reconfigure"))
+			Expect(call.request.Parameters).Should(HaveKeyWithValue("foo", "bar"))
 
 			By("check the instance status updated")
 			Eventually(testapps.CheckObj(&testCtx, itsKey, func(g Gomega, its *workloads.InstanceSet) {
@@ -597,22 +584,10 @@ var _ = Describe("InstanceSet Controller", func() {
 		})
 
 		It("reconfigure - udf", func() {
-			By("mock reconfigure action calls")
-			var (
-				reconfigure string
-				parameters  map[string]string
-			)
-			testapps.MockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
-				recorder.Action(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, req kbaproto.ActionRequest) (kbaproto.ActionResponse, error) {
-					if req.Action == "reconfigure" || strings.HasPrefix(req.Action, "udf-reconfigure") {
-						reconfigure = req.Action
-						parameters = req.Parameters
-					}
-					return kbaproto.ActionResponse{}, nil
-				}).AnyTimes()
-			})
+			calls := mockReconfigure(false)
 
 			createITSObj(itsName, func(f *testapps.MockInstanceSetFactory) {
+				f.AddContainer(reconfigureAgentContainer())
 				f.SetInstanceUpdateStrategy(&workloads.InstanceUpdateStrategy{
 					Type: kbappsv1.RollingUpdateStrategyType,
 				}).AddConfigs([]workloads.ConfigTemplate{
@@ -630,10 +605,7 @@ var _ = Describe("InstanceSet Controller", func() {
 			mockPodReady(fmt.Sprintf("%s-0", itsObj.Name))
 
 			By("check the reconfigure action NOT called")
-			Consistently(func(g Gomega) {
-				g.Expect(reconfigure).Should(BeEmpty())
-				g.Expect(parameters).Should(BeNil())
-			}).Should(Succeed())
+			Consistently(calls).ShouldNot(Receive())
 
 			By("check the init instance status")
 			Eventually(testapps.CheckObj(&testCtx, itsKey, func(g Gomega, its *workloads.InstanceSet) {
@@ -665,11 +637,10 @@ var _ = Describe("InstanceSet Controller", func() {
 			})()).ShouldNot(HaveOccurred())
 
 			By("check the reconfigure action call")
-			Eventually(func(g Gomega) {
-				g.Expect(reconfigure).Should(ContainSubstring("reconfigure-server"))
-				g.Expect(parameters).ShouldNot(BeNil())
-				g.Expect(parameters).Should(HaveKeyWithValue("foo", "bar"))
-			}).Should(Succeed())
+			var call reconfigureCall
+			Eventually(calls).Should(Receive(&call))
+			Expect(call.request.Action).Should(ContainSubstring("reconfigure-server"))
+			Expect(call.request.Parameters).Should(HaveKeyWithValue("foo", "bar"))
 
 			By("check the instance status updated")
 			Eventually(testapps.CheckObj(&testCtx, itsKey, func(g Gomega, its *workloads.InstanceSet) {
@@ -768,25 +739,10 @@ var _ = Describe("InstanceSet Controller", func() {
 		})
 
 		It("reconfigure & restart", func() {
-			By("mock reconfigure action calls")
-			var (
-				reconfigure          string
-				parameters           map[string]string
-				reconfigureTimestamp time.Time
-			)
-			testapps.MockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
-				recorder.Action(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, req kbaproto.ActionRequest) (kbaproto.ActionResponse, error) {
-					if req.Action == "reconfigure" || strings.HasPrefix(req.Action, "udf-reconfigure") {
-						reconfigure = req.Action
-						parameters = req.Parameters
-						reconfigureTimestamp = time.Now()
-						time.Sleep(1200 * time.Millisecond) // The precision of pod creationTimestamp is only in seconds.
-					}
-					return kbaproto.ActionResponse{}, nil
-				}).AnyTimes()
-			})
+			calls := mockReconfigure(true)
 
 			createITSObj(itsName, func(f *testapps.MockInstanceSetFactory) {
+				f.AddContainer(reconfigureAgentContainer())
 				f.SetInstanceUpdateStrategy(&workloads.InstanceUpdateStrategy{
 					Type: kbappsv1.RollingUpdateStrategyType,
 				}).AddConfigs([]workloads.ConfigTemplate{
@@ -805,10 +761,7 @@ var _ = Describe("InstanceSet Controller", func() {
 			Expect(pods).Should(HaveLen(1))
 
 			By("check the reconfigure action NOT called")
-			Consistently(func(g Gomega) {
-				g.Expect(reconfigure).Should(BeEmpty())
-				g.Expect(parameters).Should(BeNil())
-			}).Should(Succeed())
+			Consistently(calls).ShouldNot(Receive())
 
 			By("check the init instance status")
 			Eventually(testapps.CheckObj(&testCtx, itsKey, func(g Gomega, its *workloads.InstanceSet) {
@@ -841,18 +794,17 @@ var _ = Describe("InstanceSet Controller", func() {
 			})()).ShouldNot(HaveOccurred())
 
 			By("check the reconfigure action call")
-			Eventually(func(g Gomega) {
-				g.Expect(reconfigure).Should(Equal("reconfigure"))
-				g.Expect(parameters).ShouldNot(BeNil())
-				g.Expect(parameters).Should(HaveKeyWithValue("foo", "bar"))
-			}).Should(Succeed())
+			var call reconfigureCall
+			Eventually(calls).Should(Receive(&call))
+			Expect(call.request.Action).Should(Equal("reconfigure"))
+			Expect(call.request.Parameters).Should(HaveKeyWithValue("foo", "bar"))
 
 			By("check the instance restarted")
 			podKey := client.ObjectKeyFromObject(pods[0])
 			Eventually(testapps.CheckObj(&testCtx, podKey, func(g Gomega, pod *corev1.Pod) {
 				g.Expect(pod.UID).ShouldNot(Equal(pods[0].UID))
 				// Check that the new pod is created after reconfigure action called.
-				g.Expect(pod.CreationTimestamp.Time.After(reconfigureTimestamp)).Should(BeTrue())
+				g.Expect(pod.CreationTimestamp.Time.After(call.started)).Should(BeTrue())
 			})).Should(Succeed())
 
 			By("check the instance status updated")
@@ -878,27 +830,10 @@ var _ = Describe("InstanceSet Controller", func() {
 		})
 
 		It("reconfigure and restart", func() {
-			By("mock reconfigure action calls")
-			var (
-				cnt                  int32
-				reconfigure          string
-				parameters           map[string]string
-				reconfigureTimestamp time.Time
-			)
-			testapps.MockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
-				recorder.Action(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, req kbaproto.ActionRequest) (kbaproto.ActionResponse, error) {
-					if req.Action == "reconfigure" || strings.HasPrefix(req.Action, "udf-reconfigure") {
-						cnt += 1
-						reconfigure = req.Action
-						parameters = req.Parameters
-						reconfigureTimestamp = time.Now()
-						time.Sleep(1200 * time.Millisecond) // The precision of pod creationTimestamp is only in seconds.
-					}
-					return kbaproto.ActionResponse{}, nil
-				}).AnyTimes()
-			})
+			calls := mockReconfigure(true)
 
 			createITSObj(itsName, func(f *testapps.MockInstanceSetFactory) {
+				f.AddContainer(reconfigureAgentContainer())
 				f.SetInstanceUpdateStrategy(&workloads.InstanceUpdateStrategy{
 					Type: kbappsv1.RollingUpdateStrategyType,
 				}).AddConfigs([]workloads.ConfigTemplate{
@@ -921,11 +856,7 @@ var _ = Describe("InstanceSet Controller", func() {
 			Expect(pods).Should(HaveLen(1))
 
 			By("check the reconfigure action NOT called")
-			Consistently(func(g Gomega) {
-				g.Expect(cnt).Should(Equal(int32(0)))
-				g.Expect(reconfigure).Should(BeEmpty())
-				g.Expect(parameters).Should(BeNil())
-			}).Should(Succeed())
+			Consistently(calls).ShouldNot(Receive())
 
 			By("check the init instance status")
 			Eventually(testapps.CheckObj(&testCtx, itsKey, func(g Gomega, its *workloads.InstanceSet) {
@@ -968,19 +899,19 @@ var _ = Describe("InstanceSet Controller", func() {
 			})()).ShouldNot(HaveOccurred())
 
 			By("check the reconfigure action call")
-			Eventually(func(g Gomega) {
-				g.Expect(cnt).Should(Equal(int32(2)))
-				g.Expect(reconfigure).Should(Equal("reconfigure"))
-				g.Expect(parameters).ShouldNot(BeNil())
-				g.Expect(parameters).Should(HaveKeyWithValue("foo", "bar"))
-			}).Should(Succeed())
+			var call reconfigureCall
+			for range 2 {
+				Eventually(calls).Should(Receive(&call))
+				Expect(call.request.Action).Should(Equal("reconfigure"))
+				Expect(call.request.Parameters).Should(HaveKeyWithValue("foo", "bar"))
+			}
 
 			By("check the instance restarted")
 			podKey := client.ObjectKeyFromObject(pods[0])
 			Eventually(testapps.CheckObj(&testCtx, podKey, func(g Gomega, pod *corev1.Pod) {
 				g.Expect(pod.UID).ShouldNot(Equal(pods[0].UID))
 				// Check that the new pod is created after reconfigure action called.
-				g.Expect(pod.CreationTimestamp.Time.After(reconfigureTimestamp)).Should(BeTrue())
+				g.Expect(pod.CreationTimestamp.Time.After(call.started)).Should(BeTrue())
 			})).Should(Succeed())
 
 			By("check the instance status updated")
@@ -1007,6 +938,7 @@ var _ = Describe("InstanceSet Controller", func() {
 					},
 				}))
 			})).Should(Succeed())
+			Expect(calls).ShouldNot(Receive())
 		})
 	})
 
@@ -1323,6 +1255,580 @@ func instanceStatusWithoutRevisionAndHealth(status workloads.InstanceStatus) wor
 	status.Available = false
 	status.Failed = false
 	return status
+}
+
+type reconfigureCall struct {
+	request kbaproto.ActionRequest
+	started time.Time
+}
+
+func mockReconfigure(beforeRestart bool) <-chan reconfigureCall {
+	calls := make(chan reconfigureCall, 2)
+	testapps.MockKBAgentClient(func(recorder *kbacli.MockClientMockRecorder) {
+		recorder.Action(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, req kbaproto.ActionRequest) (kbaproto.ActionResponse, error) {
+			if req.Action == "reconfigure" || strings.HasPrefix(req.Action, "udf-reconfigure") {
+				select {
+				case calls <- reconfigureCall{req, time.Now()}:
+				case <-ctx.Done():
+					return kbaproto.ActionResponse{}, ctx.Err()
+				}
+				if beforeRestart {
+					// Pod creation timestamps have second precision.
+					time.Sleep(1200 * time.Millisecond)
+				}
+			}
+			return kbaproto.ActionResponse{}, nil
+		}).AnyTimes()
+	})
+	DeferCleanup(kbacli.UnsetMockClient)
+	return calls
+}
+
+func reconfigureAgentContainer() corev1.Container {
+	return corev1.Container{Name: kbagent.ContainerName, Image: "agent:v1",
+		Ports: []corev1.ContainerPort{{Name: kbagent.DefaultHTTPPortName, ContainerPort: 3501}}}
+}
+
+func TestReconfigureAppliedHash(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		for _, policy := range []kbappsv1.PodUpdatePolicyType{kbappsv1.PreferInPlacePodUpdatePolicyType, kbappsv1.ReCreatePodUpdatePolicyType} {
+			t.Run(fmt.Sprintf("InstanceAPI=%t/%s", child, policy), func(t *testing.T) {
+				checkReconfigureAppliedHash(t, child, policy, false)
+			})
+		}
+		t.Run(fmt.Sprintf("InstanceAPI=%t/reconfigureBeforeRestart", child), func(t *testing.T) {
+			checkReconfigureAppliedHash(t, child, kbappsv1.PreferInPlacePodUpdatePolicyType, true)
+		})
+	}
+}
+
+func setReconfigureTarget(t *testing.T, cli client.Client, hash string) {
+	t.Helper()
+	mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+		set.Spec.Configs[0].ConfigHash = ptr.To(hash)
+		set.Spec.Configs[0].ReconfigureArgs = [][]string{{"time_zone", hash}, {"sql_mode", hash}}
+	})
+}
+
+func assertConfigHashWithdrawn(t *testing.T, cli client.Client, name string) {
+	t.Helper()
+	pod := &corev1.Pod{}
+	if err := cli.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: name}, pod); err != nil {
+		t.Fatal(err)
+	}
+	var hashes map[string]string
+	if err := json.Unmarshal([]byte(pod.Annotations[constant.CMInsConfigurationHashLabelKey]), &hashes); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(hashes, map[string]string{"other": "unchanged"}) {
+		t.Fatalf("unexpected stored hashes on %s before Exec: %v", name, hashes)
+	}
+}
+
+func assertReconfigureError(t *testing.T, configs []workloads.InstanceConfigStatus, want workloads.ReconfigureStatus) {
+	t.Helper()
+	if len(configs) != 2 || configs[0].Name != "main" || configs[0].ConfigHash != nil {
+		t.Fatalf("unexpected configuration observations: %+v", configs)
+	}
+	if got := configs[0].Reconfigure; got == nil || *got != want {
+		t.Fatalf("got reconfigure status %+v, want %+v", got, want)
+	}
+}
+
+func checkReconfigureAppliedHash(t *testing.T, child bool, policy kbappsv1.PodUpdatePolicyType, restart bool) {
+	t.Helper()
+	cli, reconcile, mock := newReconfigureFixture(t, child, 1, true)
+	mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+		set.Spec.PodUpdatePolicy = policy
+		set.Spec.Configs[0].Restart = ptr.To(restart)
+	})
+	var calls []string
+	var response kbaproto.ActionResponse
+	var transportErr error
+	mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, req kbaproto.ActionRequest) (kbaproto.ActionResponse, error) {
+		assertConfigHashWithdrawn(t, cli, "demo-0")
+		if len(req.Arguments) != 2 || len(req.Arguments[0]) != 2 {
+			t.Fatalf("unexpected arguments %v", req.Arguments)
+		}
+		calls = append(calls, req.Arguments[0][1])
+		return response, transportErr
+	}).AnyTimes()
+
+	reconcile(4)
+	markSetStopPodsReady(t, cli)
+	reconcile(4)
+	if len(calls) != 0 {
+		t.Fatalf("unexpected reconfigure calls at startup: %v", calls)
+	}
+	response = kbaproto.ActionResponse{Error: kbaproto.Error2Type(kbaproto.ErrFailed), Message: "sql_mode: rejected", Output: []byte("private output")}
+	setReconfigureTarget(t, cli, "B")
+	reconcile(6)
+	status := readSetStop(t, cli).FindInstanceStatus("demo-0")
+	if status == nil || !status.Ready || status.UpToDate {
+		t.Fatalf("failure not published, calls=%v status=%+v", calls, status)
+	}
+	if len(calls) < 2 {
+		t.Fatalf("expected a retry after failure, calls=%v", calls)
+	}
+	checkError := func(code, message string) {
+		t.Helper()
+		want := workloads.ReconfigureStatus{ConfigHash: "B", Error: code, Message: message}
+		assertReconfigureError(t, readSetStop(t, cli).FindInstanceStatus("demo-0").Configs, want)
+		if child {
+			assertReconfigureError(t, listSetStopChildren(t, cli)[0].Status.Configs, want)
+		}
+	}
+	checkError(response.Error, response.Message)
+	// Waiting on the same target must not replace its last observed error.
+	failure := response
+	for _, kind := range []error{kbaproto.ErrPreconditionFailed, kbaproto.ErrBusy, kbaproto.ErrInProgress} {
+		response = kbaproto.ActionResponse{Error: kbaproto.Error2Type(kind), Message: "waiting"}
+		before := len(calls)
+		reconcile(3)
+		if len(calls) == before {
+			t.Fatalf("did not retry while waiting for %s", kind)
+		}
+		checkError(failure.Error, failure.Message)
+	}
+	for _, result := range []kbaproto.ActionResponse{
+		{Error: kbaproto.Error2Type(kbaproto.ErrTimedOut), Message: "sql_mode: deadline exceeded"},
+		{Error: kbaproto.Error2Type(kbaproto.ErrTimedOut)},
+		{Error: kbaproto.Error2Type(kbaproto.ErrInternalError), Message: "agent error"},
+		{Error: kbaproto.Error2Type(kbaproto.ErrBadRequest), Message: "invalid request"},
+		{Error: "futureCode", Message: "new diagnostic"},
+	} {
+		response = result
+		reconcile(3)
+		checkError(response.Error, response.Message)
+	}
+	transportErr = fmt.Errorf("private connection details")
+	reconcile(3)
+	checkError(kbaproto.Error2Type(kbaproto.ErrUnknown), "")
+	transportErr = nil
+	response = kbaproto.ActionResponse{Error: kbaproto.Error2Type(kbaproto.ErrUnknown), Message: "time_zone: connection failed"}
+	reconcile(3)
+	checkError(response.Error, response.Message)
+	setReconfigureTarget(t, cli, "A")
+	response = kbaproto.ActionResponse{Error: kbaproto.Error2Type(kbaproto.ErrPreconditionFailed), Message: "private file path"}
+	reconcile(1)
+	set := readSetStop(t, cli)
+	status = set.FindInstanceStatus("demo-0")
+	if set.Status.ObservedGeneration != set.Generation || status == nil || status.UpToDate {
+		t.Fatalf("reported A as applied while waiting for the action: %+v", status)
+	}
+	// The normal status pass drops the previous target's error.
+	reconcile(1)
+	for _, config := range readSetStop(t, cli).FindInstanceStatus("demo-0").Configs {
+		if config.Name == "main" {
+			t.Fatalf("expected neither the old error nor a result for A during the wait: %+v", config)
+		}
+	}
+	beforeSuccess := len(calls)
+	response = kbaproto.ActionResponse{}
+	reconcile(1)
+	if deleted := len(listSetStopPods(t, cli)) == 0; deleted != (restart || policy == kbappsv1.ReCreatePodUpdatePolicyType) {
+		t.Fatalf("Pod deletion after reconfigure = %t for policy %s", deleted, policy)
+	}
+	reconcile(3)
+	markSetStopPodsReady(t, cli)
+	reconcile(4)
+	status = readSetStop(t, cli).FindInstanceStatus("demo-0")
+	if !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "A" || status.Configs[0].Reconfigure != nil || len(calls) != beforeSuccess+1 || calls[beforeSuccess] != "A" {
+		t.Fatalf("returning to A did not converge, calls=%v status=%+v", calls, status)
+	}
+}
+
+func TestReconfigureActionMessage(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		for _, tc := range []struct{ action, message string }{
+			{"reconfigure-user-main", "reconfigure refused"},
+			{"backup", "exit code: 1, stderr: configuration rejected"},
+			{"reconfigure-custom", "  setting rejected\ncheck the allowed range\n"},
+			{"reconfigure-cmpd-other", "value out of range"},
+			{"custom", ""},
+		} {
+			t.Run(fmt.Sprintf("InstanceAPI=%t/%s", child, tc.action), func(t *testing.T) {
+				cli, reconcile, mock := newReadyReconfigureFixture(t, child, 1, true)
+				mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req kbaproto.ActionRequest) (kbaproto.ActionResponse, error) {
+					if req.Action != lifecycle.UDFActionName(tc.action) {
+						t.Fatalf("unexpected action %q for %q", req.Action, tc.action)
+					}
+					return kbaproto.ActionResponse{Error: kbaproto.Error2Type(kbaproto.ErrFailed), Message: tc.message, Output: []byte("private output")}, nil
+				}).AnyTimes()
+				mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+					set.Spec.Configs[0].ConfigHash = ptr.To("B")
+					set.Spec.Configs[0].ReconfigureActionName = tc.action
+				})
+				reconcile(6)
+				want := workloads.ReconfigureStatus{ConfigHash: "B", Error: kbaproto.Error2Type(kbaproto.ErrFailed), Message: tc.message}
+				assertReconfigureError(t, readSetStop(t, cli).FindInstanceStatus("demo-0").Configs, want)
+				if child {
+					assertReconfigureError(t, listSetStopChildren(t, cli)[0].Status.Configs, want)
+				}
+			})
+		}
+	}
+}
+
+func TestTemplateReconfigureArguments(t *testing.T) {
+	const action = "reconfigure-user-main"
+	for _, child := range []bool{false, true} {
+		for _, tc := range []struct {
+			name string
+			args [][]string
+		}{
+			{"remove", [][]string{{"expire_logs_days"}}},
+			{"mixed", [][]string{{"time_zone", "+08:00"}, {"expire_logs_days"}, {"sql_mode", ""}}},
+			{"noArguments", nil},
+		} {
+			t.Run(fmt.Sprintf("InstanceAPI=%t/%s", child, tc.name), func(t *testing.T) {
+				cli, reconcile, mock := newReadyReconfigureFixture(t, child, 1, true)
+
+				outcomes := []error{kbaproto.ErrFailed, kbaproto.ErrTimedOut, nil}
+				mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req kbaproto.ActionRequest) (kbaproto.ActionResponse, error) {
+					if req.Action != lifecycle.UDFActionName(action) || !reflect.DeepEqual(req.Arguments, tc.args) {
+						t.Fatalf("got action %q with arguments %#v, want template action with %#v", req.Action, req.Arguments, tc.args)
+					}
+					err := outcomes[0]
+					outcomes = outcomes[1:]
+					return kbaproto.ActionResponse{Error: kbaproto.Error2Type(err)}, nil
+				}).Times(len(outcomes))
+				mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+					cfg := &set.Spec.Configs[0]
+					cfg.ConfigHash = ptr.To("B")
+					cfg.ReconfigureActionName = action
+					cfg.ReconfigureArgs = tc.args
+				})
+				reconcile(8)
+				status := readSetStop(t, cli).FindInstanceStatus("demo-0")
+				if status == nil || !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "B" || status.Configs[0].Reconfigure != nil {
+					t.Fatalf("template reconfigure action did not converge after retry: %+v", status)
+				}
+			})
+		}
+	}
+}
+
+func TestReconfigureTargetChangeBeforeParentObservesFailure(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lostFailureStatus=%t", lost), func(t *testing.T) {
+			checkTargetChangeBeforeParentObservation(t, lost)
+		})
+	}
+}
+
+func checkTargetChangeBeforeParentObservation(t *testing.T, lost bool) {
+	t.Helper()
+	cli, reconcile, mock := newReadyReconfigureFixture(t, true, 1, true)
+
+	mock.EXPECT().Action(gomock.Any(), gomock.Any()).Return(kbaproto.ActionResponse{Error: kbaproto.Error2Type(kbaproto.ErrFailed)}, nil).Times(1)
+	setReconfigureTarget(t, cli, "B")
+	if _, err := reconcileSetStopParent(cli); err != nil {
+		t.Fatal(err)
+	}
+	// Let the Instance invalidate A and fail B without a parent status pass.
+	inst := listSetStopChildren(t, cli)[0]
+	child := &InstanceReconciler{Client: cli, Scheme: cli.Scheme(), Recorder: record.NewFakeRecorder(1000)}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&inst)}
+	if _, err := child.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	observed := listSetStopChildren(t, cli)[0].Status.Configs
+	if len(observed) != 1 || observed[0].Name != "other" {
+		t.Fatalf("child still advertises invalidated A: %+v", observed)
+	}
+	if lost {
+		faulty := &failStopStatusClient{Client: cli, remaining: 1}
+		child.Client = faulty
+		if _, err := child.Reconcile(context.Background(), req); err == nil || faulty.remaining != 0 {
+			t.Fatalf("expected injected failure saving the action result, got %v", err)
+		}
+	} else {
+		if _, err := child.Reconcile(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		observed = listSetStopChildren(t, cli)[0].Status.Configs
+		if len(observed) != 2 || !observed[0].Reconfigure.IsFailed() {
+			t.Fatalf("child did not observe failed B: %+v", observed)
+		}
+	}
+
+	setReconfigureTarget(t, cli, "A")
+	if _, err := reconcileSetStopParent(cli); err != nil {
+		t.Fatal(err)
+	}
+	set := readSetStop(t, cli)
+	status := set.FindInstanceStatus(inst.Name)
+	// The parent may still show its last observation of A at revision publication.
+	if set.Status.ObservedGeneration != set.Generation || status == nil || status.UpToDate {
+		t.Fatalf("the old hash must not confirm the new target: %+v", status)
+	}
+	// Observe the new Instance spec before A can be applied.
+	mock.EXPECT().Action(gomock.Any(), gomock.Any()).Return(kbaproto.ActionResponse{Error: kbaproto.Error2Type(kbaproto.ErrPreconditionFailed)}, nil).Times(1)
+	if _, err := child.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconcileSetStopParent(cli); err != nil {
+		t.Fatal(err)
+	}
+	status = readSetStop(t, cli).FindInstanceStatus(inst.Name)
+	if status == nil || status.UpToDate || len(status.Configs) != 1 || status.Configs[0].Name != "other" {
+		t.Fatalf("status must expose neither old A nor failed B: %+v", status)
+	}
+	mock.EXPECT().Action(gomock.Any(), gomock.Any()).Return(kbaproto.ActionResponse{}, nil).Times(1)
+	reconcile(5)
+	status = readSetStop(t, cli).FindInstanceStatus(inst.Name)
+	if !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "A" {
+		t.Fatalf("A did not converge after the new action: %+v", status)
+	}
+}
+
+func newReadyReconfigureFixture(t *testing.T, child bool, replicas int32, agent bool) (client.Client, func(int), *kbacli.MockClient) {
+	t.Helper()
+	cli, reconcile, mock := newReconfigureFixture(t, child, replicas, agent)
+	reconcile(4)
+	markSetStopPodsReady(t, cli)
+	reconcile(4)
+	return cli, reconcile, mock
+}
+
+func newReconfigureFixture(t *testing.T, child bool, replicas int32, agent bool) (client.Client, func(int), *kbacli.MockClient) {
+	t.Helper()
+	original := intctrlutil.SupportResizeSubResource
+	intctrlutil.SupportResizeSubResource = func() (bool, error) { return false, nil }
+	t.Cleanup(func() { intctrlutil.SupportResizeSubResource = original })
+	its := setStopFixture()
+	its.Spec.EnableInstanceAPI = ptr.To(child)
+	its.Spec.Replicas = ptr.To(replicas)
+	its.Spec.VolumeClaimTemplates = nil
+	if agent {
+		its.Spec.Template.Spec.Containers = append(its.Spec.Template.Spec.Containers, reconfigureAgentContainer())
+	}
+	its.Spec.Configs = []workloads.ConfigTemplate{
+		{Name: "main", ConfigHash: ptr.To("A"), Reconfigure: &kbappsv1.Action{Exec: &kbappsv1.ExecAction{Command: []string{"reconfigure"}}}},
+		{Name: "other", ConfigHash: ptr.To("unchanged")},
+	}
+	cli := newSetStopClient(t, its)
+	reconcile := func(n int) {
+		t.Helper()
+		if child {
+			reconcileSetStop(t, cli, n)
+			return
+		}
+		for range n {
+			r := &InstanceSetReconciler{Client: cli, Scheme: cli.Scheme(), Recorder: record.NewFakeRecorder(1000)}
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(its)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	mock := kbacli.NewMockClient(gomock.NewController(t))
+	kbacli.SetMockClient(mock, nil)
+	t.Cleanup(kbacli.UnsetMockClient)
+	return cli, reconcile, mock
+}
+
+func TestReconfigureAggregateError(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		t.Run(fmt.Sprintf("InstanceAPI=%t", child), func(t *testing.T) {
+			cli, reconcile, mock := newReadyReconfigureFixture(t, child, 2, true)
+			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+				set.Spec.Configs[0].ConfigHash = ptr.To("B")
+				set.Spec.Configs[0].Reconfigure.TargetPodSelector = kbappsv1.AllReplicas
+			})
+
+			// All aggregates a single response for an Instance. The direct path
+			// also gets a waiting response, which must not hide the failure.
+			calls := 0
+			failing := true
+			mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, kbaproto.ActionRequest) (kbaproto.ActionResponse, error) {
+				if !failing {
+					return kbaproto.ActionResponse{}, nil
+				}
+				calls++
+				if !child && calls%2 == 1 {
+					return kbaproto.ActionResponse{Error: "busy", Message: "waiting"}, nil
+				}
+				return kbaproto.ActionResponse{Error: "failed", Message: "rejected"}, nil
+			}).AnyTimes()
+			reconcile(6)
+			want := workloads.ReconfigureStatus{ConfigHash: "B", Error: "failed", Message: "rejected"}
+			failures := 0
+			for _, status := range readSetStop(t, cli).Status.InstanceStatus {
+				if len(status.Configs) > 0 && status.Configs[0].Reconfigure != nil {
+					assertReconfigureError(t, status.Configs, want)
+					failures++
+				}
+			}
+			if failures != 1 {
+				t.Fatalf("expected one blocked configuration after %d calls, got %d", calls, failures)
+			}
+			failing = false
+			reconcile(10)
+			set := readSetStop(t, cli)
+			if set.Status.UpdatedReplicas != 2 {
+				t.Fatalf("expected both configurations to converge: %+v", set.Status.InstanceStatus)
+			}
+			for _, status := range set.Status.InstanceStatus {
+				if !status.UpToDate || len(status.Configs) != 2 || status.Configs[0].Reconfigure != nil || ptr.Deref(status.Configs[0].ConfigHash, "") != "B" {
+					t.Fatalf("retry did not apply B and clear the error: %+v", status)
+				}
+			}
+		})
+	}
+}
+
+func TestReconfigureRetriesOnlyPendingConfig(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		t.Run(fmt.Sprintf("InstanceAPI=%t", child), func(t *testing.T) {
+			cli, reconcile, mock := newReadyReconfigureFixture(t, child, 2, true)
+			mock.EXPECT().Action(gomock.Any(), gomock.Any()).Return(kbaproto.ActionResponse{}, nil).Times(1)
+			ret := kbaproto.ActionResponse{Error: kbaproto.Error2Type(kbaproto.ErrFailed)}
+			retries := 0
+			mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, kbaproto.ActionRequest) (kbaproto.ActionResponse, error) {
+				retries++
+				return ret, nil
+			}).AnyTimes()
+			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+				set.Spec.Configs[0].ConfigHash = ptr.To("B")
+			})
+			reconcile(8)
+			var applied, failed int
+			for _, status := range readSetStop(t, cli).Status.InstanceStatus {
+				for _, config := range status.Configs {
+					if config.Name != "main" {
+						continue
+					}
+					if ptr.Deref(config.ConfigHash, "") == "B" && config.Reconfigure == nil {
+						applied++
+					}
+					if config.ConfigHash == nil && config.Reconfigure.IsFailed() {
+						failed++
+					}
+				}
+			}
+			if applied != 1 || failed != 1 {
+				t.Fatalf("applied %d, failed %d, want one each", applied, failed)
+			}
+			ret = kbaproto.ActionResponse{}
+			retries = 0
+			reconcile(4)
+			if retries != 1 {
+				t.Fatalf("successful retry should only reconfigure the remaining Pod once, got %d", retries)
+			}
+			for _, status := range readSetStop(t, cli).Status.InstanceStatus {
+				if !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "B" || status.Configs[0].Reconfigure != nil {
+					t.Fatalf("retry did not clear the error and publish B: %+v", status)
+				}
+			}
+		})
+	}
+}
+
+func TestReconfigureWaitsForPodIP(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		t.Run(fmt.Sprintf("InstanceAPI=%t", child), func(t *testing.T) {
+			cli, reconcile, mock := newReadyReconfigureFixture(t, child, 1, true)
+			pod := listSetStopPods(t, cli)[0]
+			pod.Status.PodIP = ""
+			if err := cli.Status().Update(t.Context(), &pod); err != nil {
+				t.Fatal(err)
+			}
+			setReconfigureTarget(t, cli, "B")
+			reconcile(6)
+			status := readSetStop(t, cli).FindInstanceStatus(pod.Name)
+			if status == nil || status.UpToDate || len(status.Configs) != 1 || status.Configs[0].Name != "other" {
+				t.Fatalf("unexpected observation before the Pod has an IP: %+v", status)
+			}
+			mock.EXPECT().Action(gomock.Any(), gomock.Any()).Return(kbaproto.ActionResponse{}, nil).Times(1)
+			markSetStopPodsReady(t, cli)
+			reconcile(6)
+			status = readSetStop(t, cli).FindInstanceStatus(pod.Name)
+			if !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "B" {
+				t.Fatalf("reconfigure did not resume after the Pod got an IP: %+v", status)
+			}
+		})
+	}
+}
+
+func TestReconfigureDoesNotBlockAgentUpgrade(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		t.Run(fmt.Sprintf("InstanceAPI=%t", child), func(t *testing.T) {
+			cli, reconcile, _ := newReadyReconfigureFixture(t, child, 1, false)
+			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+				set.Spec.Configs[0].ConfigHash = ptr.To("B")
+			})
+			reconcile(5)
+			status := readSetStop(t, cli).FindInstanceStatus("demo-0")
+			if status == nil || status.UpToDate || len(status.Configs) != 1 || status.Configs[0].Name != "other" {
+				t.Fatalf("reconfigure without an agent reported completion: %+v", status)
+			}
+			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+				set.Spec.Template.Spec.Containers = append(set.Spec.Template.Spec.Containers, reconfigureAgentContainer())
+			})
+			reconcile(6)
+			pods := listSetStopPods(t, cli)
+			if len(pods) != 1 || len(pods[0].Spec.Containers) != 2 {
+				t.Fatalf("Pod not replaced to install agent")
+			}
+			markSetStopPodsReady(t, cli)
+			reconcile(4)
+			status = readSetStop(t, cli).FindInstanceStatus("demo-0")
+			if status == nil || !status.UpToDate || len(status.Configs) != 2 || ptr.Deref(status.Configs[0].ConfigHash, "") != "B" {
+				t.Fatalf("replacement did not apply configuration: %+v", status)
+			}
+		})
+	}
+}
+
+func TestReconfigureRetryBeforeRestartClearsOnlySuccessfulAction(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		t.Run(fmt.Sprintf("InstanceAPI=%t", child), func(t *testing.T) {
+			cli, reconcile, mock := newReadyReconfigureFixture(t, child, 1, true)
+			failing := "main"
+			mock.EXPECT().Action(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req kbaproto.ActionRequest) (kbaproto.ActionResponse, error) {
+				if req.Arguments[0][0] == failing {
+					return kbaproto.ActionResponse{Error: kbaproto.Error2Type(kbaproto.ErrFailed), Message: "rejected " + failing}, nil
+				}
+				return kbaproto.ActionResponse{}, nil
+			}).AnyTimes()
+			mutateSetStop(t, cli, func(set *workloads.InstanceSet) {
+				for i := range set.Spec.Configs {
+					cfg := &set.Spec.Configs[i]
+					cfg.Restart = ptr.To(true)
+					cfg.ConfigHash = ptr.To("B")
+					cfg.Reconfigure = set.Spec.Configs[0].Reconfigure.DeepCopy()
+					cfg.ReconfigureArgs = [][]string{{cfg.Name}}
+				}
+			})
+			for _, failing = range []string{"main", "other"} {
+				reconcile(6)
+				st := readSetStop(t, cli).FindInstanceStatus("demo-0")
+				if st.UpToDate || len(st.Configs) != 1 || st.Configs[0].Name != failing || st.Configs[0].ConfigHash != nil ||
+					st.Configs[0].Reconfigure == nil || st.Configs[0].Reconfigure.Message != "rejected "+failing {
+					t.Fatalf("expected only the current failure on %s, got %+v", failing, st.Configs)
+				}
+			}
+			failing = ""
+			reconcile(1)
+			if len(listSetStopPods(t, cli)) != 0 {
+				t.Fatal("expected replacement after both actions succeeded")
+			}
+			reconcile(3)
+			markSetStopPodsReady(t, cli)
+			reconcile(4)
+			st := readSetStop(t, cli).FindInstanceStatus("demo-0")
+			if !st.UpToDate || len(st.Configs) != 2 {
+				t.Fatalf("did not converge after restart: %+v", st)
+			}
+			for _, cfg := range st.Configs {
+				if cfg.Reconfigure != nil || ptr.Deref(cfg.ConfigHash, "") != "B" {
+					t.Fatalf("unexpected configuration after restart: %+v", cfg)
+				}
+			}
+		})
+	}
 }
 
 func TestInstanceSetFlatOrdinalTransfer(t *testing.T) {

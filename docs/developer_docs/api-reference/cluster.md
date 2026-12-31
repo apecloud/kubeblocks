@@ -19679,7 +19679,23 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Represents a checksum or hash of the config content.</p>
+<p>ConfigHash identifies the configuration observed as applied to the instance.
+It is omitted when the applied configuration cannot be confirmed.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>reconfigure</code><br/>
+<em>
+<a href="#workloads.kubeblocks.io/v1.ReconfigureStatus">
+ReconfigureStatus
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Reconfigure reports an error from the reconfigure action.
+Its absence alone does not indicate that the configuration has been applied.</p>
 </td>
 </tr>
 </tbody>
@@ -21060,7 +21076,7 @@ bool
 </td>
 <td>
 <em>(Optional)</em>
-<p>Represents the config status observed from the running pod of this instance.</p>
+<p>Configs represents the configuration status of this instance.</p>
 </td>
 </tr>
 </tbody>
@@ -21484,6 +21500,59 @@ Members with different priorities may update together.</p>
 <td><p>SerialUpdateStrategy updates one member at a time.</p>
 </td>
 </tr></tbody>
+</table>
+<h3 id="workloads.kubeblocks.io/v1.ReconfigureStatus">ReconfigureStatus
+</h3>
+<p>
+(<em>Appears on:</em><a href="#workloads.kubeblocks.io/v1.InstanceConfigStatus">InstanceConfigStatus</a>)
+</p>
+<div>
+<p>ReconfigureStatus describes a reconfigure error for one instance configuration.</p>
+</div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>configHash</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>ConfigHash identifies the target configuration for the reconfigure action.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>error</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Error is the error code of the reconfigure action.
+Only &ldquo;failed&rdquo; confirms failure. Any other code indicates an unconfirmed outcome.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>message</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Message describes the error.</p>
+</td>
+</tr>
+</tbody>
 </table>
 <hr/>
 <p><em>

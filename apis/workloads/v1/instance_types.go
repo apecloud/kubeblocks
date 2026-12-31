@@ -227,7 +227,7 @@ type InstanceStatus2 struct {
 	// +optional
 	VolumeExpansion bool `json:"volumeExpansion,omitempty"`
 
-	// Represents the config status observed from the running pod of this instance.
+	// Configs represents the configuration status of this instance.
 	//
 	// +optional
 	Configs []InstanceConfigStatus `json:"configs,omitempty"`

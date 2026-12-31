@@ -359,7 +359,8 @@ func (r *ShardingDefinitionReconciler) immutableHash(cli client.Client, rctx int
 		}
 	}
 
-	patch := client.MergeFrom(shardingDef.DeepCopy())
+	// the spec may have been updated since it was validated, do not mark the new one as available without validation.
+	patch := client.MergeFromWithOptions(shardingDef.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	if shardingDef.Annotations == nil {
 		shardingDef.Annotations = map[string]string{}
 	}

@@ -73,11 +73,15 @@ func (r *ClusterBackupReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	if len(backups) > 0 {
 		for _, backup := range backups {
-			if err := intctrlutil.BackgroundDeleteObject(r.Client, reqCtx.Ctx, backup); err != nil {
+			// Re-evaluate eligibility if the backup changed or was replaced after the list.
+			preconditions := client.Preconditions{ResourceVersion: &backup.ResourceVersion}
+			if err := intctrlutil.BackgroundDeleteObject(r.Client, reqCtx.Ctx, backup, preconditions); err != nil {
 				return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "failed to delete backup")
 			}
 		}
-		return intctrlutil.RequeueAfter(reconcileInterval, reqCtx.Log, "waiting for cluster backup cleanup")
+		// Rescan for backups added during this batch. Each Backup owns its remaining
+		// cleanup once the API server has recorded its deletion timestamp.
+		return intctrlutil.RequeueAfter(reconcileInterval, reqCtx.Log, "checking for pending backup deletion requests")
 	}
 
 	return r.removeClusterFinalizer(reqCtx, cluster)
@@ -116,7 +120,7 @@ func (r *ClusterBackupReconciler) ensureClusterFinalizer(reqCtx intctrlutil.Requ
 }
 
 func (r *ClusterBackupReconciler) removeClusterFinalizer(reqCtx intctrlutil.RequestCtx, cluster *appsv1.Cluster) (ctrl.Result, error) {
-	patch := client.MergeFrom(cluster.DeepCopy())
+	patch := client.MergeFromWithOptions(cluster.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	controllerutil.RemoveFinalizer(cluster, dptypes.DataProtectionFinalizerName)
 	if err := r.Client.Patch(reqCtx.Ctx, cluster, patch); err != nil {
 		return intctrlutil.CheckedRequeueWithError(err, reqCtx.Log, "failed to remove cluster dataprotection finalizer")
@@ -132,18 +136,14 @@ func (r *ClusterBackupReconciler) listCandidateBackups(ctx context.Context, clus
 
 	candidates := make([]*dpv1alpha1.Backup, 0, len(backups))
 	for _, backup := range backups {
-		if backup.Spec.DeletionPolicy == dpv1alpha1.BackupDeletionPolicyRetain {
+		if !backup.DeletionTimestamp.IsZero() || backup.Spec.DeletionPolicy == dpv1alpha1.BackupDeletionPolicyRetain {
 			continue
 		}
 		if cluster.Spec.TerminationPolicy == appsv1.WipeOut {
 			candidates = append(candidates, backup)
 			continue
 		}
-		// TODO(r11y): This preserves the legacy apps-side behavior for non-WipeOut
-		// deletion by selecting only failed, non-continuous backups. Because backup
-		// deletion rewrites status.phase to Deleting, a backup chosen here may stop
-		// matching before the Backup CR is fully removed. Revisit with an explicit
-		// cluster-cleanup marker if we need to wait for CR disappearance strictly.
+		// Non-WipeOut policies only clean up failed, non-continuous backups.
 		if backup.Status.Phase != dpv1alpha1.BackupPhaseFailed {
 			continue
 		}

@@ -97,6 +97,8 @@ type SynthesizedFileTemplate struct {
 	ReconfigureRequired *bool
 	ReconfigureAction   *kbappsv1.Action
 	ReconfigureArgs     [][]string
+
+	externalManagedRequired bool
 }
 
 type SynthesizedLifecycleActions struct {

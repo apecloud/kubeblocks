@@ -284,3 +284,39 @@ func metav1ObjectMeta(namespace, name string, generation int64, labels map[strin
 		Labels:     labels,
 	}
 }
+
+func TestInstanceTemplateExternalConfigSources(t *testing.T) {
+	for _, scenario := range []string{"missing", "labels missing", "valid", "published", "disabled"} {
+		t.Run(scenario, func(t *testing.T) {
+			comp, synthesized, scheme := componentConfigFixture(t)
+			config := externalManagedConfig("main", "rendered")
+			config.ExternalManaged = ptr.To(true)
+			synthesized.Instances = []appsv1.InstanceTemplate{{Name: "hot", Configs: []appsv1.ClusterComponentConfig{config}}}
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "rendered", Namespace: comp.Namespace}}
+			var objects []client.Object
+			if scenario != "missing" && scenario != "disabled" {
+				objects = append(objects, cm)
+			}
+			if scenario == "valid" {
+				cm.Labels = constant.GetCompLabels("db", "mysql")
+			}
+			var running *workloads.InstanceSet
+			if scenario == "published" {
+				running = &workloads.InstanceSet{Spec: workloads.InstanceSetSpec{Instances: []workloads.InstanceTemplate{{
+					Name: "hot", Configs: []workloads.ConfigTemplate{{Name: "main", Volume: &workloads.ConfigVolumeBinding{ConfigMapName: cm.Name}}},
+				}}}}
+			}
+			if scenario == "disabled" {
+				synthesized.Instances[0].Replicas = ptr.To(int32(0))
+			}
+			err := validateExternalManagedConfigSources(&componentTransformContext{
+				Context: context.Background(), Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build(),
+				Component: comp, SynthesizeComponent: synthesized, RunningWorkload: running,
+			})
+			wantError := scenario == "missing" || scenario == "labels missing"
+			if (err != nil) != wantError {
+				t.Fatalf("source validation error = %v, want error %t", err, wantError)
+			}
+		})
+	}
+}

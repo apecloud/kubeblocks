@@ -300,7 +300,15 @@ func execActionCallX(ctx context.Context, cancel context.CancelFunc,
 			return
 		}
 
+		// exec.CommandContext stops watching ctx once the direct child exits, but
+		// Wait still blocks until every descendant holding stdout/stderr is gone.
+		stop := context.AfterFunc(ctx, func() {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		})
 		execErr := cmd.Wait()
+		if !stop() && execErr == nil {
+			execErr = ctx.Err()
+		}
 		if execErr != nil {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				execErr = kbaproto.ErrTimedOut

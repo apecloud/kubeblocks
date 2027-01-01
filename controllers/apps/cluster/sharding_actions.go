@@ -127,7 +127,7 @@ func (h *clusterShardingHandler) nonBlockingShardingAction(transCtx *clusterTran
 					map[string]string{constant.KBAppShardingNameLabelKey: shardingName}),
 			}
 			err := lfa.UserDefined(transCtx.Context, transCtx.Client, opts, actionName, &action.Action, args)
-			if err = lifecycle.IgnoreNotDefined(err); err == nil {
+			if err = handleActionNotDefined(err, actionName, action, comps[target.Component]); err == nil {
 				pod.Query = true
 				continue
 			}
@@ -163,6 +163,21 @@ func (h *clusterShardingHandler) nonBlockingShardingAction(transCtx *clusterTran
 		delete(sourceComp.Annotations, targetsAnnotation)
 	}
 	return nil
+}
+
+// handleActionNotDefined ignores the "not defined" error of all actions but shardRemove, because the shard
+// can't be deleted until this action has succeeded. The shards created without the action get it here:
+// a shard that is to be deleted, or blocked by a running action, has no ordinary update.
+func handleActionNotDefined(err error, actionName string, action *appsv1.ShardingAction, shards ...*appsv1.Component) error {
+	if actionName != shardingRemoveShardAction || !errors.Is(err, lifecycle.ErrActionNotDefined) {
+		return lifecycle.IgnoreNotDefined(err)
+	}
+	for _, shard := range shards {
+		if !slices.ContainsFunc(shard.Spec.CustomActions, func(a appsv1.CustomAction) bool { return a.Name == actionName }) {
+			shard.Spec.CustomActions = append(shard.Spec.CustomActions, appsv1.CustomAction{Name: actionName, Action: &action.Action})
+		}
+	}
+	return err
 }
 
 func isTerminalShardingActionError(err error) bool {

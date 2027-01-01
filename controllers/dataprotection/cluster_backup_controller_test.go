@@ -269,7 +269,7 @@ func TestClusterBackupDeletionResumesAfterConflict(t *testing.T) {
 		},
 	})
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}
-	r := &ClusterBackupReconciler{Client: racingClient, backupReader: cli}
+	r := &ClusterBackupReconciler{Client: racingClient}
 	_, err := r.Reconcile(ctx, req)
 	require.True(t, apierrors.IsConflict(err), "expected delete conflict, got %v", err)
 	require.NoError(t, cli.Get(ctx, req.NamespacedName, cluster))
@@ -277,7 +277,7 @@ func TestClusterBackupDeletionResumesAfterConflict(t *testing.T) {
 
 	// A fresh controller must pick up new arrivals and leave pending cleanups to Backup.
 	require.NoError(t, cli.Create(ctx, backup("late")))
-	r = &ClusterBackupReconciler{Client: cli, backupReader: cli}
+	r = &ClusterBackupReconciler{Client: cli}
 	result, err := r.Reconcile(ctx, req)
 	require.NoError(t, err)
 	require.Positive(t, result.RequeueAfter)

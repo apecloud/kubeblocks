@@ -41,8 +41,6 @@ import (
 type ClusterBackupReconciler struct {
 	client.Client
 	Recorder record.EventRecorder
-
-	backupReader client.Reader
 }
 
 // +kubebuilder:rbac:groups=apps.kubeblocks.io,resources=clusters,verbs=get;list;watch;patch;update
@@ -90,8 +88,6 @@ func (r *ClusterBackupReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 }
 
 func (r *ClusterBackupReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// A missed backup cannot be recovered by a later watch once the Cluster is gone.
-	r.backupReader = mgr.GetAPIReader()
 	return intctrlutil.NewControllerManagedBy(mgr).
 		For(&appsv1.Cluster{}).
 		Watches(&dpv1alpha1.Backup{}, handler.EnqueueRequestsFromMapFunc(r.mapBackupToCluster)).
@@ -162,7 +158,7 @@ func (r *ClusterBackupReconciler) listCandidateBackups(ctx context.Context, clus
 func (r *ClusterBackupReconciler) listRelatedBackups(ctx context.Context, cluster *appsv1.Cluster) ([]*dpv1alpha1.Backup, error) {
 	listByLabels := func(labels map[string]string) ([]dpv1alpha1.Backup, error) {
 		backupList := &dpv1alpha1.BackupList{}
-		if err := r.backupReader.List(ctx, backupList, client.InNamespace(cluster.Namespace), client.MatchingLabels(labels)); err != nil {
+		if err := r.Client.List(ctx, backupList, client.InNamespace(cluster.Namespace), client.MatchingLabels(labels)); err != nil {
 			return nil, err
 		}
 		return backupList.Items, nil

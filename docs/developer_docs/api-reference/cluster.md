@@ -2942,7 +2942,7 @@ bool
 </td>
 <td>
 <em>(Optional)</em>
-<p>Specifies whether to restart the component to reload the updated configuration.</p>
+<p>Specifies whether to restart the component to apply the updated configuration.</p>
 </td>
 </tr>
 <tr>
@@ -6191,9 +6191,8 @@ Action
 </td>
 <td>
 <em>(Optional)</em>
-<p>Defines the procedure that reloads the file when it&rsquo;s content changes.</p>
-<p>If specified, this action overrides the global reconfigure action defined in lifecycle actions
-for this specific file template.
+<p>Defines the action to apply configuration changes for this file template.
+If specified, it overrides the default reconfigure action in lifecycleActions.
 External-managed systems may define different behavior for this action entry.</p>
 <p>The container executing this action has access to following variables:</p>
 <ul>
@@ -6561,7 +6560,8 @@ Action
 </td>
 <td>
 <em>(Optional)</em>
-<p>Defines the procedure that update a replica with new configuration.</p>
+<p>Defines the default action to apply configuration changes to a replica.
+A file template can override this action with its own reconfigure action.</p>
 <p>Note: This field is immutable once it has been set.</p>
 </td>
 </tr>

@@ -1391,7 +1391,7 @@ spec:
                                       type: array
                                     restart:
                                       description: Specifies whether to restart the
-                                        component to reload the updated configuration.
+                                        component to apply the updated configuration.
                                       type: boolean
                                     variables:
                                       additionalProperties:
@@ -4871,7 +4871,7 @@ spec:
                                       type: array
                                     restart:
                                       description: Specifies whether to restart the
-                                        component to reload the updated configuration.
+                                        component to apply the updated configuration.
                                       type: boolean
                                     variables:
                                       additionalProperties:

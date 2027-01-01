@@ -23,7 +23,9 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -43,6 +45,7 @@ import (
 	appsutil "github.com/apecloud/kubeblocks/controllers/apps/util"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
+	"github.com/apecloud/kubeblocks/pkg/controller/graph"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
 )
 
@@ -447,6 +450,143 @@ var _ = Describe("component status transformer conditions", func() {
 	})
 
 	Context("reconcileProgressingCondition", func() {
+		It("reports current reconfigure errors and clears them as the target changes or converges", func() {
+			comp.UID = uuid.NewUUID()
+			comp.Spec.Configs = []appsv1.ClusterComponentConfig{{
+				Name: ptr.To("mysql-config"), ConfigHash: ptr.To("B"), Reconfigure: ptr.To(true),
+			}}
+			runningITS.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(comp, appsv1.GroupVersion.WithKind("Component"))}
+			runningITS.Spec.Configs = []workloads.ConfigTemplate{{
+				Name: "mysql-config", ConfigHash: ptr.To("B"), Reconfigure: &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reconfigure"}}},
+			}}
+			runningITS.Status.UpdatedReplicas = 1
+			runningITS.Status.InstanceStatus = []workloads.InstanceStatus{
+				{PodName: "pod-0", Configs: []workloads.InstanceConfigStatus{{Name: "mysql-config"}}},
+				{PodName: "pod-1", Configs: []workloads.InstanceConfigStatus{{Name: "mysql-config"}}},
+				{PodName: "pod-2", Configs: []workloads.InstanceConfigStatus{{Name: "mysql-config", ConfigHash: ptr.To("B")}}},
+			}
+			check := func(status metav1.ConditionStatus, reason, message string) {
+				dag := graph.NewDAG()
+				transCtx.Client.(model.GraphClient).Root(dag, comp.DeepCopy(), comp, model.ActionStatusPtr())
+				transCtx.ProtoWorkload = runningITS.DeepCopy()
+				Expect(transformer.Transform(transCtx, dag)).To(Succeed())
+				cond := meta.FindStatusCondition(comp.Status.Conditions, appsv1.ComponentConditionProgressing)
+				Expect(cond).NotTo(BeNil())
+				Expect(cond.ObservedGeneration).To(Equal(comp.Generation))
+				Expect(cond.Status).To(Equal(status))
+				Expect(cond.Reason).To(Equal(reason))
+				if message != "" {
+					Expect(cond.Message).To(Equal(message))
+				} else {
+					Expect(cond.Message).NotTo(ContainSubstring("mysql-config"))
+				}
+			}
+			check(metav1.ConditionTrue, "WorkloadNotUpdated", "")
+			runningITS.Status.InstanceStatus[0].Configs[0].Reconfigure = &workloads.ReconfigureStatus{
+				ConfigHash: "B", Error: "timedOut", Message: "Timed out waiting for a response.",
+			}
+			check(metav1.ConditionTrue, "ReconfigureResultUnknown", "Pod pod-0, configuration mysql-config: Timed out waiting for a response.")
+			runningITS.Status.InstanceStatus[0].Configs[0].Reconfigure.Message = ""
+			check(metav1.ConditionTrue, "ReconfigureResultUnknown", "Pod pod-0, configuration mysql-config: Could not confirm the reconfigure result.")
+			runningITS.Status.InstanceStatus[1].Configs[0].Reconfigure = &workloads.ReconfigureStatus{
+				ConfigHash: "B", Error: "failed", Message: "Unknown system variable.",
+			}
+			check(metav1.ConditionTrue, "ReconfigureFailed", "Pod pod-1, configuration mysql-config: Unknown system variable.")
+			Expect(comp.Status.Phase).To(Equal(appsv1.UpdatingComponentPhase))
+
+			transCtx.RunningWorkload = nil
+			check(metav1.ConditionTrue, "WorkloadNotUpdated", "")
+			transCtx.RunningWorkload = runningITS
+			check(metav1.ConditionTrue, "ReconfigureFailed", "Pod pod-1, configuration mysql-config: Unknown system variable.")
+
+			By("switching back to A while the instance observations still describe B")
+			comp.Generation++
+			comp.Spec.Configs[0].ConfigHash = ptr.To("A")
+			check(metav1.ConditionTrue, "WorkloadNotUpdated", "")
+			runningITS.Annotations[constant.KubeBlocksGenerationKey] = "2"
+			runningITS.Generation++
+			runningITS.Spec.Configs[0].ConfigHash = ptr.To("A")
+			check(metav1.ConditionTrue, "WorkloadNotUpdated", "")
+			runningITS.Status.ObservedGeneration = runningITS.Generation
+			runningITS.Status.UpdatedReplicas = 0
+			check(metav1.ConditionTrue, "WorkloadNotUpdated", "")
+
+			By("reporting a current error before the instance is up to date")
+			runningITS.Status.InstanceStatus[0].Configs[0].Reconfigure = &workloads.ReconfigureStatus{
+				ConfigHash: "A", Error: "unrecognizedError", Message: "Action failed to return a result.",
+			}
+			check(metav1.ConditionTrue, "ReconfigureResultUnknown", "Pod pod-0, configuration mysql-config: Action failed to return a result.")
+			runningITS.Status.InstanceStatus[1].Configs[0].Reconfigure = &workloads.ReconfigureStatus{ConfigHash: "A", Error: "failed"}
+			check(metav1.ConditionTrue, "ReconfigureFailed", "Pod pod-1, configuration mysql-config: Reconfigure action failed.")
+
+			for i := range runningITS.Status.InstanceStatus {
+				runningITS.Status.InstanceStatus[i].Configs[0] = workloads.InstanceConfigStatus{Name: "mysql-config", ConfigHash: ptr.To("A")}
+				runningITS.Status.InstanceStatus[i].UpToDate = true
+			}
+			runningITS.Status.UpdatedReplicas = 3
+			check(metav1.ConditionFalse, "Completed", "")
+		})
+
+		It("matches reconfigure errors against the instance template override or inherited configuration", func() {
+			comp.UID = uuid.NewUUID()
+			runningITS.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(comp, appsv1.GroupVersion.WithKind("Component"))}
+			action := &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reconfigure"}}}
+			runningITS.Spec.Configs = []workloads.ConfigTemplate{
+				{Name: "main", ConfigHash: ptr.To("shared"), Reconfigure: action},
+				{Name: "extra", ConfigHash: ptr.To("shared"), Reconfigure: action},
+			}
+			runningITS.Spec.Instances = []workloads.InstanceTemplate{{
+				Name: "reader", Configs: []workloads.ConfigTemplate{{Name: "main", ConfigHash: ptr.To("custom"), Reconfigure: action}},
+			}}
+			runningITS.Status.UpdatedReplicas = 2
+			runningITS.Status.InstanceStatus = []workloads.InstanceStatus{{
+				PodName: runningITS.Name + "-reader-0", TemplateName: ptr.To("reader"),
+			}}
+			check := func(name, hash, reason string) {
+				runningITS.Status.InstanceStatus[0].Configs = []workloads.InstanceConfigStatus{{
+					Name: name, Reconfigure: &workloads.ReconfigureStatus{ConfigHash: hash, Error: "failed"},
+				}}
+				Expect(transformer.reconcileProgressingCondition(transCtx)).To(Succeed())
+				progress := meta.FindStatusCondition(comp.Status.Conditions, appsv1.ComponentConditionProgressing)
+				Expect(progress).NotTo(BeNil())
+				Expect(progress.Reason).To(Equal(reason))
+			}
+			check("main", "shared", "WorkloadNotUpdated")
+			check("main", "custom", "ReconfigureFailed")
+			check("extra", "shared", "ReconfigureFailed")
+			check("removed", "shared", "WorkloadNotUpdated")
+			runningITS.Spec.Instances[0].Configs[0].Reconfigure = nil
+			check("main", "custom", "WorkloadNotUpdated")
+		})
+
+		It("keeps the reconfigure diagnostic in Progressing when the Event needs truncation", func() {
+			recorder := &capturingEventRecorder{}
+			transCtx.EventRecorder = recorder
+			comp.UID = uuid.NewUUID()
+			runningITS.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(comp, appsv1.GroupVersion.WithKind("Component"))}
+			runningITS.Spec.Configs = []workloads.ConfigTemplate{{
+				Name: "main", ConfigHash: ptr.To("B"), Reconfigure: &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reconfigure"}}},
+			}}
+			runningITS.Status.UpdatedReplicas = 2
+			diagnostic := strings.Repeat("\u754c", 341)
+			runningITS.Status.InstanceStatus = []workloads.InstanceStatus{{
+				PodName: "pod-0", Configs: []workloads.InstanceConfigStatus{{
+					Name: "main", Reconfigure: &workloads.ReconfigureStatus{ConfigHash: "B", Error: "unknown", Message: diagnostic},
+				}},
+			}}
+
+			Expect(transformer.reconcileProgressingCondition(transCtx)).To(Succeed())
+			progress := meta.FindStatusCondition(comp.Status.Conditions, appsv1.ComponentConditionProgressing)
+			Expect(progress).NotTo(BeNil())
+			Expect(progress.Message).To(Equal("Pod pod-0, configuration main: " + diagnostic))
+			Expect(recorder.events).To(HaveLen(1))
+			event := recorder.events[0]
+			Expect(event.reason).To(Equal("ReconfigureResultUnknown"))
+			Expect(event.message).To(HavePrefix("Pod pod-0, configuration main: \u754c"))
+			Expect(utf8.ValidString(event.message)).To(BeTrue())
+			Expect(len(event.message)).To(BeNumerically("<=", 1024))
+		})
+
 		It("should not be progressing when nothing is in progress", func() {
 			err := transformer.reconcileProgressingCondition(transCtx)
 			Expect(err).Should(BeNil())

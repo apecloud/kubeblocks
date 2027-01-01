@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 
 	"golang.org/x/exp/maps"
 	corev1 "k8s.io/api/core/v1"
@@ -31,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
+	appsutil "github.com/apecloud/kubeblocks/controllers/apps/util"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/graph"
 )
@@ -147,12 +149,16 @@ func (t *clusterComponentStatusTransformer) clusterCompStatus(cluster *appsv1.Cl
 		status.UpToDate = comp.Generation == comp.Status.ObservedGeneration && ig == cluster.Generation
 	}
 
-	if failure := componentProvisioningFailure(comp); failure != nil {
+	if diagnostic := componentDiagnostic(comp, status.UpToDate && metav1.IsControlledBy(comp, cluster)); diagnostic != "" {
 		status.Message = maps.Clone(status.Message)
 		if status.Message == nil {
 			status.Message = make(map[string]string)
 		}
-		status.Message["Component/"+comp.Name] = failure.Message
+		key := "Component/" + comp.Name
+		if existing := status.Message[key]; existing != "" {
+			diagnostic = existing + "\n" + diagnostic
+		}
+		status.Message[key] = diagnostic
 	}
 	if hasPendingNonBlockingAction(comp) {
 		status.UpToDate = false
@@ -160,15 +166,21 @@ func (t *clusterComponentStatusTransformer) clusterCompStatus(cluster *appsv1.Cl
 	return status
 }
 
-func componentProvisioningFailure(comp *appsv1.Component) *metav1.Condition {
+func componentDiagnostic(comp *appsv1.Component, current bool) string {
 	if !comp.DeletionTimestamp.IsZero() {
-		return nil
+		return ""
 	}
+	var messages []string
 	condition := meta.FindStatusCondition(comp.Status.Conditions, appsv1.ComponentConditionProvisioningStarted)
 	if condition != nil && condition.Status == metav1.ConditionFalse && condition.ObservedGeneration == comp.Generation {
-		return condition
+		messages = append(messages, condition.Message)
 	}
-	return nil
+	progress := meta.FindStatusCondition(comp.Status.Conditions, appsv1.ComponentConditionProgressing)
+	if current && progress != nil && progress.Status == metav1.ConditionTrue && progress.ObservedGeneration == comp.Generation &&
+		(progress.Reason == appsutil.ReasonReconfigureFailed || progress.Reason == appsutil.ReasonReconfigureResultUnknown) {
+		messages = append(messages, progress.Message)
+	}
+	return strings.Join(messages, "\n")
 }
 
 func (t *clusterComponentStatusTransformer) transformShardingStatus(transCtx *clusterTransformContext, shardingComps map[string][]*appsv1.Component) {
@@ -254,8 +266,10 @@ func (t *clusterComponentStatusTransformer) clusterShardingStatus(cluster *appsv
 	)
 	for _, comp := range comps {
 		status := t.clusterCompStatus(cluster, comp)
-		if failure := componentProvisioningFailure(comp); failure != nil {
-			diagnostics["Component/"+comp.Name] = failure.Message
+		// The representative phase message alone can omit other affected shards.
+		key := "Component/" + comp.Name
+		if message := status.Message[key]; message != "" {
+			diagnostics[key] = message
 		}
 		statusList = append(statusList, status)
 		if _, ok := phasedMessage[status.Phase]; !ok {

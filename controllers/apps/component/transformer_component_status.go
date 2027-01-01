@@ -32,14 +32,17 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	appsv1 "github.com/apecloud/kubeblocks/apis/apps/v1"
 	workloads "github.com/apecloud/kubeblocks/apis/workloads/v1"
+	appsutil "github.com/apecloud/kubeblocks/controllers/apps/util"
 	"github.com/apecloud/kubeblocks/pkg/constant"
 	"github.com/apecloud/kubeblocks/pkg/controller/component"
 	"github.com/apecloud/kubeblocks/pkg/controller/graph"
 	"github.com/apecloud/kubeblocks/pkg/controller/model"
+	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
 const (
@@ -79,18 +82,22 @@ func (t *componentStatusTransformer) Transform(ctx graph.TransformContext, dag *
 	}
 
 	comp := transCtx.Component
-	if transCtx.RunningWorkload == nil {
-		transCtx.Logger.Info(fmt.Sprintf("skip reconcile status because underlying workload not found, generation: %d", comp.Generation))
-		return nil
-	}
-
 	t.init(transCtx, dag)
 
 	workloadGeneration, err := t.workloadGeneration()
 	if err != nil {
 		return err
 	}
-	if workloadGeneration == nil || *workloadGeneration >= comp.Status.ObservedGeneration {
+	if t.runningITS == nil {
+		// A replacement workload cannot inherit the previous workload's reconfigure error.
+		cond := meta.FindStatusCondition(comp.Status.Conditions, appsv1.ComponentConditionProgressing)
+		if cond == nil || (cond.Reason != appsutil.ReasonReconfigureFailed && cond.Reason != appsutil.ReasonReconfigureResultUnknown) {
+			return nil
+		}
+		if err = t.reconcileProgressingCondition(transCtx); err != nil {
+			return err
+		}
+	} else if workloadGeneration == nil || *workloadGeneration >= comp.Status.ObservedGeneration {
 		if err = t.reconcileStatus(transCtx); err != nil {
 			return err
 		}
@@ -203,7 +210,7 @@ func (t *componentStatusTransformer) workloadGeneration() (*int64, error) {
 	return &val, nil
 }
 
-func (t *componentStatusTransformer) isWorkloadUpdated() bool {
+func (t *componentStatusTransformer) isWorkloadObserved() bool {
 	if t.comp == nil || t.runningITS == nil {
 		return false
 	}
@@ -213,10 +220,14 @@ func (t *componentStatusTransformer) isWorkloadUpdated() bool {
 		return false
 	}
 
-	// check whether the underlying workload is updated
-	if its.Status.ObservedGeneration != its.Generation {
+	return its.Status.ObservedGeneration == its.Generation
+}
+
+func (t *componentStatusTransformer) isWorkloadUpdated() bool {
+	if !t.isWorkloadObserved() {
 		return false
 	}
+	its := t.runningITS
 	if its.Spec.Replicas == nil {
 		return false
 	}
@@ -499,9 +510,73 @@ func (t *componentStatusTransformer) checkNSetCondition(
 		Message:            message,
 	}
 	if meta.SetStatusCondition(&t.comp.Status.Conditions, cond) {
-		eventRecorder.Event(t.comp, corev1.EventTypeNormal, reason, message)
+		intctrlutil.SendEvent(eventRecorder, t.comp, corev1.EventTypeNormal, reason, message)
 	}
 	return nil
+}
+
+// Instance configuration observations can lag behind the observed generation.
+func matchesReconfigureTarget(spec *workloads.InstanceSetSpec, templateName *string, status workloads.InstanceConfigStatus) bool {
+	if status.Reconfigure == nil {
+		return false
+	}
+	sameName := func(c workloads.ConfigTemplate) bool { return c.Name == status.Name }
+	i := slices.IndexFunc(spec.Configs, sameName)
+	if i < 0 {
+		return false
+	}
+	target := &spec.Configs[i]
+	// A nil template name is unknown. Only an empty name identifies the default template.
+	if templateName == nil && len(spec.Instances) > 0 {
+		return false
+	}
+	if templateName != nil && *templateName != "" {
+		idx := slices.IndexFunc(spec.Instances, func(t workloads.InstanceTemplate) bool { return t.Name == *templateName })
+		if idx < 0 {
+			return false
+		}
+		overrides := spec.Instances[idx].Configs
+		if override := slices.IndexFunc(overrides, sameName); override >= 0 {
+			target = &overrides[override]
+		}
+	}
+	action := target.Reconfigure
+	return action != nil && action.Exec != nil && !action.NonBlocking &&
+		status.Reconfigure.ConfigHash == ptr.Deref(target.ConfigHash, "")
+}
+
+func (t *componentStatusTransformer) reconfigureDiagnostic() (string, string) {
+	its := t.runningITS
+	if !t.isWorkloadObserved() || !its.DeletionTimestamp.IsZero() || !metav1.IsControlledBy(its, t.comp) ||
+		ptr.Deref(its.Spec.Stop, false) || isCompStopped(t.synthesizeComp) {
+		return "", ""
+	}
+	var unknown string
+	for _, inst := range its.ActivePresentInstanceStatuses() {
+		for _, cfg := range inst.Configs {
+			if !matchesReconfigureTarget(&its.Spec, inst.TemplateName, cfg) {
+				continue
+			}
+			if cfg.Reconfigure.IsFailed() {
+				return appsutil.ReasonReconfigureFailed, reconfigureMessage(inst.PodName, cfg, "Reconfigure action failed.")
+			}
+			if unknown == "" {
+				unknown = reconfigureMessage(inst.PodName, cfg, "Could not confirm the reconfigure result.")
+			}
+		}
+	}
+	if unknown != "" {
+		return appsutil.ReasonReconfigureResultUnknown, unknown
+	}
+	return "", ""
+}
+
+func reconfigureMessage(podName string, cfg workloads.InstanceConfigStatus, fallback string) string {
+	message := cfg.Reconfigure.Message
+	if message == "" {
+		message = fallback
+	}
+	return intctrlutil.TruncateConditionMessage(fmt.Sprintf("Pod %s, configuration %s: %s", podName, cfg.Name, message))
 }
 
 func (t *componentStatusTransformer) reconcileProgressingCondition(transCtx *componentTransformContext) error {
@@ -510,6 +585,9 @@ func (t *componentStatusTransformer) reconcileProgressingCondition(transCtx *com
 		appsv1.ComponentConditionProgressing,
 		func() (status metav1.ConditionStatus, reason string, message string, err error) {
 			if !t.isWorkloadUpdated() {
+				if reason, message := t.reconfigureDiagnostic(); reason != "" {
+					return metav1.ConditionTrue, reason, message, nil
+				}
 				return metav1.ConditionTrue, "WorkloadNotUpdated", "observed workload's generation not matching component's", nil
 			}
 

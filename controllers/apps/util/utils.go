@@ -31,6 +31,12 @@ import (
 	intctrlutil "github.com/apecloud/kubeblocks/pkg/controllerutil"
 )
 
+// Reasons shared by the Component and Cluster controllers for the Progressing condition.
+const (
+	ReasonReconfigureFailed        = "ReconfigureFailed"
+	ReasonReconfigureResultUnknown = "ReconfigureResultUnknown"
+)
+
 var RequeueDuration = time.Millisecond * 1000
 
 func ResolveServiceDefaultFields(oldSpec, newSpec *corev1.ServiceSpec) {

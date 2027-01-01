@@ -1112,10 +1112,8 @@ type ComponentFileTemplate struct {
 	// +optional
 	RestartOnFileChange *bool `json:"restartOnFileChange,omitempty"`
 
-	// Defines the procedure that reloads the file when it's content changes.
-	//
-	// If specified, this action overrides the global reconfigure action defined in lifecycle actions
-	// for this specific file template.
+	// Defines the action to apply configuration changes for this file template.
+	// If specified, it overrides the default reconfigure action in lifecycleActions.
 	// External-managed systems may define different behavior for this action entry.
 	//
 	// The container executing this action has access to following variables:
@@ -1756,7 +1754,8 @@ type ComponentLifecycleActions struct {
 	// +optional
 	DataLoad *Action `json:"dataLoad,omitempty"`
 
-	// Defines the procedure that update a replica with new configuration.
+	// Defines the default action to apply configuration changes to a replica.
+	// A file template can override this action with its own reconfigure action.
 	//
 	// Note: This field is immutable once it has been set.
 	//

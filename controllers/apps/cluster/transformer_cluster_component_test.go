@@ -3894,7 +3894,7 @@ var _ = Describe("cluster config execution targets", func() {
 		config.Restart = ptr.To(true)
 		config.Reconfigure = ptr.To(true)
 		config.ReconfigureAction = &appsv1.Action{Exec: &appsv1.ExecAction{Command: []string{"reload-" + hash}}}
-		config.ReconfigureArgs = [][]string{{"key", hash}}
+		config.ReconfigureArgs = [][]string{{"removed"}, {"empty", ""}, {"key", hash}}
 		config.Variables = map[string]string{"KB_CONFIG_FILES_UPDATED": "checksum-" + hash}
 	}
 

@@ -564,7 +564,7 @@ type ClusterComponentConfig struct {
 	// +optional
 	ConfigHash *string `json:"configHash,omitempty"`
 
-	// Specifies whether to restart the component to reload the updated configuration.
+	// Specifies whether to restart the component to apply the updated configuration.
 	//
 	// +optional
 	Restart *bool `json:"restart,omitempty"`

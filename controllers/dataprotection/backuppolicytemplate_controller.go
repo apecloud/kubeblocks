@@ -92,6 +92,8 @@ func (r *BackupPolicyTemplateReconciler) setComponentDefStatus(reqCtx intctrluti
 			}
 		}
 	}
+	// the list from the cache has a random order, sort it to avoid updating the status when nothing has changed.
+	slices.Sort(newMatchedCompDefs)
 	if !slices.Equal(newMatchedCompDefs, bpt.Status.MatchedCompDefs) {
 		bpt.Status.MatchedCompDefs = newMatchedCompDefs
 	}

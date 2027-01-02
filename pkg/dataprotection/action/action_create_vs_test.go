@@ -20,11 +20,14 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package action_test
 
 import (
+	"context"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 
 	vsv1 "github.com/kubernetes-csi/external-snapshotter/client/v6/apis/volumesnapshot/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -38,6 +41,18 @@ import (
 	testdp "github.com/apecloud/kubeblocks/pkg/testutil/dataprotection"
 	viper "github.com/apecloud/kubeblocks/pkg/viperx"
 )
+
+// staleVolumeSnapshotClient reads from a cache that has not received any VolumeSnapshot yet.
+type staleVolumeSnapshotClient struct {
+	client.Client
+}
+
+func (c staleVolumeSnapshotClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*vsv1.VolumeSnapshot); ok {
+		return apierrors.NewNotFound(vsv1.Resource("volumesnapshots"), key.Name)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
 
 var _ = Describe("CreateVolumeSnapshotAction Test", func() {
 	const (
@@ -112,6 +127,14 @@ var _ = Describe("CreateVolumeSnapshotAction Test", func() {
 				Name:      dputils.GetBackupVolumeSnapshotName(actionName, volumeName, 0),
 			}
 			Eventually(testapps.CheckObjExists(&testCtx, key, &vsv1.VolumeSnapshot{}, true)).Should(Succeed())
+
+			By("execute action again before the cache has the volume snapshot, its status should still be running")
+			actCtx := buildActionCtx()
+			actCtx.Client = staleVolumeSnapshotClient{Client: actCtx.Client}
+			act.ObjectMeta.Name = actionName
+			status, err = act.Execute(actCtx)
+			Expect(err).ShouldNot(HaveOccurred())
+			Expect(status.Phase).Should(Equal(dpv1alpha1.ActionPhaseRunning))
 		})
 	})
 })

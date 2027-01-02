@@ -230,10 +230,8 @@ func (c *CreateVolumeSnapshotAction) createVolumeSnapshotIfNotExist(
 
 	msg := fmt.Sprintf("creating volume snapshot %s/%s", snap.Namespace, snap.Name)
 	ctx.Recorder.Event(c.Owner, corev1.EventTypeNormal, "CreatingVolumeSnapshot", msg)
-	if err = ctx.Client.Create(ctx.Ctx, snap); err != nil {
-		return err
-	}
-	return nil
+	// the cache may not have the volume snapshot created by the previous reconcile yet.
+	return client.IgnoreAlreadyExists(ctx.Client.Create(ctx.Ctx, snap))
 }
 
 func (c *CreateVolumeSnapshotAction) getVolumeSnapshotClassName(

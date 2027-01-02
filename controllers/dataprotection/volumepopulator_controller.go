@@ -30,6 +30,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1385,7 +1386,7 @@ func (r *VolumePopulatorReconciler) ensureExecutionRestore(reqCtx intctrlutil.Re
 		}
 		return desired, nil
 	}
-	if !reflect.DeepEqual(existing.Spec, desired.Spec) {
+	if !equality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
 		return nil, intctrlutil.NewFatalError(fmt.Sprintf("execution restore %s/%s spec does not match current PVC restore intent",
 			existing.Namespace, existing.Name))
 	}
@@ -1970,7 +1971,7 @@ func validatePostReadyRestore(existing, desired *dpv1alpha1.Restore, comp *appsv
 		return intctrlutil.NewFatalError(fmt.Sprintf("postReady restore %s/%s is not owned by component %s/%s",
 			existing.Namespace, existing.Name, comp.Namespace, comp.Name))
 	}
-	if !reflect.DeepEqual(existing.Spec, desired.Spec) {
+	if !equality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
 		return intctrlutil.NewFatalError(fmt.Sprintf("postReady restore %s/%s spec does not match current restore intent",
 			existing.Namespace, existing.Name))
 	}

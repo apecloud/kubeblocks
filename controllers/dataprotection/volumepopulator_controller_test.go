@@ -2806,6 +2806,44 @@ func TestEnsureExecutionRestoreRejectsSpecMutation(t *testing.T) {
 	require.True(t, intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal), err.Error())
 }
 
+func TestExistingRestoreWithEqualQuantitiesIsAccepted(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, dpv1alpha1.AddToScheme(scheme))
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "data-mysql-0", UID: "pvc-uid"}}
+	comp := &kbappsv1.Component{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "mysql", UID: "component-uid"}}
+	newRestore := func(cpu string) *dpv1alpha1.Restore {
+		return &dpv1alpha1.Restore{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       "default",
+				Name:            getPopulatePVCName(pvc.UID),
+				OwnerReferences: []metav1.OwnerReference{{UID: comp.UID}},
+			},
+			Spec: dpv1alpha1.RestoreSpec{
+				Backup: dpv1alpha1.BackupRef{Name: "backup", Namespace: "default"},
+				ContainerResources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu)},
+				},
+			},
+		}
+	}
+	reconciler := &VolumePopulatorReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).Build(), Scheme: scheme}
+	reqCtx := intctrlutil.RequestCtx{Ctx: context.Background()}
+
+	// the first reconcile creates the Restore, the API server stores the quantity as 500m
+	_, err := reconciler.ensureExecutionRestore(reqCtx, pvc, newRestore("0.5"))
+	require.NoError(t, err)
+	existing, err := reconciler.ensureExecutionRestore(reqCtx, pvc, newRestore("0.5"))
+	require.NoError(t, err)
+	require.NoError(t, validatePostReadyRestore(newRestore("500m"), newRestore("0.5"), comp))
+	require.Equal(t, "500m", existing.Spec.ContainerResources.Limits.Cpu().String())
+
+	// a different quantity is still rejected
+	_, err = reconciler.ensureExecutionRestore(reqCtx, pvc, newRestore("0.6"))
+	require.ErrorContains(t, err, "does not match current PVC restore intent")
+	require.ErrorContains(t, validatePostReadyRestore(newRestore("500m"), newRestore("0.6"), comp), "does not match current restore intent")
+}
+
 func TestRestorePVCAggregationAllowsReleasedPVCWithoutBindingAnnotation(t *testing.T) {
 	for _, reason := range []string{ReasonPopulatingSucceed, ReasonPopulatingProvisioned} {
 		t.Run(reason, func(t *testing.T) {

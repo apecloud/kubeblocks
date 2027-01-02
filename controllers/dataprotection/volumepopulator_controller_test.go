@@ -1923,6 +1923,59 @@ func TestPopulateCreatesExecutionRestoreAndPolls(t *testing.T) {
 	restoreCondition := findPVCConditionByType(currentPVC, kbappsv1.ConditionTypeRestore)
 	require.NotNil(t, restoreCondition)
 	require.Equal(t, corev1.ConditionFalse, restoreCondition.Status)
+
+	// the next reconcile must not update the PVC, otherwise it triggers itself in an endless loop
+	failedPVC := currentPVC.DeepCopy()
+	err = reconciler.Populate(intctrlutil.RequestCtx{Ctx: context.Background()}, currentPVC, restoreCtx)
+	require.True(t, intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal), err)
+	_, reconcileErr = reconciler.handleSyncPVCError(intctrlutil.RequestCtx{Ctx: context.Background()}, currentPVC, err)
+	require.NoError(t, reconcileErr)
+	require.NoError(t, reconciler.Client.Get(context.Background(), client.ObjectKeyFromObject(pvc), currentPVC))
+	require.Equal(t, failedPVC, currentPVC)
+
+	// the failure is cleared when the restore runs again
+	require.NoError(t, reconciler.Client.Delete(context.Background(), executionRestore))
+	err = reconciler.Populate(intctrlutil.RequestCtx{Ctx: context.Background()}, currentPVC, restoreCtx)
+	require.True(t, intctrlutil.IsRequeueError(err), err)
+	require.NoError(t, reconciler.Client.Get(context.Background(), client.ObjectKeyFromObject(pvc), currentPVC))
+	restoreCondition = findPVCConditionByType(currentPVC, kbappsv1.ConditionTypeRestore)
+	require.Equal(t, corev1.ConditionUnknown, restoreCondition.Status)
+	require.Equal(t, ReasonPopulatingProcessing, restoreCondition.Reason)
+}
+
+func TestProvisionOnlyKeepsFailedCondition(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	pvc := newPVCForRestoreDecision("logs", "mysql", "")
+	pvc.UID = "logs-uid"
+	pvc.Spec.DataSourceRef = &corev1.TypedObjectReference{Kind: dptypes.BackupKind, Name: "backup"}
+	populatePVC := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: getPopulatePVCName(pvc.UID), UID: "populate-uid"},
+		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv"},
+	}
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv"},
+		Spec: corev1.PersistentVolumeSpec{ClaimRef: &corev1.ObjectReference{
+			Namespace: "default", Name: "another-helper", UID: "another-helper-uid",
+		}},
+	}
+	reconciler := &VolumePopulatorReconciler{
+		Client:   fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(pvc).WithObjects(pvc, populatePVC, pv).Build(),
+		Scheme:   scheme,
+		Recorder: record.NewFakeRecorder(10),
+	}
+	reqCtx := intctrlutil.RequestCtx{Ctx: context.Background()}
+	var resourceVersions []string
+	for i := 0; i < 2; i++ {
+		require.NoError(t, reconciler.Client.Get(reqCtx.Ctx, client.ObjectKeyFromObject(pvc), pvc))
+		err := reconciler.ProvisionOnly(reqCtx, pvc, &pvcRestoreContext{mode: pvcRestoreModeProvisionOnly})
+		require.True(t, intctrlutil.IsTargetError(err, intctrlutil.ErrorTypeFatal), err)
+		_, err = reconciler.handleSyncPVCError(reqCtx, pvc, err)
+		require.NoError(t, err)
+		require.Equal(t, corev1.ConditionFalse, findPVCConditionByType(pvc, kbappsv1.ConditionTypeRestore).Status)
+		resourceVersions = append(resourceVersions, pvc.ResourceVersion)
+	}
+	require.Equal(t, resourceVersions[0], resourceVersions[1])
 }
 
 func TestBuildExecutionRestoreIsIndependentOfDataSourceEntry(t *testing.T) {

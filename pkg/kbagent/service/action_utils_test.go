@@ -538,6 +538,23 @@ var _ = Describe("action utils", func() {
 			Expect(stdoutBuf.String()).Should(Equal("parameters"))
 		})
 
+		It("x - env value with equals signs", func() {
+			GinkgoT().Setenv("KBAGENT_TEST_PASSWORD", "abc=def==")
+			action := &proto.Action{
+				HTTP: &proto.HTTPAction{
+					Port: port,
+					Path: "/echo",
+					Body: "{{ .KBAGENT_TEST_PASSWORD }}",
+				},
+			}
+			stdoutBuf := bytes.NewBuffer(make([]byte, 0, defaultBufferSize))
+			errChan, err := nonBlockingCallActionX(ctx, action, nil, nil, nil, nil, stdoutBuf, nil)
+			Expect(err).Should(BeNil())
+
+			wait(errChan)
+			Expect(stdoutBuf.String()).Should(Equal("abc=def=="))
+		})
+
 		It("non-blocking - ok", func() {
 			action := &proto.Action{
 				HTTP: &proto.HTTPAction{

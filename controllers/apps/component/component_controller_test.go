@@ -171,7 +171,27 @@ var _ = Describe("Component Controller", func() {
 		testapps.MockKBAgentClientDefault()
 	}
 
+	// The definition objects have the same names in all specs, wait until the controller doesn't see the ones of the previous spec.
+	// Otherwise the workload may be created with their images, which are not changed later.
+	waitDefinitionObjectsCached := func() {
+		version := func(cli client.Client, obj client.Object) string {
+			current := obj.DeepCopyObject().(client.Object)
+			if err := cli.Get(testCtx.Ctx, client.ObjectKeyFromObject(obj), current); err != nil {
+				Expect(client.IgnoreNotFound(err)).Should(Succeed())
+				return "" // deleted by the spec
+			}
+			return fmt.Sprintf("%s/%d", current.GetUID(), current.GetGeneration())
+		}
+		for _, obj := range []client.Object{compDefObj, compVerObj} {
+			Eventually(func(g Gomega) {
+				g.Expect(version(cachedClient, obj)).Should(Equal(version(k8sClient, obj)))
+			}).Should(Succeed())
+		}
+	}
+
 	createCompObjX := func(compName, compDefName string, processor func(*testapps.MockComponentFactory), phase *kbappsv1.ComponentPhase) {
+		waitDefinitionObjectsCached()
+
 		By("creating a component")
 		compObjName := constant.GenerateClusterComponentName(clusterKey.Name, compName)
 		factory := testapps.NewComponentFactory(testCtx.DefaultNamespace, compObjName, compDefName).

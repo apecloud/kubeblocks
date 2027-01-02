@@ -1066,6 +1066,12 @@ func (r *VolumePopulatorReconciler) resolveSourceTargetFromBackup(reqCtx intctrl
 		}
 		return nil, false, intctrlutil.NewFatalError(fmt.Sprintf("multiple backup targets match PVC %s/%s: %v", pvc.Namespace, pvc.Name, names))
 	}
+	if !slices.ContainsFunc(backup.Status.Targets, func(target dpv1alpha1.BackupStatusTarget) bool {
+		return !backupTargetHasEffectivePVCSelector(&target)
+	}) {
+		// the PVC belongs to a component that is not in the backup, handle it as with a single target.
+		return nil, true, nil
+	}
 	return nil, false, intctrlutil.NewFatalError(fmt.Sprintf("no backup target matches PVC %s/%s", pvc.Namespace, pvc.Name))
 }
 

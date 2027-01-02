@@ -1540,7 +1540,7 @@ func (r *VolumePopulatorReconciler) Populate(reqCtx intctrlutil.RequestCtx, pvc 
 	if err = r.ensureTargetFinalizer(reqCtx, pvc); err != nil {
 		return err
 	}
-	if err = r.UpdatePVCConditions(reqCtx, pvc, ReasonPopulatingProcessing, "Populator started"); err != nil {
+	if err = r.markPopulatingStarted(reqCtx, pvc, "Populator started"); err != nil {
 		return err
 	}
 	// set scheduling for restore
@@ -1573,6 +1573,9 @@ func (r *VolumePopulatorReconciler) Populate(reqCtx intctrlutil.RequestCtx, pvc 
 	case dpv1alpha1.RestorePhaseFailed:
 		return intctrlutil.NewFatalError(fmt.Sprintf("execution restore %s/%s failed", executionRestore.Namespace, executionRestore.Name))
 	default:
+		if err = r.UpdatePVCConditions(reqCtx, pvc, ReasonPopulatingProcessing, "Waiting for execution restore"); err != nil {
+			return err
+		}
 		return intctrlutil.NewRequeueError(reconcileInterval, "waiting for execution restore")
 	}
 	// If the execution Restore succeeds, rebind the PVC and PV.
@@ -1597,7 +1600,7 @@ func (r *VolumePopulatorReconciler) ProvisionOnly(reqCtx intctrlutil.RequestCtx,
 	if err = r.ensureTargetFinalizer(reqCtx, pvc); err != nil {
 		return err
 	}
-	if err = r.UpdatePVCConditions(reqCtx, pvc, ReasonPopulatingProcessing, "Provisioning PVC without data restore"); err != nil {
+	if err = r.markPopulatingStarted(reqCtx, pvc, "Provisioning PVC without data restore"); err != nil {
 		return err
 	}
 	populatePVC, err := r.getProvisionOnlyPVC(reqCtx, pvc, nodeName)
@@ -1615,6 +1618,16 @@ func (r *VolumePopulatorReconciler) ProvisionOnly(reqCtx intctrlutil.RequestCtx,
 		return intctrlutil.NewRequeueError(reconcileInterval, "waiting for provisioned PV to bind target PVC")
 	}
 	return r.completeBoundPVCIfNeeded(reqCtx, pvc, restoreCtx)
+}
+
+// markPopulatingStarted records the start before any resource is created. It keeps the conditions of a PVC that has them:
+// resetting a failure that is going to be reported again would update the PVC in an endless loop.
+func (r *VolumePopulatorReconciler) markPopulatingStarted(reqCtx intctrlutil.RequestCtx,
+	pvc *corev1.PersistentVolumeClaim, message string) error {
+	if r.ContainPopulatingCondition(pvc) {
+		return nil
+	}
+	return r.UpdatePVCConditions(reqCtx, pvc, ReasonPopulatingProcessing, message)
 }
 
 func (r *VolumePopulatorReconciler) ensureTargetFinalizer(

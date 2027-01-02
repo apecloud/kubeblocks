@@ -1047,6 +1047,34 @@ func TestDecidePVCRestoreNoTargetVolumesMultiComponentTargets(t *testing.T) {
 	require.Equal(t, "etcd", decision.sourceTarget.Name)
 }
 
+func TestDecidePVCRestoreOfComponentNotInShardingBackup(t *testing.T) {
+	reconciler := &VolumePopulatorReconciler{}
+	reqCtx := intctrlutil.RequestCtx{Ctx: context.Background()}
+	pvc := newPVCForRestoreDecision("data", "ch-keeper", "")
+	for _, shards := range [][]string{{"clickhouse-0"}, {"clickhouse-0", "clickhouse-1"}} {
+		backup := newBackupForRestoreDecision([]string{"data"}, shards)
+		for i, shard := range shards {
+			backup.Status.Targets[i].PodSelector = &dpv1alpha1.PodSelector{LabelSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					constant.AppInstanceLabelKey:    "source-cluster",
+					constant.KBAppComponentLabelKey: shard,
+				},
+			}}
+		}
+
+		decision, err := reconciler.decidePVCRestore(reqCtx, pvc, backup, nil)
+		require.NoError(t, err, shards)
+		require.Equal(t, pvcRestoreModeProvisionOnly, decision.mode, shards)
+		require.True(t, decision.skipPostReady, shards)
+		require.Nil(t, decision.sourceTarget, shards)
+	}
+
+	// it is unknown what a target without a selector covers
+	backup := newBackupForRestoreDecision([]string{"data"}, []string{"target-0", "target-1"})
+	_, err := reconciler.decidePVCRestore(reqCtx, pvc, backup, nil)
+	require.ErrorContains(t, err, "no backup target matches PVC")
+}
+
 func TestDecidePVCRestoreNoTargetVolumesPodOnlySelectorUsesTarget(t *testing.T) {
 	reconciler := &VolumePopulatorReconciler{}
 	backup := newBackupForRestoreDecision(nil, nil)

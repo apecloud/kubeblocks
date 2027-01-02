@@ -5134,6 +5134,23 @@ spec:
                         Cannot be updated.
                       maxLength: 25
                       type: string
+                    perPodAnnotationsTemplate:
+                      additionalProperties:
+                        type: string
+                      description: |-
+                        Annotation values for each Pod Service. Values can be literal or reference $(KB_POD_NAME),
+                        $(KB_SERVICE_NAME), $(KB_NAMESPACE), $(KB_CLUSTER_NAME) and $(KB_COMP_NAME). Use $$ for a literal $.
+                        Keys must not conflict with static annotations or reserved KubeBlocks keys.
+                        A matching Service override replaces both template maps, including when omitted.
+                      type: object
+                    perPodLabelsTemplate:
+                      additionalProperties:
+                        type: string
+                      description: |-
+                        Label values for each Pod Service. Uses the same variables as perPodAnnotationsTemplate.
+                        Expanded values must be valid Kubernetes label values. Keys must not conflict with
+                        static labels, selector keys or reserved KubeBlocks keys.
+                      type: object
                     podService:
                       default: false
                       description: |-
@@ -5533,6 +5550,10 @@ spec:
                   required:
                   - name
                   type: object
+                  x-kubernetes-validations:
+                  - message: per-Pod metadata templates require podService to be true
+                    rule: (!has(self.perPodAnnotationsTemplate) && !has(self.perPodLabelsTemplate))
+                      || (has(self.podService) && self.podService)
                 type: array
               sidecars:
                 description: Specifies the sidecars to be injected into the Component.

@@ -3102,6 +3102,35 @@ bool
 If set to true, a separate Service will be created for each Pod in the Cluster.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>perPodAnnotationsTemplate</code><br/>
+<em>
+map[string]string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Annotation values for each Pod Service. Values can be literal or reference $(KB_POD_NAME),
+$(KB_SERVICE_NAME), $(KB_NAMESPACE), $(KB_CLUSTER_NAME) and $(KB_COMP_NAME). Use $$ for a literal $.
+Keys must not conflict with static annotations or reserved KubeBlocks keys.
+A matching Service override replaces both template maps, including when omitted.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>perPodLabelsTemplate</code><br/>
+<em>
+map[string]string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Label values for each Pod Service. Uses the same variables as perPodAnnotationsTemplate.
+Expanded values must be valid Kubernetes label values. Keys must not conflict with
+static labels, selector keys or reserved KubeBlocks keys.</p>
+</td>
+</tr>
 </tbody>
 </table>
 <h3 id="apps.kubeblocks.io/v1.ClusterComponentSpec">ClusterComponentSpec
@@ -6804,6 +6833,35 @@ spec:
 <p>Each generated Service will have the specified spec configuration and will target its respective Pod.</p>
 <p>This feature is useful when you need to expose each Pod of a Component individually, allowing external access
 to specific instances of the Component.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>perPodAnnotationsTemplate</code><br/>
+<em>
+map[string]string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Annotation values for each Pod Service. Values can be literal or reference $(KB_POD_NAME),
+$(KB_SERVICE_NAME), $(KB_NAMESPACE), $(KB_CLUSTER_NAME) and $(KB_COMP_NAME). Use $$ for a literal $.
+Keys must not conflict with static annotations or reserved KubeBlocks keys.
+A matching Service override replaces both template maps, including when omitted.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>perPodLabelsTemplate</code><br/>
+<em>
+map[string]string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Label values for each Pod Service. Uses the same variables as perPodAnnotationsTemplate.
+Expanded values must be valid Kubernetes label values. Keys must not conflict with
+static labels, selector keys or reserved KubeBlocks keys.</p>
 </td>
 </tr>
 <tr>

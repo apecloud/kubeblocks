@@ -419,6 +419,8 @@ func overrideComponentServices(synthesizeComp *SynthesizedComponent, comp *appsv
 			svc.Spec.Type = svc1.Spec.Type
 			svc.Annotations = svc1.Annotations
 			svc.PodService = svc1.PodService
+			svc.PerPodAnnotationsTemplate = svc1.PerPodAnnotationsTemplate
+			svc.PerPodLabelsTemplate = svc1.PerPodLabelsTemplate
 			if svc.DisableAutoProvision != nil {
 				svc.DisableAutoProvision = ptr.To(false)
 			}

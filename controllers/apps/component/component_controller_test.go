@@ -1837,6 +1837,94 @@ var _ = Describe("Component Controller", func() {
 			testCompService(defaultCompName, compDefObj.Name)
 		})
 
+		It("publishes per-Pod Service templates from a Cluster and its shards", func() {
+			cluster := testapps.NewClusterFactory(clusterKey.Namespace, clusterKey.Name, "").
+				AddComponent("router", compDefObj.Name).SetReplicas(1).
+				AddSharding("shard", "", compDefObj.Name).GetObject()
+			service := kbappsv1.ClusterComponentService{
+				Name: "rw", PodService: ptr.To(true),
+				PerPodAnnotationsTemplate: map[string]string{"example.org/host": "$(KB_POD_NAME).$(KB_NAMESPACE).example.org"},
+				PerPodLabelsTemplate:      map[string]string{"example.org/member": "$(KB_COMP_NAME)"},
+			}
+			cluster.Spec.ComponentSpecs[0].Services = []kbappsv1.ClusterComponentService{service}
+			cluster.Spec.Shardings[0].Shards = 2
+			cluster.Spec.Shardings[0].Template.Services = []kbappsv1.ClusterComponentService{service}
+			invalid := cluster.DeepCopy()
+			invalid.Spec.ComponentSpecs[0].Services[0].PodService = nil
+			Expect(k8sClient.Create(ctx, invalid, client.DryRunAll)).To(MatchError(ContainSubstring("require podService")))
+			Expect(testCtx.CreateObj(ctx, cluster)).To(Succeed())
+
+			// Only the Component controller runs in this suite. Drive the Cluster entry explicitly.
+			cr := &clustercontroller.ClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: record.NewFakeRecorder(100)}
+			// Finish deletion before AfterEach removes the ComponentDefinition.
+			defer func() {
+				Expect(k8sClient.Delete(ctx, cluster)).To(Succeed())
+				Eventually(func(g Gomega) {
+					_, err := cr.Reconcile(ctx, ctrl.Request{NamespacedName: clusterKey})
+					g.Expect(err).NotTo(HaveOccurred())
+					testapps.CheckObjExists(&testCtx, clusterKey, &kbappsv1.Cluster{}, false)(g)
+				}).WithPolling(200 * time.Millisecond).Should(Succeed())
+			}()
+
+			components := &kbappsv1.ComponentList{}
+			Eventually(func(g Gomega) {
+				_, err := cr.Reconcile(ctx, ctrl.Request{NamespacedName: clusterKey})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(k8sClient.List(ctx, components, client.InNamespace(cluster.Namespace),
+					client.MatchingLabels{constant.AppInstanceLabelKey: cluster.Name})).To(Succeed())
+				g.Expect(components.Items).To(HaveLen(3))
+			}).Should(Succeed())
+			for _, comp := range components.Items {
+				key := client.ObjectKey{Namespace: comp.Namespace, Name: comp.Name + "-rw-0"}
+				Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, svc *corev1.Service) {
+					g.Expect(svc.Spec.Selector).To(HaveKeyWithValue(constant.KBAppPodNameLabelKey, comp.Name+"-0"))
+					g.Expect(svc.Annotations).To(HaveKeyWithValue("example.org/host", comp.Name+"-0."+comp.Namespace+".example.org"))
+					g.Expect(svc.Labels).To(HaveKeyWithValue("example.org/member", comp.Labels[constant.KBAppComponentLabelKey]))
+				})).Should(Succeed())
+			}
+
+			key := client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Name + "-router-rw-0"}
+			original := &corev1.Service{}
+			Expect(k8sClient.Get(ctx, key, original)).To(Succeed())
+			Expect(testapps.GetAndChangeObj(&testCtx, key, func(svc *corev1.Service) {
+				svc.Annotations["example.org/provider"] = "keep"
+			})()).To(Succeed())
+			change := func(update func(*kbappsv1.ClusterComponentService)) {
+				var want kbappsv1.ClusterComponentService
+				Expect(testapps.GetAndChangeObj(&testCtx, clusterKey, func(c *kbappsv1.Cluster) {
+					update(&c.Spec.ComponentSpecs[0].Services[0])
+					want = c.Spec.ComponentSpecs[0].Services[0]
+				})()).To(Succeed())
+				Eventually(func(g Gomega) {
+					result, err := cr.Reconcile(ctx, ctrl.Request{NamespacedName: clusterKey})
+					g.Expect(err).NotTo(HaveOccurred())
+					current := &kbappsv1.Component{}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Name + "-router"}, current)).To(Succeed())
+					g.Expect(current.Spec.Services).To(HaveLen(1))
+					g.Expect(current.Spec.Services[0].PerPodAnnotationsTemplate).To(Equal(want.PerPodAnnotationsTemplate), "reconcile result: %v", result)
+					g.Expect(current.Spec.Services[0].PerPodLabelsTemplate).To(Equal(want.PerPodLabelsTemplate))
+				}).Should(Succeed())
+			}
+			change(func(s *kbappsv1.ClusterComponentService) {
+				s.PerPodAnnotationsTemplate["example.org/host"] = "$(KB_SERVICE_NAME).$(KB_CLUSTER_NAME)"
+			})
+			Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, svc *corev1.Service) {
+				g.Expect(svc.Annotations).To(HaveKeyWithValue("example.org/host", key.Name+"."+cluster.Name))
+			})).Should(Succeed())
+			change(func(s *kbappsv1.ClusterComponentService) {
+				s.PerPodAnnotationsTemplate, s.PerPodLabelsTemplate = nil, nil
+			})
+			Eventually(testapps.CheckObj(&testCtx, key, func(g Gomega, svc *corev1.Service) {
+				g.Expect(svc.UID).To(Equal(original.UID))
+				g.Expect(svc.Spec.ClusterIP).To(Equal(original.Spec.ClusterIP))
+				g.Expect(svc.Spec.Selector).To(Equal(original.Spec.Selector))
+				g.Expect(svc.Annotations).To(HaveKeyWithValue("example.org/provider", "keep"))
+				g.Expect(svc.Annotations).NotTo(HaveKey("example.org/host"))
+				g.Expect(svc.Annotations).NotTo(HaveKey(serviceMetadataKey))
+				g.Expect(svc.Labels).NotTo(HaveKey("example.org/member"))
+			})).Should(Succeed())
+		})
+
 		It("with component vars", func() {
 			testCompVars(defaultCompName, compDefObj.Name)
 		})

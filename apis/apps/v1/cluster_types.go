@@ -570,6 +570,7 @@ type ClusterComponentSpec struct {
 	EnableInstanceAPI *bool `json:"enableInstanceAPI,omitempty"`
 }
 
+// +kubebuilder:validation:XValidation:rule="(!has(self.perPodAnnotationsTemplate) && !has(self.perPodLabelsTemplate)) || (has(self.podService) && self.podService)",message="per-Pod metadata templates require podService to be true"
 type ClusterComponentService struct {
 	// References the ComponentService name defined in the `componentDefinition.spec.services[*].name`.
 	//
@@ -609,6 +610,21 @@ type ClusterComponentService struct {
 	// +kubebuilder:default=false
 	// +optional
 	PodService *bool `json:"podService,omitempty"`
+
+	// Annotation values for each Pod Service. Values can be literal or reference $(KB_POD_NAME),
+	// $(KB_SERVICE_NAME), $(KB_NAMESPACE), $(KB_CLUSTER_NAME) and $(KB_COMP_NAME). Use $$ for a literal $.
+	// Keys must not conflict with static annotations or reserved KubeBlocks keys.
+	// A matching Service override replaces both template maps, including when omitted.
+	//
+	// +optional
+	PerPodAnnotationsTemplate map[string]string `json:"perPodAnnotationsTemplate,omitempty"`
+
+	// Label values for each Pod Service. Uses the same variables as perPodAnnotationsTemplate.
+	// Expanded values must be valid Kubernetes label values. Keys must not conflict with
+	// static labels, selector keys or reserved KubeBlocks keys.
+	//
+	// +optional
+	PerPodLabelsTemplate map[string]string `json:"perPodLabelsTemplate,omitempty"`
 }
 
 // ClusterSharding defines how KubeBlocks manage dynamic provisioned shards.
